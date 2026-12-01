@@ -34,3 +34,7 @@ dirs = "5"
 [[example]]
 name = "transcribe"
 path = "examples/transcribe.rs"
+
+[[example]]
+name = "batch_transcribe"
+path = "examples/batch_transcribe.rs"
