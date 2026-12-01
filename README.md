@@ -18,3 +18,9 @@ For distributed runs, set `MLX_RANK`, `MLX_JACCL_COORDINATOR`,
 
 `cargo test -p deepseek-v41-mlx --lib --bin dsv41-serve` runs the CPU-side
 unit tests. Set `DSV41_TEST_MODEL_DIR` to enable the model-tokenizer checks.
+
+Long-prefill experiments use `DSV41_BOUNDARY=1` with optional
+`DSV41_READ_SHARE_PCT` and `DSV41_READ_CHUNK_TOKENS`. These settings
+default to off. In a four-Mac mixed-load fixture, 2K and 4K chunks
+shortened worst-case token gaps at a cost to throughput and new-prompt
+first-token latency.

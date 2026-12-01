@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deepseek_v41_mlx::{
     chat::{thinking_of, ChatRequest, Detok, Template, ThinkSplit, Tokens},
@@ -401,7 +401,8 @@ fn admit_now(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, sch
 }
 
 /// The next part (one call) of a long read.
-fn read_part(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, rd: &mut Reading) -> Result<(), Exception> {
+fn read_part(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, rd: &mut Reading) -> Result<Duration, Exception> {
+    let started = Instant::now();
     let w = rd.widths[rd.next];
     // the next part's first call: its Engram rows are read behind this part's last call
     let next = match rd.widths.get(rd.next + 1) {
@@ -415,7 +416,44 @@ fn read_part(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, rd:
     }
     rd.off += w;
     rd.next += 1;
-    Ok(())
+    Ok(started.elapsed())
+}
+
+enum DecodeBudget {
+    Steps(usize),
+    Until(Instant),
+}
+
+impl DecodeBudget {
+    fn after_read(finished: Instant, read_time: Duration, has_more: bool, steps: usize, share_pct: usize) -> Self {
+        let share_pct = share_pct.min(50);
+        if share_pct == 0 {
+            return Self::Steps(steps);
+        }
+        if !has_more {
+            return Self::Steps(0);
+        }
+        // At a 25% share, every 3 ms of prefill buys 1 ms of decode.
+        let decode_time = read_time.mul_f64(share_pct as f64 / (100 - share_pct) as f64);
+        Self::Until(finished + decode_time)
+    }
+
+    fn exhausted(&self, now: Instant) -> bool {
+        match self {
+            Self::Steps(steps) => *steps == 0,
+            Self::Until(deadline) => now >= *deadline,
+        }
+    }
+
+    fn take_step(&mut self, now: Instant) -> bool {
+        if self.exhausted(now) {
+            return false;
+        }
+        if let Self::Steps(steps) = self {
+            *steps -= 1;
+        }
+        true
+    }
 }
 
 /// A long read's last step: its cache entry (decided now, so nothing could look the entry up before the session
@@ -461,7 +499,8 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
     // boundary admission (`DSV41_BOUNDARY=1` or the `boundary` switch at 1: on): a stable part of more than `long_read`
     // tokens to read (`DSV41_LONG_READ`, default 20,480) is read one call a part; between parts up to `bmax`
     // (`DSV41_BOUNDARY_MAX_COUNT`, 4) waiting jobs with at most `btail` (`DSV41_BOUNDARY_MAX_TAIL`, 4,096) tokens to read
-    // are admitted; `read_steps` (`DSV41_READ_STEPS` / switch `read_steps`, 0) decode steps go between parts
+    // are admitted. A positive `read_share_pct` budgets decode from the last part's measured wall time.
+    // At zero, `read_steps` retains the fixed-step policy.
     let envu = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     // off by default until measured on the live engine (2026-11-30: `DSV41_BOUNDARY=1` or the `boundary` switch turns it on)
     let mut boundary = std::env::var("DSV41_BOUNDARY").map(|v| v != "0").unwrap_or(false);
@@ -469,6 +508,9 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
     let bmax = envu("DSV41_BOUNDARY_MAX_COUNT", 4);
     let btail = envu("DSV41_BOUNDARY_MAX_TAIL", 4096);
     let mut read_steps = envu("DSV41_READ_STEPS", 0);
+    let mut read_share_pct = envu("DSV41_READ_SHARE_PCT", 0).min(50);
+    // Keep widths fixed for a long read once started so Engram can prefetch the next part.
+    let mut read_chunk_tokens = envu("DSV41_READ_CHUNK_TOKENS", 0);
     // short requests first (`DSV41_SHORT_FIRST=1` or the `short_first` switch; off by default until measured, 2026-11-30):
     // a waiting job with at most `short_max` tokens to read (`DSV41_SHORT_MAX`, 4,096) is admitted ahead of longer
     // waiting jobs, each of which goes next once passed `short_bypass` times (`DSV41_SHORT_BYPASS`, 4)
@@ -476,7 +518,7 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
     let mut short_max = envu("DSV41_SHORT_MAX", 4096);
     let mut short_bypass = envu("DSV41_SHORT_BYPASS", 4);
     let mut reading: Option<Reading> = None;
-    let mut steps_left = 0usize;
+    let mut decode_budget = DecodeBudget::Steps(0);
     loop {
         // new requests: block when idle
         let mut incoming: Vec<Job> = Vec::new();
@@ -501,6 +543,10 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
                 boundary = value != 0;
             } else if name == "read_steps" {
                 read_steps = value.max(0) as usize;
+            } else if name == "read_share_pct" {
+                read_share_pct = value.clamp(0, 50) as usize;
+            } else if name == "read_chunk_tokens" {
+                read_chunk_tokens = value.max(0) as usize;
             } else if name == "short_first" {
                 short_first = value != 0;
             } else if name == "short_max" {
@@ -518,13 +564,12 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
         // of new prompts otherwise holds every live stream for all their reads: Codex review, 2026-11-28)
         // A long read in progress (boundary admission): at each boundary between two of its parts, up to `bmax` short
         // jobs (at most `btail` tokens to read, anywhere in the queue) are admitted into free slots, then its next
-        // part is read; after its last part, its admission finishes. Live streams wait for its parts; after each part they get
-        // `read_steps` decode steps (0: none), fewer if they all finish first.
+        // part is read. In time-budgeted mode the final part proceeds directly to admission.
         if let Some(mut rd) = reading.take() {
-            if steps_left == 0 {
+            if decode_budget.exhausted(Instant::now()) {
                 let mut n = 0usize;
                 let mut i = 0usize;
-                while n < bmax && i < waiting.len() {
+                while (read_share_pct == 0 || rd.next < rd.widths.len()) && n < bmax && i < waiting.len() {
                     let Some(slot) = (0..n_slots as i32).find(|k| !live.iter().any(|r| r.slot == *k) && *k != rd.slot) else { break };
                     let (stable, from, start) = plan_read(&mut sch, &waiting[i]);
                     if waiting[i].prompt.len() - start > btail {
@@ -537,8 +582,8 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
                     n += 1;
                 }
                 if rd.next < rd.widths.len() {
-                    read_part(eng, workers, group, &mut rd)?;
-                    steps_left = read_steps;
+                    let read_time = read_part(eng, workers, group, &mut rd)?;
+                    decode_budget = DecodeBudget::after_read(Instant::now(), read_time, rd.next < rd.widths.len(), read_steps, read_share_pct);
                     reading = Some(rd);
                 } else {
                     // the last part read: the request's admission (the cache entry, the opening and its first token)
@@ -569,10 +614,15 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
                     // a long read: its stable part in parts, the first one now (it copies the cache entry it starts
                     // from before anything else can evict it)
                     let st = job.prompt[start..stable].to_vec();
-                    let widths = deepseek_v41_mlx::model::prompt_call_widths(st.len(), deepseek_v41_mlx::serve::prompt_chunk());
+                    let chunk = if read_chunk_tokens > 0 && live.iter().any(|r| r.done.is_none()) {
+                        read_chunk_tokens.max(2048)
+                    } else {
+                        deepseek_v41_mlx::serve::prompt_chunk()
+                    };
+                    let widths = deepseek_v41_mlx::model::prompt_call_widths(st.len(), chunk);
                     let mut rd = Reading { job, slot, st, widths, next: 0, off: 0, from, start, stable, t0: Instant::now() };
-                    read_part(eng, workers, group, &mut rd)?;
-                    steps_left = read_steps;
+                    let read_time = read_part(eng, workers, group, &mut rd)?;
+                    decode_budget = DecodeBudget::after_read(Instant::now(), read_time, rd.next < rd.widths.len(), read_steps, read_share_pct);
                     reading = Some(rd);
                     break;
                 }
@@ -600,14 +650,11 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
         if live.is_empty() {
             // nobody to decode for: a long read's next part (or its finish) goes now. Waiting for decode steps
             // that cannot run would loop here without reading on, and the endpoint would hang (2026-11-30)
-            steps_left = 0;
+            decode_budget = DecodeBudget::Steps(0);
             continue;
         }
-        if reading.is_some() {
-            if steps_left == 0 {
-                continue;
-            }
-            steps_left -= 1;
+        if reading.is_some() && !decode_budget.take_step(Instant::now()) {
+            continue;
         }
         // one step for every live request
         let slots: Vec<i32> = live.iter().map(|r| r.slot).collect();
@@ -775,7 +822,7 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
             let (Some(name), Some(value)) = (body.get("name").and_then(|v| v.as_str()), body.get("value").and_then(|v| v.as_i64())) else {
                 return error(&mut c, 400, "a name and an integer value are required");
             };
-            if !["group_rounds", "group_max", "engram_gcd", "admit_per_step", "group_row_us", "group_never_skip", "noise_fused", "group_verify_each", "group_fixed", "wo_a_nax", "commit_late", "sample_first", "first_call", "engram_prefetch", "group_len_few", "group_len_many", "boundary", "read_steps", "short_first", "short_max", "short_bypass", "moe_tops", "group_stats", "group_row_tie", "group_row_cap", "group_policy_v2", "moe_mapped", "dec_dense", "idx_nax", "attn_wide", "attn_fewest"].contains(&name) {
+            if !["group_rounds", "group_max", "engram_gcd", "admit_per_step", "group_row_us", "group_never_skip", "noise_fused", "group_verify_each", "group_fixed", "wo_a_nax", "commit_late", "sample_first", "first_call", "engram_prefetch", "group_len_few", "group_len_many", "boundary", "read_steps", "read_share_pct", "read_chunk_tokens", "short_first", "short_max", "short_bypass", "moe_tops", "group_stats", "group_row_tie", "group_row_cap", "group_policy_v2", "moe_mapped", "dec_dense", "idx_nax", "attn_wide", "attn_fewest"].contains(&name) {
                 return error(&mut c, 400, &format!("no switch named {name:?}"));
             }
             let (tx, rx) = mpsc::channel();
@@ -970,8 +1017,32 @@ fn main() -> Result<(), Exception> {
 
 #[cfg(test)]
 mod tests {
+    use super::DecodeBudget;
     use super::{Entry, Scheduler};
     use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn decode_share_tracks_prefill_time_and_skips_the_final_part() {
+        let now = Instant::now();
+        let mut short = DecodeBudget::after_read(now, Duration::from_millis(120), true, 16, 25);
+        let long = DecodeBudget::after_read(now, Duration::from_millis(480), true, 16, 25);
+        let mut final_part = DecodeBudget::after_read(now, Duration::from_millis(120), false, 16, 25);
+        assert!(short.take_step(now + Duration::from_millis(39)));
+        assert!(!short.take_step(now + Duration::from_millis(40)));
+        assert!(!long.exhausted(now + Duration::from_millis(159)));
+        assert!(long.exhausted(now + Duration::from_millis(160)));
+        assert!(!final_part.take_step(now));
+    }
+
+    #[test]
+    fn zero_decode_share_preserves_fixed_steps() {
+        let now = Instant::now();
+        let mut budget = DecodeBudget::after_read(now, Duration::from_millis(120), false, 2, 0);
+        assert!(budget.take_step(now));
+        assert!(budget.take_step(now));
+        assert!(!budget.take_step(now));
+    }
 
     fn sch(budget: usize, max_entries: usize, entries: &[(u64, usize, u64)]) -> Scheduler {
         let mut e = HashMap::new();
