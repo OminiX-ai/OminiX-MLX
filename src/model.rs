@@ -1,0 +1,2917 @@
+//! One rank's resident model: every trunk layer held in memory for the life of the process, the experts as this
+//! rank's shard of a tensor-parallel split (`MoeLayer::shard`), the attention, the mixes, the n-gram lookups and
+//! the two ends whole on every rank. With a group, each layer's expert sublayer is summed across the ranks; every
+//! other step gives every rank the same values, so the ranks stay in step without further exchange.
+//!
+//! This is the reference path on stock ops (the first serving milestone of ADR 0001): correctness first. A request
+//! is one `Session`: the prompt goes through `extend` in one call, generated tokens one call each.
+
+use mlx_rs::{error::Exception, ops::indexing::IndexOp, transforms::eval, Array};
+
+use crate::{
+    attn::{Shared, SparseState, WindowState},
+    block::{SparseBlock, WindowBlock},
+    dist::Group,
+    ends::Ends,
+    engram::{Engram, Hasher},
+    weights::Checkpoint,
+};
+
+enum Block {
+    Window(WindowBlock),
+    Sparse(SparseBlock),
+}
+
+pub struct RankModel {
+    pub dspark: Option<Dspark>,
+    ends: Ends,
+    blocks: Vec<Block>,
+    /// (layer, table index in the hasher, lookup)
+    engrams: Vec<(usize, usize, Engram)>,
+    hasher: Hasher,
+    fused: Vec<crate::block::FusedBlock>,
+}
+
+/// What one request keeps between calls.
+#[derive(Clone)]
+pub struct Session {
+    windows: Vec<WindowState>,
+    sparse: Vec<SparseState>,
+    history: Vec<[i64; 3]>,
+    /// With DSpark loaded: the main rows (`RankModel::step_block`'s) of the last prompt rows that reached the target
+    /// layers, and the first one's position, for `Batch::enter` to commit into the stages' rings.
+    main_rows: Option<(i32, Array)>,
+    /// Tokens read so far.
+    pub position: i32,
+    /// Prompt-width calls return every row's logits (the session check compares them); off, only the last row's.
+    pub all_logits: bool,
+}
+
+impl Session {
+    /// Bytes this rank holds for the session: every state array's buffer (a cache entry's cost; buffers shared with
+    /// another session are counted for both).
+    pub fn nbytes(&self) -> usize {
+        let mut n = 0usize;
+        for a in self.pending() {
+            n += a.nbytes();
+        }
+        if let Some((_, a)) = &self.main_rows {
+            n += a.nbytes();
+        }
+        n
+    }
+
+    /// The session's state arrays (rings, compressed rows, index keys, carries): what a step leaves to evaluate.
+    pub fn pending(&self) -> Vec<&Array> {
+        let mut v = Vec::new();
+        for w in &self.windows {
+            v.extend(w.kv.iter());
+        }
+        for sp in &self.sparse {
+            v.extend(sp.window.kv.iter());
+            v.extend(sp.kv.buffer());
+            v.extend(sp.index_keys.buffer());
+            v.extend(sp.kv16.buffer());
+            if let Some((a, b)) = &sp.carry.0 {
+                v.push(a);
+                v.push(b);
+            }
+        }
+        v
+    }
+}
+
+/// Host time of decode-width steps, in nanoseconds: the engram hash lookups, the engram layers' own evaluation, building
+/// the rest of the step's graph, and the final evaluation (which is where the GPU and the group are waited for).
+pub static TIMES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+fn tick(slot: usize, from: std::time::Instant) {
+    TIMES[slot].fetch_add(from.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a tensor group splits the attention heads over its ranks as well as the experts (mlx-serve's layout).
+/// `DSV41_HEADS_WHOLE=1` keeps every rank's heads whole (the layout before 2026-11-27).
+fn heads_split() -> bool {
+    std::env::var("DSV41_HEADS_WHOLE").is_err()
+}
+
+/// `DSV41_GRAPH_COUNT=1`: the MLX primitives a decode step asks for, by name, through `libdsv41shim.dylib`
+/// (`csrc/graph_shim.cpp`, mlx-serve's tally; loaded from the library path at the first count).
+/// The lab libmlx's GPU timeline phases (`mlx_gpu_timeline_mark`, exported by the rebuilt libmlx; looked up at run
+/// time with `MLX_GPU_TIMELINE` set, a no-op otherwise and on the released library).
+pub mod timeline {
+    use std::ffi::{c_char, c_void, CString};
+    use std::sync::OnceLock;
+
+    type Mark = unsafe extern "C" fn(*const c_char);
+    extern "C" {
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+
+    fn mark_fn() -> Option<Mark> {
+        static F: OnceLock<Option<Mark>> = OnceLock::new();
+        *F.get_or_init(|| {
+            std::env::var("MLX_GPU_TIMELINE").ok()?;
+            let n = CString::new("mlx_gpu_timeline_mark").ok()?;
+            // RTLD_DEFAULT on macOS
+            let p = unsafe { dlsym(-2isize as *mut c_void, n.as_ptr()) };
+            (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, Mark>(p) })
+        })
+    }
+
+    static PREFIX: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    static LAYERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Decode-width calls mark each layer while set (a timeline of one call's layers: an admission's opening).
+    pub fn set_layers_marked(on: bool) {
+        LAYERS.store(on && mark_fn().is_some(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn layers_marked() -> bool {
+        LAYERS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The prefix phases are marked with now.
+    pub fn prefix() -> String {
+        PREFIX.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// A prefix for the phases marked from now on (a trial's number, to tell a warm read from the first).
+    pub fn set_prefix(p: &str) {
+        if let Ok(mut g) = PREFIX.lock() {
+            *g = p.to_string();
+        }
+    }
+
+    pub fn mark(phase: &str) {
+        if let Some(m) = mark_fn() {
+            let p = PREFIX.lock().map(|g| g.clone()).unwrap_or_default();
+            if let Ok(c) = CString::new(format!("{p}{phase}")) {
+                unsafe { m(c.as_ptr()) }
+            }
+        }
+    }
+
+    /// The lab libmlx writes its timeline file only when a buffer ends 2 s after its last write: one tiny GPU
+    /// buffer 2.2 s after the run's last work writes the whole run (called at the rank binary's end).
+    pub fn flush() {
+        // the lab libmlx's timeline and per-primitive profile both write on that rule
+        if mark_fn().is_none() && std::env::var("MLX_GPU_PROFILE").is_err() {
+            return;
+        }
+        mark("flush");
+        std::thread::sleep(std::time::Duration::from_millis(2200));
+        let one = mlx_rs::Array::from_slice(&[1.0f32], &[1]);
+        if let Ok(a) = one.add(&one) {
+            let _ = a.eval();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+}
+
+/// `DSV41_LAYER_SUMS=1`: every prompt layer's stream (and each row group's attention output) summed, kept lazily
+/// (no wait added) for the rank binary to compare between reads of the same text: the first layer where they part.
+pub mod layer_sums {
+    use mlx_rs::{error::Exception, Array, Dtype};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LOG: RefCell<Vec<(String, Array)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DSV41_LAYER_SUMS").is_ok())
+    }
+
+    /// Keeps [sum, sum of absolute values] of `x` in f32 under `name`.
+    pub fn push(name: String, x: &Array) -> Result<(), Exception> {
+        if !on() {
+            return Ok(());
+        }
+        let f = x.as_dtype(Dtype::Float32)?;
+        let both = mlx_rs::ops::stack_axis(&[f.sum(None)?, f.abs()?.sum(None)?], 0)?;
+        LOG.with(|l| l.borrow_mut().push((name, both)));
+        Ok(())
+    }
+
+    /// The sums kept since the last call, evaluated.
+    pub fn take() -> Result<Vec<(String, [f32; 2])>, Exception> {
+        let v = LOG.with(|l| std::mem::take(&mut *l.borrow_mut()));
+        mlx_rs::transforms::eval(v.iter().map(|(_, a)| a))?;
+        Ok(v.into_iter().map(|(n, a)| {
+            let s = a.as_slice::<f32>();
+            (n, [s[0], s[1]])
+        }).collect())
+    }
+}
+
+pub mod graph_count {
+    use std::ffi::{c_char, c_void, CString};
+    use std::sync::OnceLock;
+
+    use mlx_rs::Array;
+
+    type Add = unsafe extern "C" fn(*const mlx_sys::mlx_array, usize) -> i32;
+    type Report = unsafe extern "C" fn(*mut c_char, usize) -> i32;
+    extern "C" {
+        fn dlopen(path: *const c_char, mode: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+
+    fn fns() -> Option<(Add, Report)> {
+        static F: OnceLock<Option<(Add, Report)>> = OnceLock::new();
+        *F.get_or_init(|| {
+            std::env::var("DSV41_GRAPH_COUNT").ok()?;
+            let lib = CString::new("libdsv41shim.dylib").ok()?;
+            let h = unsafe { dlopen(lib.as_ptr(), 2) };
+            if h.is_null() {
+                eprintln!("[graph-count] libdsv41shim.dylib not found on the library path");
+                return None;
+            }
+            let (a, r) = (CString::new("dsv41_graph_count_add").ok()?, CString::new("dsv41_graph_count_report").ok()?);
+            let (a, r) = unsafe { (dlsym(h, a.as_ptr()), dlsym(h, r.as_ptr())) };
+            if a.is_null() || r.is_null() {
+                return None;
+            }
+            Some(unsafe { (std::mem::transmute::<*mut c_void, Add>(a), std::mem::transmute::<*mut c_void, Report>(r)) })
+        })
+    }
+
+    /// Tallies the unscheduled primitives under `roots` (call it just before they are evaluated).
+    pub fn count(roots: &[&Array]) {
+        if let Some((add, _)) = fns() {
+            let v: Vec<mlx_sys::mlx_array> = roots.iter().map(|a| a.as_ptr()).collect();
+            unsafe { add(v.as_ptr(), v.len()) };
+        }
+    }
+
+    /// The tally so far, cleared.
+    pub fn report() -> Option<String> {
+        let (_, rep) = fns()?;
+        let mut buf = vec![0u8; 1 << 16];
+        unsafe { rep(buf.as_mut_ptr() as *mut c_char, buf.len()) };
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+    }
+}
+
+/// `DSV41_SUM_CHECK` totals over decode steps: sums checked, sums that differed.
+pub static CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static BAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// DSpark's drafter as mlx-serve runs it (the release's stages `mtp.0` to `mtp.2`; see the DSPARK DESIGN notes and
+/// ADR 0001): main rows from the trunk's layers 37-39, three window-attention stages with 128 experts (top 3) over a
+/// block of the committed token and four noise tokens, the trunk's head through the last stage's norm, and a Markov
+/// bigram bias chained position by position.
+pub struct Dspark {
+    pub stages: Vec<crate::block::WindowBlock>,
+    pub fused: Vec<crate::block::FusedBlock>,
+    pub main_proj: crate::moe::Packed,
+    pub main_norm: Array,
+    pub norm: Array,
+    /// [vocabulary, rank] bf16, whole on every rank (a row is read for each chained token).
+    pub markov_embed: Array,
+    /// [this rank's vocabulary rows, rank] bf16 (the head's split).
+    pub markov_head: Array,
+    /// The whole Markov head on every rank, for the chain over gathered logits (`DSV41_DSPARK_GATHER_STEPS=1` keeps a
+    /// gather a chain step instead).
+    pub markov_whole: Option<Array>,
+    /// The confidence head [dim + rank] float32.
+    pub conf: Array,
+    pub targets: Vec<usize>,
+    pub block: i32,
+    pub noise: i32,
+}
+
+/// A request's DSpark round policy (`policy.rs`, the server's measured-cost rules for one request): the verify's
+/// cost learned from the rounds, whether to draft at all, the draft's own cost, and counters for the report.
+#[derive(Default, Clone)]
+pub struct RoundPolicy {
+    pub cost: crate::policy::GroupCost,
+    pub drafting: crate::policy::GroupDrafting,
+    pub draft_ms: f32,
+    /// Rounds that drafted, drafts verified, drafts accepted, the sum of the drafts' predicted acceptances.
+    pub drafted: u64,
+    pub verified: u64,
+    pub accepted: u64,
+    pub predicted: f64,
+    /// `DSV41_DSPARK_FIXED=1`: verify every draft (the first form), no policy.
+    pub fixed: bool,
+}
+
+/// Whether a round's ring rows are made after its verdict (`DSV41_COMMIT_LATE=1`, or the server's `commit_late`
+/// switch), as before 2026-11-29, rather than queued behind the verify for every block row.
+pub static COMMIT_LATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn commit_late() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match COMMIT_LATE.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_COMMIT_LATE").is_ok();
+            COMMIT_LATE.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
+/// MLX's memory as it stands, GB: (active, cache, peak).
+pub fn mlx_memory() -> (f64, f64, f64) {
+    let (mut a, mut c, mut p) = (0usize, 0usize, 0usize);
+    unsafe {
+        mlx_sys::mlx_get_active_memory(&mut a);
+        mlx_sys::mlx_get_cache_memory(&mut c);
+        mlx_sys::mlx_get_peak_memory(&mut p);
+    }
+    let gb = |x: usize| x as f64 / (1u64 << 30) as f64;
+    (gb(a), gb(c), gb(p))
+}
+
+/// The calls a prompt read of `len` tokens takes (`extend_chunked`): one call up to `chunk` (0: always one); else a
+/// first call of `first_call` tokens when the read is longer than it and one full call (the next call's Engram rows
+/// read behind it), then calls of `chunk`, a remainder under 2,048 tokens going with the call before it (calls of
+/// 1,024 and 1,568 rows round differently from the one-call read: 17% and 12% of the largest logit on 12 layers; 2,048
+/// rows and more do not, `--chunk-check` 2026-11-29). Every rank must use the same widths.
+pub fn prompt_call_widths(len: usize, chunk: usize) -> Vec<usize> {
+    if chunk == 0 || len <= chunk {
+        return vec![len];
+    }
+    let first = FIRST_CALL.load(std::sync::atomic::Ordering::Relaxed);
+    let first = if first == usize::MAX {
+        // default 4,096: first-sight 57K reads on four Macs 6.97 -> 6.73 s (window 131, 2026-11-29: the first 16K call
+        // waited 500-572 ms for its Engram rows, a 4K one 123-156 ms with the next call's rows read behind it)
+        let v = std::env::var("DSV41_FIRST_CALL").ok().and_then(|v| v.parse().ok()).unwrap_or(4096usize);
+        FIRST_CALL.store(v, std::sync::atomic::Ordering::Relaxed);
+        v
+    } else {
+        first
+    };
+    let head = if first >= 1024 && first < chunk && len > first + chunk { first } else { 0 };
+    let mut widths: Vec<usize> = Vec::new();
+    if head > 0 {
+        widths.push(head);
+    }
+    let mut left = len - head;
+    while left > 0 {
+        let w = left.min(chunk);
+        widths.push(w);
+        left -= w;
+    }
+    if widths.len() > 1 && *widths.last().expect("a last call") < 2048 {
+        let last = widths.pop().expect("a last call");
+        *widths.last_mut().expect("a call before it") += last;
+    }
+    widths
+}
+
+/// `extend_chunked`'s first call width (`first_call` switch; usize::MAX: not read from `DSV41_FIRST_CALL` yet).
+pub static FIRST_CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// `DSV41_LAYER_SYNC=1` (timing labs only): `step_block` waits for every layer and adds its time here, ns by layer.
+pub static LAYER_NS: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+
+fn layer_sync() -> bool {
+    layer_sync_level() > 0
+}
+
+/// `DSV41_LAYER_SYNC`: 0 unset; 1 a wait after every layer; 2 also one after each layer's attention and its sum, the
+/// attention half's time added to `ATTN_HALF_NS` (timing labs only).
+pub fn layer_sync_level() -> u8 {
+    static S: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *S.get_or_init(|| match std::env::var("DSV41_LAYER_SYNC") {
+        Ok(v) if v == "2" => 2,
+        Ok(_) => 1,
+        Err(_) => 0,
+    })
+}
+
+/// With `DSV41_LAYER_SYNC=2`: ns of the layers' input projections, attention and its cross-rank sum, summed.
+pub static ATTN_HALF_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a round reads its sessions' next rows' Engram rows into the row store while the drafter runs
+/// (`DSV41_ENGRAM_PREFETCH=0` off, or the server's `engram_prefetch` switch): a session's last token is new each round,
+/// so its n-gram rows came from the drive inside the verify's first Engram layer (1.6 ms a step of an AgentX run,
+/// eng_d, 2026-11-29); read during the draft they come from the store.
+pub static ENGRAM_PREFETCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn engram_prefetch() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match ENGRAM_PREFETCH.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_ENGRAM_PREFETCH").map(|v| v != "0").unwrap_or(true);
+            ENGRAM_PREFETCH.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
+/// Whether a round queues its sampling (and the sampling's gather) BEFORE the commit's projections
+/// (`DSV41_SAMPLE_FIRST=1`, or the server's `sample_first` switch): the verdict's readback then waits for the verify alone
+/// and the projections run on the GPU while the host reads the verdict, rolls back and builds the next draft.
+pub static SAMPLE_FIRST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn sample_first() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match SAMPLE_FIRST.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            // default on: window 124 (2026-11-29, four Macs, alternating turns of 20 rounds) 20.98 -> 20.58 ms a lone
+            // round after 160K, 19.68 -> 18.92 after 64K; the sampled tokens unchanged (12-layer lab, off/on/alternating)
+            let on = std::env::var("DSV41_SAMPLE_FIRST").map(|v| v != "0").unwrap_or(true);
+            SAMPLE_FIRST.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
+/// A sampling's launches, queued (`RankModel::sample_start`): its readback is `sample_end`.
+pub enum SamplePending {
+    /// argmax over the whole vocabulary on this rank
+    Whole(Array),
+    /// each row's best (value, token) of every rank, gathered: [ranks x n, 2], and n
+    Gathered(Array, usize),
+}
+
+/// A lone DSpark round's host parts, ns summed (`--dspark` prints them): rank 0's draft decision (a gather), unused,
+/// rank 0's verify width (a gather), the verify's snapshot and graph (`step_block` returns before the GPU is done),
+/// the wait for the verify's best tokens (the GPU, the sampling gather and the readback).
+pub static LONE_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+fn lone_tick(i: usize, t: std::time::Instant) {
+    LONE_NS[i].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+thread_local! {
+    /// Set by `extend_chunked` for every call but a prompt's last: the call stops at the CED split after the key
+    /// source's compressed rows of all its rows (`extend_lazy_given`).
+    static CED_DEFER_TAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Wall time of DSpark rounds' parts, ns summed: the draft (to its tokens on the host), the verify (to its best tokens
+/// on the host), the rollback and the main rows' commit.
+pub static ROUND_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// The same parts of group rounds (`RankModel::dspark_group_round`), ns summed.
+pub static GROUP_ROUND_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Group rounds counted: (rounds, sessions summed, rows verified summed), for the server's step lines.
+pub static GROUP_ROUND_COUNT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// How a request samples (`RankModel::sample_of`): temperature 0 is greedy; otherwise the token at position q is the
+/// best of logits / T plus Gumbel noise keyed by (seed, q) over the whole vocabulary, which is exact sampling from the
+/// softmax at T and gives a drafter the very noise the sampler will use (mlx-serve's keyed sampling and keyed drafts).
+#[derive(Clone, Copy, Debug)]
+pub struct Sampling {
+    pub temperature: f32,
+    pub seed: u64,
+}
+
+impl Sampling {
+    pub fn greedy() -> Self {
+        Self { temperature: 0.0, seed: 0 }
+    }
+
+    /// The noise key of the token at position `q`: the seed and the position mixed (splitmix64).
+    fn key(&self, q: i32) -> u64 {
+        let mut z = self.seed ^ (q as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// Rank 0's `v` on every rank of `group` (a one-value gather), or `v` alone.
+/// Positions a slot drafts in a group round's stage pass (mlx-serve's `MLX_SERVE_DSV41_GROUP_DRAFT_LEN=3,2`, the
+/// production setting since u73): A for a pass of two or three slots, B for four or more; a lone slot drafts the whole
+/// block. Fewer rows a pass touch fewer of the stages' experts (a pass of 5-8 slots drafting the whole block cost
+/// 6.8-10.8 ms against 2.4 for one slot, window 89), and a group buys one or two drafts a slot anyway. Keyed noise is
+/// indexed by position, so the text is the same. `DSV41_GROUP_DRAFT_LEN=A,B` (or one number for both).
+/// A group round's draft positions a session, for 2-3 sessions and for 4 or more (`DSV41_GROUP_DRAFT_LEN=a,b`, default
+/// 3,2; the server's `group_len_few` / `group_len_many` switches; 0: not read yet).
+pub static GROUP_LEN: [std::sync::atomic::AtomicI32; 2] = [std::sync::atomic::AtomicI32::new(0), std::sync::atomic::AtomicI32::new(0)];
+
+fn group_draft_len(n: usize, block: i32) -> i32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if GROUP_LEN[0].load(Relaxed) == 0 || GROUP_LEN[1].load(Relaxed) == 0 {
+        let v: Vec<i32> = std::env::var("DSV41_GROUP_DRAFT_LEN").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
+        let (a, b) = match v.as_slice() {
+            [] => (3, 2),
+            [x] => (*x, *x),
+            [x, y, ..] => (*x, *y),
+        };
+        let _ = GROUP_LEN[0].compare_exchange(0, a.max(1), Relaxed, Relaxed);
+        let _ = GROUP_LEN[1].compare_exchange(0, b.max(1), Relaxed, Relaxed);
+    }
+    let (a, b) = (GROUP_LEN[0].load(Relaxed), GROUP_LEN[1].load(Relaxed));
+    (if n <= 1 { block } else if n <= 3 { a } else { b }).clamp(1, block)
+}
+
+/// `rank0_says` for several values in one gather (a group round's draft decision and each slot's verify rows).
+fn rank0_says_all(group: Option<&Group>, v: &[i32]) -> Result<Vec<i32>, Exception> {
+    let Some(g) = group.filter(|g| g.size() > 1) else { return Ok(v.to_vec()) };
+    if v.is_empty() {
+        return Ok(Vec::new());
+    }
+    let f: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+    let all = g.all_gather(&Array::from_slice(&f, &[1, v.len() as i32]))?;
+    all.eval()?;
+    Ok(all.as_slice::<f32>()[..v.len()].iter().map(|&x| x as i32).collect())
+}
+
+fn rank0_says(group: Option<&Group>, v: i32) -> Result<i32, Exception> {
+    let Some(g) = group.filter(|g| g.size() > 1) else { return Ok(v) };
+    let all = g.all_gather(&Array::from_slice(&[v as f32], &[1]))?;
+    all.eval()?;
+    Ok(all.as_slice::<f32>()[0] as i32)
+}
+
+/// A session's state before a verify block (`Batch::snapshot`), for `Batch::rollback`.
+pub struct VerifySnap {
+    position: i32,
+    history: Vec<[i64; 3]>,
+    carries: Vec<Option<Array>>,
+}
+
+/// Several sessions decoding together on stacked state (`RankModel::step_batch`): each layer's window rings in one
+/// array and, in pooling layers, the compressor rows waiting for their group in another (`attn::LayerStack`), so a step
+/// writes a layer's new rows with one scatter instead of rebuilding every session's ring. A session's window rows and
+/// carry live here between `enter` and `leave`; its compressed rows and index keys stay its own.
+pub struct Batch {
+    pub layers: Vec<crate::attn::LayerStack>,
+    pub slots: i32,
+    /// With DSpark loaded: each stage's ring of committed main rows ([slots x cap, head_dim] bf16, position p at row
+    /// p mod cap of its slot, cap as the trunk's rings).
+    pub stage_rings: Vec<Array>,
+}
+
+impl Batch {
+    pub fn new(model: &RankModel, slots: i32) -> Result<Self, Exception> {
+        let mut layers = Vec::with_capacity(model.blocks.len());
+        for block in &model.blocks {
+            let (base, pooling) = match block {
+                Block::Window(b) => (&b.attn, None),
+                Block::Sparse(b) => (&b.attn.base, b.attn.compressor.as_ref().filter(|c| c.ratio > 1)),
+            };
+            let (cap, d) = (base.window + 16, base.head_dim);
+            let ring = Array::zeros::<f32>(&[slots * cap, d])?.as_dtype(mlx_rs::Dtype::Bfloat16)?;
+            let carry = match pooling {
+                Some(c) => Some(Array::zeros::<f32>(&[slots * c.ratio, 2 * d])?),
+                None => None,
+            };
+            ring.eval()?;
+            if let Some(c) = &carry {
+                c.eval()?;
+            }
+            layers.push(crate::attn::LayerStack { cap, ring, carry, last_comp: None });
+        }
+        let mut stage_rings = Vec::new();
+        if let Some(ds) = &model.dspark {
+            for st in &ds.stages {
+                let r = Array::zeros::<f32>(&[slots * (st.attn.window + 16), st.attn.head_dim])?.as_dtype(mlx_rs::Dtype::Bfloat16)?;
+                r.eval()?;
+                stage_rings.push(r);
+            }
+        }
+        Ok(Self { layers, slots, stage_rings })
+    }
+
+    /// DSpark's stage rings for committed positions `pos0..` of slot `slot` from their main rows `mh` [n, targets x dim]
+    /// (mlx-serve's `commitMain`): `main_norm(main_proj(mh))` through each stage's key/value path. Only a window's
+    /// worth of the last rows is kept.
+    /// `commit_main` for several slots at once (a group round's kept rows, `(slot, first position, main rows)`): every
+    /// slot's rows through the main projection together, and a stage's key/value rows in one call and one scatter into
+    /// its ring, where slot by slot took three scatters a slot.
+    pub fn commit_main_many(&mut self, model: &RankModel, items: &[(i32, i32, Array)]) -> Result<(), Exception> {
+        use mlx_rs::ops::indexing::IndexOp;
+        let Some(ds) = &model.dspark else { return Ok(()) };
+        if items.is_empty() {
+            return Ok(());
+        }
+        for (si, st) in ds.stages.iter().enumerate() {
+            let cap = st.attn.window + 16;
+            let (mut rows, mut positions, mut at) = (Vec::new(), Vec::new(), Vec::new());
+            for (slot, pos0, mh) in items {
+                let n = mh.shape()[0];
+                let keep = n.min(st.attn.window);
+                let (r, first) = if keep < n { (mh.index((n - keep.., ..)), pos0 + n - keep) } else { (mh.clone(), *pos0) };
+                rows.push(r);
+                for p in first..first + keep {
+                    positions.push(p);
+                    at.push(slot * cap + p % cap);
+                }
+            }
+            let rows = if rows.len() == 1 { rows.pop().expect("one") } else { mlx_rs::ops::concatenate_axis(&rows, 0)? };
+            let x = crate::hc::rms_norm(&ds.main_proj.project(&rows)?, &ds.main_norm, 1e-20)?;
+            let kv = st.attn.kv_rows(&x, &positions)?;
+            self.stage_rings[si] = crate::ffi::scatter_rows(&self.stage_rings[si], &at, &kv.as_dtype(mlx_rs::Dtype::Bfloat16)?)?;
+        }
+        Ok(())
+    }
+
+    /// `commit_main`'s ring rows for EVERY row of a verify block, made before the verdict is known: each stage's
+    /// projection, norm and `kv_rows` are a row at a time, so they can queue right behind the verify and run in the
+    /// GPU's wait for the host's verdict; `commit_prepared` then only scatters the kept rows. One entry a stage:
+    /// (the block's kv rows [n, ...] bf16, the block's first position).
+    pub fn commit_prepare(&self, model: &RankModel, pos0: i32, mh: &Array) -> Result<Vec<Array>, Exception> {
+        let positions: Vec<i32> = (pos0..pos0 + mh.shape()[0]).collect();
+        self.commit_prepare_at(model, &positions, mh)
+    }
+
+    /// `commit_prepare` for rows at their own positions (a group round's flat rows, slot after slot).
+    pub fn commit_prepare_at(&self, model: &RankModel, positions: &[i32], mh: &Array) -> Result<Vec<Array>, Exception> {
+        let Some(ds) = &model.dspark else { return Ok(Vec::new()) };
+        let x = crate::hc::rms_norm(&ds.main_proj.project(mh)?, &ds.main_norm, 1e-20)?;
+        ds.stages.iter().map(|st| st.attn.kv_rows(&x, positions)?.as_dtype(mlx_rs::Dtype::Bfloat16)).collect()
+    }
+
+    /// `commit_prepared` for several slots in one scatter a stage: (slot, first position, the slot's first row among
+    /// the prepared rows, rows kept).
+    pub fn commit_prepared_many(&mut self, model: &RankModel, prepared: &[Array], items: &[(i32, i32, i32, i32)]) -> Result<(), Exception> {
+        use mlx_rs::ops::indexing::IndexOp;
+        let Some(ds) = &model.dspark else { return Ok(()) };
+        if items.is_empty() {
+            return Ok(());
+        }
+        for (si, st) in ds.stages.iter().enumerate() {
+            let cap = st.attn.window + 16;
+            let (mut parts, mut at) = (Vec::new(), Vec::new());
+            for &(slot, pos0, off, keep) in items {
+                let k = keep.min(st.attn.window);
+                parts.push(prepared[si].index((off + keep - k..off + keep, ..)));
+                at.extend((pos0 + keep - k..pos0 + keep).map(|p| slot * cap + p % cap));
+            }
+            let rows = if parts.len() == 1 { parts.pop().expect("one") } else { mlx_rs::ops::concatenate_axis(&parts, 0)? };
+            self.stage_rings[si] = crate::ffi::scatter_rows(&self.stage_rings[si], &at, &rows)?;
+        }
+        Ok(())
+    }
+
+    /// The first `keep` rows of `commit_prepare`'s rows into slot `slot`'s stage rings (as `commit_main` of those rows:
+    /// a stage keeps at most its window).
+    pub fn commit_prepared(&mut self, model: &RankModel, slot: i32, pos0: i32, prepared: &[Array], keep: i32) -> Result<(), Exception> {
+        use mlx_rs::ops::indexing::IndexOp;
+        let Some(ds) = &model.dspark else { return Ok(()) };
+        for (si, st) in ds.stages.iter().enumerate() {
+            let cap = st.attn.window + 16;
+            let k = keep.min(st.attn.window);
+            let first = pos0 + keep - k;
+            let rows = prepared[si].index((keep - k..keep, ..));
+            let at: Vec<i32> = (first..first + k).map(|p| slot * cap + p % cap).collect();
+            self.stage_rings[si] = crate::ffi::scatter_rows(&self.stage_rings[si], &at, &rows)?;
+        }
+        Ok(())
+    }
+
+    pub fn commit_main(&mut self, model: &RankModel, slot: i32, pos0: i32, mh: &Array) -> Result<(), Exception> {
+        use mlx_rs::ops::indexing::IndexOp;
+        let Some(ds) = &model.dspark else { return Ok(()) };
+        let n = mh.shape()[0];
+        for (si, st) in ds.stages.iter().enumerate() {
+            let cap = st.attn.window + 16;
+            let keep = n.min(st.attn.window);
+            let (rows, first) = if keep < n { (mh.index((n - keep.., ..)), pos0 + n - keep) } else { (mh.clone(), pos0) };
+            let x = crate::hc::rms_norm(&ds.main_proj.project(&rows)?, &ds.main_norm, 1e-20)?;
+            let positions: Vec<i32> = (first..first + keep).collect();
+            let kv = st.attn.kv_rows(&x, &positions)?;
+            let at: Vec<i32> = positions.iter().map(|&p| slot * cap + p % cap).collect();
+            self.stage_rings[si] = crate::ffi::scatter_rows(&self.stage_rings[si], &at, &kv.as_dtype(mlx_rs::Dtype::Bfloat16)?)?;
+        }
+        Ok(())
+    }
+
+    /// Moves session `s`'s window rows and compressor carry into slot `slot` (after its prompt).
+    pub fn enter(&mut self, model: &RankModel, slot: i32, s: &mut Session) -> Result<(), Exception> {
+        use mlx_rs::{ops::indexing::IndexOp, Dtype};
+        if let Some((p0, mh)) = s.main_rows.take() {
+            self.commit_main(model, slot, p0, &mh)?;
+        }
+        let pos = s.position;
+        for (layer, block) in model.blocks.iter().enumerate() {
+            let st = &mut self.layers[layer];
+            let (kv, window, ratio) = match block {
+                Block::Window(b) => (s.windows[layer].kv.take(), b.attn.window, 0),
+                Block::Sparse(b) => (s.sparse[layer].window.kv.take(), b.attn.base.window, b.attn.compressor.as_ref().map_or(0, |c| c.ratio)),
+            };
+            if let Some(kv) = kv {
+                let len = kv.shape()[0].min(window).min(pos);
+                if len > 0 {
+                    let kv = kv.index((kv.shape()[0] - len.., ..));
+                    let at: Vec<i32> = (pos - len..pos).map(|p| slot * st.cap + p % st.cap).collect();
+                    st.ring = crate::ffi::scatter_rows(&st.ring, &at, &kv.as_dtype(Dtype::Bfloat16)?)?;
+                }
+            }
+            if let Block::Sparse(_) = block {
+                let ss = &mut s.sparse[layer];
+                if ratio > 1 {
+                    let rem = pos % ratio;
+                    if let (Some((kv, gate)), true) = (ss.carry.0.take(), rem > 0) {
+                        let rows = mlx_rs::ops::concatenate_axis(&[kv.index((kv.shape()[0] - rem.., ..)), gate.index((gate.shape()[0] - rem.., ..))], 1)?;
+                        let at: Vec<i32> = (0..rem).map(|j| slot * ratio + j).collect();
+                        let carry = st.carry.as_mut().ok_or_else(|| Exception::custom("a pooling layer's stack has no carry"))?;
+                        *carry = crate::ffi::scatter_rows(carry, &at, &rows.as_dtype(Dtype::Float32)?)?;
+                    }
+                }
+                ss.kv16 = crate::attn::Rows::of(match ss.kv.view() {
+                    Some(kv) if kv.shape()[0] > 0 => Some(kv.as_dtype(Dtype::Bfloat16)?),
+                    _ => None,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// What a verify block may have to roll back for session `s` (in slot `slot`): its position, Engram history, the
+    /// compressed rows and index keys of each pooling layer and the carry arrays as they stand before the block.
+    pub fn snapshot(&self, s: &Session) -> VerifySnap {
+        VerifySnap {
+            position: s.position,
+            history: s.history.clone(),
+            carries: self.layers.iter().map(|l| l.carry.clone()).collect(),
+        }
+    }
+
+    /// Keeps the first `keep` of the `tokens` session `s` just read as one block from `snap` on (`step_block`): the rest
+    /// rolls back. The ring needs nothing (its 16 spare slots hold the window past any block of up to 16 rows); each
+    /// pooling layer's compressed rows and index keys are cut to what the kept rows complete and its open group re-cut
+    /// from the carry before the block and the block's own rows; the Engram history is replayed over the kept tokens.
+    pub fn rollback(&mut self, model: &RankModel, slot: i32, s: &mut Session, snap: &VerifySnap, tokens: &[i32], keep: usize) -> Result<(), Exception> {
+        use mlx_rs::ops::indexing::IndexOp;
+        let pos0 = snap.position;
+        let end = pos0 + keep as i32;
+        for (layer, block) in model.blocks.iter().enumerate() {
+            let Block::Sparse(b) = block else { continue };
+            let Some(c) = b.attn.compressor.as_ref() else { continue };
+            let r = c.ratio;
+            let ss = &mut s.sparse[layer];
+            let n_rows = end / r;
+            // a rollback only moves the rows' end (`attn::Rows`)
+            ss.kv.cut(n_rows);
+            ss.kv16.cut(n_rows);
+            ss.index_keys.cut(n_rows);
+            if r > 1 {
+                let left = end % r;
+                if left > 0 {
+                    let g0 = end - left;
+                    let st = &mut self.layers[layer];
+                    let mut parts = Vec::new();
+                    // rows of the open group before the block come from the carry as it stood, the rest from the block
+                    if g0 < pos0 {
+                        let before = snap.carries[layer].as_ref().ok_or_else(|| Exception::custom("no carry before the block"))?;
+                        let idx: Vec<i32> = (g0..pos0).map(|q| slot * r + q % r).collect();
+                        parts.push(before.take_axis(Array::from_slice(&idx, &[idx.len() as i32]), 0)?);
+                    }
+                    let from = g0.max(pos0);
+                    if end > from {
+                        let (comp, rows) = st.last_comp.clone().ok_or_else(|| Exception::custom("a rollback needs the block's compressor rows"))?;
+                        let mine = rows.iter().find(|x| x.slot == slot).copied().ok_or_else(|| Exception::custom("the block did not hold this slot"))?;
+                        let a = (mine.r0 as i32) + (from - pos0);
+                        parts.push(comp.index((a..a + (end - from), ..)));
+                    }
+                    let rows_left = if parts.len() == 1 { parts.pop().expect("one") } else { mlx_rs::ops::concatenate_axis(&parts, 0)? };
+                    let idx: Vec<i32> = (0..left).map(|j| slot * r + j).collect();
+                    let carry = st.carry.as_mut().ok_or_else(|| Exception::custom("a pooling layer's stack has no carry"))?;
+                    *carry = crate::ffi::scatter_rows(carry, &idx, &rows_left)?;
+                }
+            }
+        }
+        // the Engram history over the kept tokens only
+        let mut history = snap.history.clone();
+        for (k, (_, table, _)) in model.engrams.iter().enumerate() {
+            let _ = model.hasher.rows(*table, &tokens[..keep], &mut history[k]);
+        }
+        s.history = history;
+        s.position = end;
+        Ok(())
+    }
+
+    /// `--verify-check`'s state comparison: for each pooling layer, how session `a` (slot `sa`) and `b` (slot `sb`) at the
+    /// same position differ in compressed rows, bf16 copies, index keys and the open group's carried rows.
+    pub fn compare(&self, model: &RankModel, sa: i32, a: &Session, sb: i32, b: &Session) -> Result<Vec<String>, Exception> {
+        let mut out = Vec::new();
+        let d = |x: &Option<Array>, y: &Option<Array>| -> Result<String, Exception> {
+            Ok(match (x, y) {
+                (Some(x), Some(y)) if x.shape() == y.shape() => {
+                    let per = x.as_dtype(mlx_rs::Dtype::Float32)?.subtract(y.as_dtype(mlx_rs::Dtype::Float32)?)?.abs()?.max_axis(-1, false)?;
+                    per.eval()?;
+                    let v = per.as_slice::<f32>();
+                    let bad: Vec<usize> = (0..v.len()).filter(|&i| v[i] > 0.0).collect();
+                    format!("{:?} rows differing {} {:?} max {:.2e}", x.shape(), bad.len(), &bad[..bad.len().min(6)], v.iter().cloned().fold(0.0f32, f32::max))
+                }
+                (Some(x), Some(y)) => format!("shapes {:?} vs {:?}", x.shape(), y.shape()),
+                (None, None) => "none".into(),
+                _ => "one missing".into(),
+            })
+        };
+        for (layer, block) in model.blocks.iter().enumerate() {
+            let Block::Sparse(bk) = block else { continue };
+            let Some(c) = bk.attn.compressor.as_ref() else { continue };
+            let (x, y) = (&a.sparse[layer], &b.sparse[layer]);
+            let mut line = format!("layer {layer}: kv {} | kv16 {} | keys {}", d(&x.kv.view(), &y.kv.view())?, d(&x.kv16.view(), &y.kv16.view())?, d(&x.index_keys.view(), &y.index_keys.view())?);
+            let r = c.ratio;
+            let rem = a.position % r;
+            if r > 1 && rem > 0 {
+                let carry = self.layers[layer].carry.as_ref().expect("carry");
+                let ia: Vec<i32> = (0..rem).map(|j| sa * r + j).collect();
+                let ib: Vec<i32> = (0..rem).map(|j| sb * r + j).collect();
+                let ca = carry.take_axis(Array::from_slice(&ia, &[rem]), 0)?;
+                let cb = carry.take_axis(Array::from_slice(&ib, &[rem]), 0)?;
+                line.push_str(&format!(" | carry {}", d(&Some(ca), &Some(cb))?));
+            }
+            out.push(line);
+        }
+        out.push(format!("positions {} {}, history same {}", a.position, b.position, a.history == b.history));
+        Ok(out)
+    }
+
+    /// The rings of slots `sa` and `sb` at positions `pos - w .. pos` (w each ring's window, rows past `pos` are a
+    /// block's spare rows): every layer's window ring and every stage's ring of main rows, as the number of rows that
+    /// differ and the largest difference (`--keep-check`).
+    pub fn compare_rings(&self, model: &RankModel, sa: i32, sb: i32, pos: i32) -> Result<Vec<String>, Exception> {
+        let rows_of = |ring: &Array, cap: i32, slot: i32, w: i32| -> Result<Array, Exception> {
+            let idx: Vec<i32> = ((pos - w).max(0)..pos).map(|p| slot * cap + p % cap).collect();
+            ring.take_axis(Array::from_slice(&idx, &[idx.len() as i32]), 0)?.as_dtype(mlx_rs::Dtype::Float32)
+        };
+        let diff = |a: &Array, b: &Array| -> Result<(usize, f32), Exception> {
+            let per = a.subtract(b)?.abs()?.max_axis(-1, false)?;
+            per.eval()?;
+            let v = per.as_slice::<f32>();
+            Ok((v.iter().filter(|&&x| x > 0.0).count(), v.iter().cloned().fold(0.0f32, f32::max)))
+        };
+        let (mut bad_layers, mut worst) = (Vec::new(), 0.0f32);
+        for (layer, block) in model.blocks.iter().enumerate() {
+            let w = match block {
+                Block::Window(b) => b.attn.window,
+                Block::Sparse(b) => b.attn.base.window,
+            };
+            let st = &self.layers[layer];
+            let (n, m) = diff(&rows_of(&st.ring, st.cap, sa, w)?, &rows_of(&st.ring, st.cap, sb, w)?)?;
+            if n > 0 {
+                bad_layers.push(layer);
+                worst = worst.max(m);
+            }
+        }
+        let mut out = vec![format!("window rings: {} layers differ {:?} (largest {:.2e})", bad_layers.len(), &bad_layers[..bad_layers.len().min(8)], worst)];
+        if let Some(ds) = &model.dspark {
+            for (si, st) in ds.stages.iter().enumerate() {
+                let cap = st.attn.window + 16;
+                let (n, m) = diff(&rows_of(&self.stage_rings[si], cap, sa, st.attn.window)?, &rows_of(&self.stage_rings[si], cap, sb, st.attn.window)?)?;
+                out.push(format!("stage {si} ring of main rows: {n} rows differ (largest {m:.2e})"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Moves session `s`'s state out of slot `slot` back into its own (to read a prompt or decode alone again).
+    pub fn leave(&mut self, model: &RankModel, slot: i32, s: &mut Session) -> Result<(), Exception> {
+        use mlx_rs::ops::indexing::IndexOp;
+        let pos = s.position;
+        for (layer, block) in model.blocks.iter().enumerate() {
+            let st = &self.layers[layer];
+            let (window, ratio) = match block {
+                Block::Window(b) => (b.attn.window, 0),
+                Block::Sparse(b) => (b.attn.base.window, b.attn.compressor.as_ref().map_or(0, |c| c.ratio)),
+            };
+            let len = pos.min(window);
+            let kv = if len > 0 {
+                let at: Vec<i32> = (pos - len..pos).map(|p| slot * st.cap + p % st.cap).collect();
+                Some(st.ring.take_axis(Array::from_slice(&at, &[len]), 0)?)
+            } else {
+                None
+            };
+            match block {
+                Block::Window(_) => s.windows[layer].kv = kv,
+                Block::Sparse(_) => {
+                    let ss = &mut s.sparse[layer];
+                    ss.window.kv = kv;
+                    ss.kv16 = crate::attn::Rows::default();
+                    if ratio > 1 {
+                        let rem = pos % ratio;
+                        ss.carry.0 = if rem > 0 {
+                            let at: Vec<i32> = (0..rem).map(|j| slot * ratio + j).collect();
+                            let rows = st.carry.as_ref().ok_or_else(|| Exception::custom("a pooling layer's stack has no carry"))?.take_axis(Array::from_slice(&at, &[rem]), 0)?;
+                            let d = rows.shape()[1] / 2;
+                            Some((rows.index((.., ..d)), rows.index((.., d..))))
+                        } else {
+                            None
+                        };
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One row group of a prompt chunk run layer by layer beside the others (`RankModel::extend_lazy`, mlx-serve's
+/// `MLX_SERVE_DSV41_WIDE_HALVES` + `WIDE_PHASE`): its rows `lo..hi` of the chunk, their stream, mix and hand-down.
+struct PromptGroup {
+    lo: i32,
+    hi: i32,
+    h: Array,
+    pre: Array,
+    shared: Shared,
+}
+
+/// The groups a prompt chunk of `rows` runs in: mlx-serve runs a tensor split's wide chunk in 3 (production's
+/// `WIDE_HALVES=3`) so that one group's cross-rank sum crosses while the next group computes. `DSV41_PROMPT_GROUPS=N`
+/// sets it (1: off; also alone, where the groups must give the chunk's own results); groups of at least 2,048 rows.
+fn prompt_groups(rows: usize, in_group: bool) -> usize {
+    let n = match std::env::var("DSV41_PROMPT_GROUPS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        Some(n) => n,
+        // warm reads on four Macs (windows 33-37, 2026-11-28): 8,192 tokens whole 1.52-1.62 s, 2 groups 1.03-1.10 s,
+        // 3 groups 1.07-1.33 s; 20,076 tokens whole 3.40-3.45 s, 3 or 4 groups 3.01-3.02 s (first reads in a fresh
+        // process hid this). Alone the groups give the whole chunk's stream (layer checksums equal) and gain nothing.
+        None if in_group => {
+            if rows >= 12_288 {
+                3
+            } else {
+                2
+            }
+        }
+        None => 1,
+    };
+    n.clamp(1, 4).min(rows / 2048).max(1)
+}
+
+fn split_groups(h: &Array, pre: &Array, shared: &Shared, n: usize) -> Result<Vec<PromptGroup>, Exception> {
+    use mlx_rs::ops::indexing::IndexOp;
+    let t = h.shape()[0];
+    let mut out = Vec::with_capacity(n);
+    for g in 0..n as i32 {
+        let (lo, hi) = (g * t / n as i32, (g + 1) * t / n as i32);
+        let chosen = shared.chosen.as_ref().map(|(v, c)| (v[(lo * c) as usize..(hi * c) as usize].to_vec(), *c));
+        out.push(PromptGroup {
+            lo,
+            hi,
+            h: h.index((lo..hi, .., ..)),
+            pre: pre.index((lo..hi, ..)),
+            shared: Shared {
+                kv: shared.kv.clone(),
+                index_keys: shared.index_keys.clone(),
+                chosen,
+                picks: shared.picks.as_ref().map(|(p, c)| (p.index((lo..hi, ..)), *c)),
+                cand: shared.cand.as_ref().map(|c| c.index((lo..hi, ..))),
+                kv16: None,
+                cand_ids: None,
+            },
+        });
+    }
+    Ok(out)
+}
+
+/// The groups joined again: the chunk's stream and mix, and a hand-down whose rows are the last group's (it saw every
+/// row) and whose per-row tables are every group's.
+fn merge_groups(gs: Vec<PromptGroup>) -> Result<(Array, Array, Shared), Exception> {
+    use mlx_rs::ops::concatenate_axis;
+    let hs: Vec<Array> = gs.iter().map(|g| g.h.clone()).collect();
+    let ps: Vec<Array> = gs.iter().map(|g| g.pre.clone()).collect();
+    let (h, pre) = (concatenate_axis(&hs, 0)?, concatenate_axis(&ps, 0)?);
+    let picks = if gs.iter().all(|g| g.shared.picks.is_some()) {
+        let w = gs.iter().map(|g| g.shared.picks.as_ref().expect("picks").0.shape()[1]).max().unwrap_or(0);
+        let mut parts = Vec::with_capacity(gs.len());
+        for g in &gs {
+            let p = &g.shared.picks.as_ref().expect("picks").0;
+            let pw = p.shape()[1];
+            parts.push(if pw == w { p.clone() } else { concatenate_axis(&[Array::from_slice(&vec![-1i32; ((w - pw) * p.shape()[0]) as usize], &[p.shape()[0], w - pw]), p.clone()], 1)? });
+        }
+        Some((concatenate_axis(&parts, 0)?, gs.last().expect("a group").shared.picks.as_ref().expect("picks").1))
+    } else {
+        None
+    };
+    let cand = if gs.iter().all(|g| g.shared.cand.is_some()) {
+        let parts: Vec<Array> = gs.iter().map(|g| g.shared.cand.clone().expect("cand")).collect();
+        Some(concatenate_axis(&parts, 0)?)
+    } else {
+        None
+    };
+    let last = gs.into_iter().last().expect("a group");
+    Ok((h, pre, Shared { kv: last.shared.kv, index_keys: last.shared.index_keys, chosen: None, picks, cand, kv16: None, cand_ids: None }))
+}
+
+/// Drafts: [whole draft_with ns, of it the final wait ns, drafts].
+pub static DRAFT_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Host time spent issuing `step_many_logits` (until the logits are built, before any wait), in ns, summed.
+pub static STEP_ISSUE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static BATCH_TRACE: std::cell::RefCell<Option<Vec<Array>>> = const { std::cell::RefCell::new(None) };
+    static TRACE_SUB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// MLX's Metal residency set (`mlx_set_wired_limit`), as the production server's `MLX_SERVE_WIRED`: `max` (the
+/// default, as production runs: "[wired] mode=max") gives it the recommended working set, so every buffer the model
+/// makes stays wired; `fit` wires the live set after a cache clear, with 64 MiB to spare (later transients stay
+/// unwired); `off` is MLX's own default, nothing wired, where the driver re-establishes the model's residency for
+/// its command buffers (mlx-serve measured 9-15 ms gaps across a prefill that way). Call it once the model is loaded.
+pub fn apply_wired_policy() -> String {
+    let mode = std::env::var("DSV41_WIRED").unwrap_or_else(|_| "max".into());
+    let max_rec = unsafe { mlx_sys::mlx_metal_device_info() }.max_recommended_working_set_size;
+    let mut prev = 0usize;
+    match mode.as_str() {
+        "off" | "0" => {
+            unsafe { mlx_sys::mlx_set_wired_limit(&mut prev, 0) };
+            "mode=off".into()
+        }
+        "fit" => {
+            let margin = 256usize << 20;
+            let mut active = 0usize;
+            unsafe {
+                mlx_sys::mlx_clear_cache();
+                mlx_sys::mlx_get_active_memory(&mut active);
+            }
+            if active == 0 || max_rec <= margin {
+                return "mode=fit declined (no live set or no working-set size)".into();
+            }
+            let target = (active + (64 << 20)).min(max_rec - margin);
+            // shrink, then grow: the set walks the live buffers again
+            unsafe {
+                mlx_sys::mlx_set_wired_limit(&mut prev, 0);
+                mlx_sys::mlx_set_wired_limit(&mut prev, target);
+            }
+            format!("mode=fit limit={} MB", target >> 20)
+        }
+        _ => {
+            if max_rec == 0 {
+                return "mode=max declined (no working-set size)".into();
+            }
+            unsafe { mlx_sys::mlx_set_wired_limit(&mut prev, max_rec) };
+            // `DSV41_MLX_CACHE_LIMIT_GB=n`: MLX parks at most n GB of freed buffers (its default lets them reach the
+            // memory limit: up to 50 GB a rank parked after an AgentX run with a full 14M-token cache beside 150 GB
+            // active, 2026-11-29)
+            if let Some(gb) = std::env::var("DSV41_MLX_CACHE_LIMIT_GB").ok().and_then(|v| v.parse::<usize>().ok()) {
+                let mut old = 0usize;
+                unsafe { mlx_sys::mlx_set_cache_limit(&mut old, gb << 30) };
+            }
+            let mut mem_limit = 0usize;
+            unsafe { mlx_sys::mlx_get_memory_limit(&mut mem_limit) };
+            let cache_note = std::env::var("DSV41_MLX_CACHE_LIMIT_GB").map(|v| format!(", parked buffers at most {v} GB")).unwrap_or_default();
+            format!("mode=max limit={} MB (MLX memory limit {} MB{cache_note})", max_rec >> 20, mem_limit >> 20)
+        }
+    }
+}
+
+/// Lab (`DSV41_HOLD_GPU=1`): while a prompt-width call waits, the GPU runs a chain of throwaway matmuls on the
+/// default stream instead of standing idle (a waiting lookup, and `DSV41_HOLD_AT`'s hold).
+static HOLD_GPU: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("DSV41_HOLD_GPU").is_ok());
+
+/// Keeps the GPU busy, one small evaluation at a time, until `done()`.
+fn gpu_busy_until(done: impl Fn() -> bool) -> Result<(), Exception> {
+    let n = 2048usize;
+    let w = Array::from_slice(&vec![1.0f32 / n as f32; n * n], &[n as i32, n as i32]).as_dtype(mlx_rs::Dtype::Bfloat16)?;
+    let mut x = w.clone();
+    while !done() {
+        x = x.matmul(&w)?;
+        x.eval()?;
+    }
+    Ok(())
+}
+
+/// Lab: `DSV41_HOLD_AT=L DSV41_HOLD_MS=d` stops a prompt-width call's host d ms at the start of layer L (the GPU
+/// finishes what it was given and waits, or runs `gpu_busy_until` under `DSV41_HOLD_GPU=1`).
+fn lab_hold(layer: usize) -> Result<(), Exception> {
+    static AT: std::sync::LazyLock<Option<(usize, u64)>> = std::sync::LazyLock::new(|| {
+        let at = std::env::var("DSV41_HOLD_AT").ok()?.parse().ok()?;
+        let ms = std::env::var("DSV41_HOLD_MS").ok()?.parse().ok()?;
+        Some((at, ms))
+    });
+    if let Some((at, ms)) = *AT {
+        if at == layer {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            if *HOLD_GPU {
+                gpu_busy_until(|| std::time::Instant::now() >= until)?;
+            } else {
+                std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl RankModel {
+    /// The embedding and output head (lab checks such as `--head-split-check`).
+    pub fn ends(&self) -> &Ends {
+        &self.ends
+    }
+
+    /// Loads layers `0..layers` (40 for the whole trunk) with rank `rank` of `size`'s shard of every expert bank and
+    /// evaluates the weights, so they are resident before the first request.
+    pub fn open(model_dir: &str, engram_consts: &str, rank: i32, size: i32, layers: usize) -> Result<Self, Exception> {
+        let hasher = Hasher::load(engram_consts)?;
+        let mut ckpt = Checkpoint::open(model_dir)?;
+        let mut ends = ckpt.ends()?;
+        if size > 1 && std::env::var("DSV41_HEAD_WHOLE").is_err() {
+            ends.shard_head(rank, size)?;
+        }
+        eval([&ends.embed, &ends.norm_weight, &ends.head_f32])?;
+        let mut blocks = Vec::with_capacity(layers);
+        let mut engrams = Vec::new();
+        for layer in 0..layers {
+            if let Some(table) = hasher.layer_ids.iter().position(|&l| l as usize == layer) {
+                engrams.push((layer, table, ckpt.engram(layer)?));
+            }
+            let block = if layer < 2 {
+                let mut b = ckpt.window_block(layer)?;
+                b.ffn.moe = b.ffn.moe.shard(rank, size)?;
+                if size > 1 && heads_split() {
+                    b.attn = b.attn.shard(rank, size)?;
+                }
+                resident(&b.ffn.moe)?;
+                Block::Window(b)
+            } else {
+                let mut b = ckpt.sparse_block(layer)?;
+                b.ffn.moe = b.ffn.moe.shard(rank, size)?;
+                if size > 1 && heads_split() {
+                    b.attn.base = b.attn.base.shard(rank, size)?;
+                }
+                resident(&b.ffn.moe)?;
+                Block::Sparse(b)
+            };
+            blocks.push(block);
+            // the checkpoint's own handles of the whole banks go with the reader
+            ckpt = Checkpoint::open(model_dir)?;
+            unsafe { mlx_sys::mlx_clear_cache() };
+        }
+        // `DSV41_FUSED`: decode-width calls (up to 16 rows; alone or in a tensor group) take the fused launches, with one
+        // evaluation a step instead of one a layer. "1": everything ported (mlx-serve's bf16 flavour of the input
+        // projections); "ref": without the input projections' launches (the reference's roundings).
+        let mode = std::env::var("DSV41_FUSED").unwrap_or_default();
+        let mut fused = Vec::new();
+        // mlx-serve's flavour for the prompt-width calls too (`attn::core_wide`; `DSV41_PROMPT_STOCK=1` keeps the
+        // reference's prompt path)
+        crate::attn::set_server_flavour(mode == "1");
+        if !mode.is_empty() && mode != "ref" {
+            // the exact MXFP8 copy of each layer's wo_a share, for the fused output launch
+            let mut exact = 0;
+            for block in blocks.iter_mut() {
+                let a = match block {
+                    Block::Window(b) => &mut b.attn,
+                    Block::Sparse(b) => &mut b.attn.base,
+                };
+                exact += a.with_wo_a8()? as usize;
+            }
+            eprintln!("[rank {rank}/{size}] wo_a exact in MXFP8 in {exact} of {} layers", blocks.len());
+        }
+        if !mode.is_empty() {
+            for block in &blocks {
+                let (mut f, proj) = match block {
+                    Block::Window(b) => (b.fused()?, b.projections()?),
+                    Block::Sparse(b) => (b.fused()?, b.projections()?),
+                };
+                f.attn = Some(crate::attn_fused::FusedAttn::new()?);
+                if mode != "ref" {
+                    f.proj = Some(proj);
+                    // mlx-serve's flavour feeds the expert launches the normed input and the activation as they are,
+                    // where the publisher reference rounds both to FP8 (`DSV41_MOE_QUANT=1` keeps the roundings)
+                    f.moe.skip_quant = std::env::var("DSV41_MOE_QUANT").is_err();
+                }
+                fused.push(f);
+            }
+            // the fused gate/up banks are copies of the experts' gate and up weights: the originals go, unless a lab
+            // needs the stock path (`DSV41_KEEP_STOCK_EXPERTS=1`; the stock path errs without them)
+            if mode != "ref" && std::env::var("DSV41_KEEP_STOCK_EXPERTS").is_err() {
+                let mut freed = 0usize;
+                for block in blocks.iter_mut() {
+                    let moe = match block {
+                        Block::Window(b) => &mut b.ffn.moe,
+                        Block::Sparse(b) => &mut b.ffn.moe,
+                    };
+                    freed += moe.release_stock_gate_up()?;
+                }
+                unsafe { mlx_sys::mlx_clear_cache() };
+                eprintln!("[rank {rank}/{size}] the experts' stock gate/up weights released ({:.1} GB): the fused banks hold them", freed as f64 / 1e9);
+            }
+        }
+        // DSpark's stages (`DSV41_DSPARK=1`, on the fused launches; `DSV41_DSPARK_TARGETS=a,b,c` takes other target
+        // layers, for a lab run on fewer layers)
+        let dspark = if std::env::var("DSV41_DSPARK").map(|v| v == "1").unwrap_or(false) && mode == "1" {
+            let targets: Vec<usize> = match std::env::var("DSV41_DSPARK_TARGETS") {
+                Ok(v) => v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
+                Err(_) => vec![37, 38, 39],
+            };
+            if targets.len() != 3 || targets.iter().any(|&t| t >= blocks.len()) {
+                eprintln!("[rank {rank}/{size}] DSpark needs its three target layers {targets:?} among the {} loaded: off", blocks.len());
+                None
+            } else {
+                let mut ck = Checkpoint::open(model_dir)?;
+                let (mut stages, mut sf) = (Vec::new(), Vec::new());
+                for si in 0..3 {
+                    let mut b = ck.window_block_at(&format!("language_model.mtp.{si}"), 3)?;
+                    b.ffn.moe = b.ffn.moe.shard(rank, size)?;
+                    if size > 1 && heads_split() {
+                        b.attn = b.attn.shard(rank, size)?;
+                    }
+                    resident(&b.ffn.moe)?;
+                    b.attn.with_wo_a8()?;
+                    let (mut f, proj) = (b.fused()?, b.projections()?);
+                    f.attn = Some(crate::attn_fused::FusedAttn::new()?);
+                    f.proj = Some(proj);
+                    f.moe.skip_quant = std::env::var("DSV41_MOE_QUANT").is_err();
+                    if std::env::var("DSV41_KEEP_STOCK_EXPERTS").is_err() {
+                        b.ffn.moe.release_stock_gate_up()?;
+                    }
+                    stages.push(b);
+                    sf.push(f);
+                }
+                let main_proj = ck.packed("language_model.mtp.0.main_proj", false)?;
+                let main_norm = ck.tensor("language_model.mtp.0.main_norm.weight")?;
+                let norm = ck.tensor("language_model.mtp.2.norm.weight")?;
+                let markov_embed = ck.tensor("language_model.mtp.2.markov_head.embed.weight")?.contiguous()?;
+                let whole = ck.tensor("language_model.mtp.2.markov_head.head.weight")?;
+                let local = ends.head16.as_ref().map(|(_, w)| w.shape()[0]).unwrap_or(ends.head_f32.shape()[0]);
+                let markov_head = if local < whole.shape()[0] {
+                    use mlx_rs::ops::indexing::IndexOp;
+                    whole.index((ends.vocab_lo..ends.vocab_lo + local, ..)).contiguous()?
+                } else {
+                    whole.contiguous()?
+                };
+                let conf = ck.tensor("language_model.mtp.2.confidence_head.proj.weight")?.as_dtype(mlx_rs::Dtype::Float32)?.reshape(&[-1, 1])?;
+                let markov_whole = if local < whole.shape()[0] && std::env::var("DSV41_DSPARK_GATHER_STEPS").is_err() {
+                    let w = whole.contiguous()?;
+                    w.eval()?;
+                    Some(w)
+                } else {
+                    None
+                };
+                eval([&main_proj.weight, &main_proj.scales, &main_norm, &norm, &markov_embed, &markov_head, &conf])?;
+                eprintln!("[rank {rank}/{size}] DSpark: 3 stages, targets {targets:?}, Markov head {:?}", markov_head.shape());
+                Some(Dspark { stages, fused: sf, main_proj, main_norm, norm, markov_embed, markov_head, markov_whole, conf, targets, block: 5, noise: 128799 })
+            }
+        } else {
+            None
+        };
+        Ok(Self { ends, blocks, engrams, hasher, fused, dspark })
+    }
+
+    /// DSpark's draft for the block at `pos..pos + 5` of the session in slot `slot`, whose committed token at `pos` is
+    /// `t1` (mlx-serve's `draftGraph`, greedy): `[t1, noise x 4]` through the three stages, the collapse, the last
+    /// stage's norm and the trunk's head, then the Markov chain (each position's logits plus the bigram bias of the
+    /// token chosen before it). Returns the 5 drafted tokens and each position's confidence logit.
+    pub fn draft(&self, batch: &Batch, slot: i32, pos: i32, t1: i32, group: Option<&Group>) -> Result<(Vec<i32>, Vec<f32>), Exception> {
+        self.draft_with(batch, slot, pos, t1, &Sampling::greedy(), group)
+    }
+
+    /// `draft` for a sampled request: each position's row is (logits + bias) / T plus the keyed noise the sampler will
+    /// draw that position's token with, so a draft guesses the sampler's own draw (mlx-serve's keyed drafts).
+    pub fn draft_with(&self, batch: &Batch, slot: i32, pos: i32, t1: i32, sampling: &Sampling, group: Option<&Group>) -> Result<(Vec<i32>, Vec<f32>), Exception> {
+        let t0 = std::time::Instant::now();
+        let out = self.draft_inner(batch, slot, pos, t1, sampling, group);
+        DRAFT_NS[0].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        DRAFT_NS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        out
+    }
+
+    /// The drafts of several slots in one stage pass (mlx-serve's group drafts): every slot's block (its last token, then
+    /// noise) through the stages together (`forward_drafts`), then the Markov chain a step at a time for all slots at
+    /// once (one gather a step on a tensor group where slot by slot took one a slot). Slot k gets what `draft_inner`
+    /// gives it alone, to the batched launches' rounding.
+    pub fn draft_many(&self, batch: &Batch, slots: &[i32], pos: &[i32], lasts: &[i32], samplings: &[Sampling], group: Option<&Group>) -> Result<Vec<(Vec<i32>, Vec<f32>)>, Exception> {
+        let ds = self.dspark.as_ref().ok_or_else(|| Exception::custom("DSpark is not loaded (DSV41_DSPARK=1)"))?;
+        let len = group_draft_len(slots.len(), ds.block);
+        self.draft_many_len(batch, slots, pos, lasts, samplings, len, group)
+    }
+
+    /// `draft_many` drafting `len` positions a slot (the round's whole group decides it: `group_draft_len`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_many_len(&self, batch: &Batch, slots: &[i32], pos: &[i32], lasts: &[i32], samplings: &[Sampling], len: i32, group: Option<&Group>) -> Result<Vec<(Vec<i32>, Vec<f32>)>, Exception> {
+        use mlx_rs::{ops::indexing::IndexOp, Dtype};
+        let ds = self.dspark.as_ref().ok_or_else(|| Exception::custom("DSpark is not loaded (DSV41_DSPARK=1)"))?;
+        let (b, n) = (len, slots.len() as i32);
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if pos.len() as i32 != n || lasts.len() as i32 != n || samplings.len() as i32 != n {
+            return Err(Exception::custom("draft_many: a position, a last token and a sampling for each slot"));
+        }
+        // a stage pass takes at most 16 rows: more slots go in passes of that many (6 slots x block 5 = 30 rows in one
+        // pass did not match each slot drafted alone: confidences off by up to 8.8, `--draft-many-check`; 12 rows did)
+        let per = (16 / b).max(1) as usize;
+        if slots.len() > per {
+            let mut out = Vec::with_capacity(slots.len());
+            for c in (0..slots.len()).step_by(per) {
+                let e = (c + per).min(slots.len());
+                out.extend(self.draft_many_len(batch, &slots[c..e], &pos[c..e], &lasts[c..e], &samplings[c..e], len, group)?);
+            }
+            return Ok(out);
+        }
+        let t0 = std::time::Instant::now();
+        let ids: Vec<i32> = lasts.iter().flat_map(|&t| std::iter::once(t).chain(std::iter::repeat(ds.noise).take((b - 1) as usize))).collect();
+        let (h0, pre0) = self.ends.begin(&ids)?;
+        crate::quant::set_fast(true);
+        let run = || -> Result<(Array, Array), Exception> {
+            let (mut h, mut pre) = (h0.clone(), pre0.clone());
+            for (si, st) in ds.stages.iter().enumerate() {
+                let cap = st.attn.window + 16;
+                (h, pre) = st.forward_drafts(&ds.fused[si], &h, &pre, &batch.stage_rings[si], slots, cap, pos, group)?;
+            }
+            Ok((h, pre))
+        };
+        let step = run();
+        crate::quant::set_fast(false);
+        let (h, pre) = step?;
+        let hout = crate::hc::hc_pre(&h, &pre)?;
+        // the head at decode width, 16 rows or fewer a launch (whole slots): this rank's columns, by the launch a slot
+        // alone takes (wider, `logits_with` takes the whole-vocabulary path)
+        let per = (16 / b).max(1);
+        let mut parts = Vec::new();
+        let mut k0 = 0;
+        while k0 < n {
+            let k1 = (k0 + per).min(n);
+            let (r0, r1) = (k0 * b, k1 * b);
+            parts.push(self.ends.logits_with(&h.index((r0..r1, .., ..)), &pre.index((r0..r1, ..)), &ds.norm)?);
+            k0 = k1;
+        }
+        let mut logits = if parts.len() == 1 { parts.pop().expect("one") } else { mlx_rs::ops::concatenate_axis(&parts, 0)? };
+        let mut split = group.filter(|_| self.ends.vocab_shards > 1);
+        let mut head = &ds.markov_head;
+        let mut lo = self.ends.vocab_lo;
+        let mut gathered = false;
+        if let (Some(g), Some(whole)) = (split, &ds.markov_whole) {
+            // every rank's columns of all the blocks' logits gathered once, then the chain runs whole on each rank
+            let (rows, per) = (logits.shape()[0], logits.shape()[1]);
+            let all = g.all_gather(&logits)?; // [ranks x rows, per]
+            let ranks = all.shape()[0] / rows;
+            logits = all.reshape(&[ranks, rows, per])?.transpose_axes(&[1, 0, 2])?.reshape(&[rows, ranks * per])?;
+            head = whole;
+            lo = 0;
+            split = None;
+            gathered = true;
+        }
+        let cols = logits.shape()[1];
+        // keyed noise for the sampled slots (zeros for the greedy ones) and each slot's 1 / T
+        let noise = if samplings.iter().any(|s| s.temperature > 0.0) && crate::noise::fused() {
+            // every slot's positions in one launch (zeros for the greedy slots)
+            let keys: Vec<Option<u64>> = (0..n as usize).flat_map(|k| { let (s, p) = (samplings[k], pos[k]); (1..=b).map(move |j| (s.temperature > 0.0).then(|| s.key(p + j))) }).collect();
+            Some(self.noise_rows(&keys, gathered)?.reshape(&[n, b, cols])?)
+        } else if samplings.iter().any(|s| s.temperature > 0.0) {
+            let mut parts = Vec::with_capacity(n as usize);
+            for k in 0..n as usize {
+                if samplings[k].temperature > 0.0 {
+                    let positions: Vec<i32> = (1..=b).map(|j| pos[k] + j).collect();
+                    parts.push(self.keyed_noise(&samplings[k], &positions, gathered)?);
+                } else {
+                    parts.push(Array::zeros::<f32>(&[b, cols])?);
+                }
+            }
+            Some(mlx_rs::ops::concatenate_axis(&parts, 0)?.reshape(&[n, b, cols])?)
+        } else {
+            None
+        };
+        let inv: Vec<f32> = samplings.iter().map(|s| if s.temperature > 0.0 { 1.0 / s.temperature } else { 1.0 }).collect();
+        let inv_t = Array::from_slice(&inv, &[n, 1]);
+        let logits3 = logits.reshape(&[n, b, cols])?;
+        let hout3 = hout.reshape(&[n, b, -1])?;
+        let mut cur = Array::from_slice(lasts, &[n]);
+        let (mut toks, mut confs) = (Vec::with_capacity(b as usize), Vec::with_capacity(b as usize));
+        for k in 0..b {
+            let e = ds.markov_embed.take_axis(&cur, 0)?; // [n, rank]
+            let bias = e.matmul(head.t())?.as_dtype(Dtype::Float32)?;
+            let mut row = logits3.index((.., k, ..)).add(&bias)?; // [n, cols]
+            if let Some(nz) = &noise {
+                row = row.multiply(&inv_t)?.add(nz.index((.., k, ..)))?;
+            }
+            let c = mlx_rs::ops::concatenate_axis(&[hout3.index((.., k, ..)).as_dtype(Dtype::Float32)?, e.as_dtype(Dtype::Float32)?], -1)?.matmul(&ds.conf)?;
+            let best = row.max_axis(-1, true)?; // [n, 1]
+            let at = mlx_rs::ops::indexing::argmax_axis(&row, -1, true)?.as_dtype(Dtype::Int32)?.add(Array::from_slice(&[lo], &[1]))?;
+            cur = match split {
+                Some(g) => {
+                    let pair = mlx_rs::ops::concatenate_axis(&[best, at.as_dtype(Dtype::Float32)?], 1)?; // [n, 2]
+                    let all = g.all_gather(&pair)?; // [ranks x n, 2], the vocabulary in rank order
+                    let ranks = all.shape()[0] / n;
+                    let all = all.reshape(&[ranks, n, 2])?;
+                    let r = mlx_rs::ops::indexing::argmax_axis(&all.index((.., .., 0)), 0, true)?; // [1, n]
+                    all.index((.., .., 1)).take_along_axis(&r, 0)?.reshape(&[n])?.as_dtype(Dtype::Int32)?
+                }
+                None => at.reshape(&[n])?,
+            };
+            toks.push(cur.reshape(&[n, 1])?);
+            confs.push(c.reshape(&[n, 1])?);
+        }
+        let toks = mlx_rs::ops::concatenate_axis(&toks, 1)?; // [n, b]
+        let confs = mlx_rs::ops::concatenate_axis(&confs, 1)?;
+        eval([&toks, &confs])?;
+        let (tv, cv) = (toks.as_slice::<i32>(), confs.as_slice::<f32>());
+        let bu = b as usize;
+        let out = (0..n as usize).map(|s| (tv[s * bu..(s + 1) * bu].to_vec(), cv[s * bu..(s + 1) * bu].to_vec())).collect();
+        DRAFT_NS[0].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        DRAFT_NS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(out)
+    }
+
+    fn draft_inner(&self, batch: &Batch, slot: i32, pos: i32, t1: i32, sampling: &Sampling, group: Option<&Group>) -> Result<(Vec<i32>, Vec<f32>), Exception> {
+        use mlx_rs::{ops::indexing::IndexOp, Dtype};
+        let ds = self.dspark.as_ref().ok_or_else(|| Exception::custom("DSpark is not loaded (DSV41_DSPARK=1)"))?;
+        let b = ds.block;
+        let ids: Vec<i32> = std::iter::once(t1).chain(std::iter::repeat(ds.noise).take((b - 1) as usize)).collect();
+        let (mut h, mut pre) = self.ends.begin(&ids)?;
+        crate::quant::set_fast(true);
+        let run = || -> Result<(Array, Array), Exception> {
+            let (mut h, mut pre) = (h.clone(), pre.clone());
+            for (si, st) in ds.stages.iter().enumerate() {
+                let cap = st.attn.window + 16;
+                (h, pre) = st.forward_draft(&ds.fused[si], &h, &pre, &batch.stage_rings[si], slot, cap, pos, group)?;
+            }
+            Ok((h, pre))
+        };
+        let step = run();
+        crate::quant::set_fast(false);
+        (h, pre) = step?;
+        let hout = crate::hc::hc_pre(&h, &pre)?;
+        let mut logits = self.ends.logits_with(&h, &pre, &ds.norm)?;
+        let mut split = group.filter(|_| self.ends.vocab_shards > 1);
+        let mut head = &ds.markov_head;
+        let mut lo = self.ends.vocab_lo;
+        let mut gathered = false;
+        if let (Some(g), Some(whole)) = (split, &ds.markov_whole) {
+            // every rank's columns of the block's logits gathered once (the vocabulary in rank order), then the chain
+            // runs whole on each rank: one exchange where a gather a step took five, one after the other
+            let (n, per) = (logits.shape()[0], logits.shape()[1]);
+            let all = g.all_gather(&logits)?; // [ranks x n, per]
+            let ranks = all.shape()[0] / n;
+            logits = all.reshape(&[ranks, n, per])?.transpose_axes(&[1, 0, 2])?.reshape(&[n, ranks * per])?;
+            head = whole;
+            lo = 0;
+            split = None;
+            gathered = true;
+        }
+        let sampled = sampling.temperature > 0.0;
+        let noise = if sampled {
+            let positions: Vec<i32> = (1..=b).map(|k| pos + k).collect();
+            Some(self.keyed_noise(sampling, &positions, gathered)?)
+        } else {
+            None
+        };
+        let inv_t = Array::from_slice(&[if sampled { 1.0 / sampling.temperature } else { 1.0 }], &[1]);
+        let mut cur = Array::from_slice(&[t1], &[1]);
+        let (mut toks, mut confs) = (Vec::with_capacity(b as usize), Vec::with_capacity(b as usize));
+        for k in 0..b {
+            let e = ds.markov_embed.take_axis(&cur, 0)?; // [1, rank]
+            let bias = e.matmul(head.t())?.as_dtype(Dtype::Float32)?;
+            let mut row = logits.index((k..k + 1, ..)).add(&bias)?;
+            if let Some(nz) = &noise {
+                row = row.multiply(&inv_t)?.add(nz.index((k..k + 1, ..)))?;
+            }
+            let c = mlx_rs::ops::concatenate_axis(&[hout.index((k..k + 1, ..)).as_dtype(Dtype::Float32)?, e.as_dtype(Dtype::Float32)?], -1)?.matmul(&ds.conf)?;
+            let best = row.max_axis(-1, true)?;
+            let at = mlx_rs::ops::indexing::argmax_axis(&row, -1, true)?.as_dtype(Dtype::Int32)?.add(Array::from_slice(&[lo], &[1]))?;
+            cur = match split {
+                Some(g) => {
+                    let pair = mlx_rs::ops::concatenate_axis(&[best, at.as_dtype(Dtype::Float32)?], 1)?; // [1, 2]
+                    let all = g.all_gather(&pair)?; // [ranks, 2], the vocabulary in rank order
+                    let r = mlx_rs::ops::indexing::argmax_axis(&all.index((.., 0..1)), 0, false)?;
+                    all.index((.., 1..2)).take_axis(&r, 0)?.reshape(&[1])?.as_dtype(Dtype::Int32)?
+                }
+                None => at.reshape(&[1])?,
+            };
+            toks.push(cur.clone());
+            confs.push(c);
+        }
+        let toks = mlx_rs::ops::concatenate_axis(&toks, 0)?;
+        let confs = mlx_rs::ops::concatenate_axis(&confs, 0)?.reshape(&[-1])?;
+        graph_count::count(&[&toks, &confs]);
+        let tb = std::time::Instant::now();
+        eval([&toks, &confs])?;
+        DRAFT_NS[1].fetch_add(tb.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok((toks.as_slice::<i32>().to_vec(), confs.as_slice::<f32>().to_vec()))
+    }
+
+    /// Compiles what DSpark rounds launch before they are timed: a verify of every width from 1 to 6 rows on the session
+    /// in slot `slot` (each rolled back to nothing kept, so the session is as it was) and one draft. The fused launches
+    /// compile a variant for each row count the first time it runs; a policy that picks the width round by round
+    /// otherwise pays those compiles inside its rounds and learns the stalls as the verify's price.
+    pub fn warm_rounds(&self, batch: &mut Batch, slot: i32, s: &mut Session, t1: i32, group: Option<&Group>) -> Result<(), Exception> {
+        let ds = self.dspark.as_ref().ok_or_else(|| Exception::custom("DSpark is not loaded (DSV41_DSPARK=1)"))?;
+        for r in 1..=(ds.block as usize + 1) {
+            let snap = batch.snapshot(s);
+            let block = vec![t1; r];
+            let (logits, _) = self.step_block(batch, &[slot], std::slice::from_mut(s), &[block.clone()], &ds.targets, group)?;
+            let _ = self.best_of(&logits, group)?;
+            batch.rollback(self, slot, s, &snap, &block, 0)?;
+        }
+        let _ = self.draft(batch, slot, s.position, t1, group)?;
+        Ok(())
+    }
+
+    /// One greedy DSpark round for the session in slot `slot` whose committed token at its position is `t1`
+    /// (mlx-serve's `dsparkRoundWith`): the draft, the trunk over `[t1, drafts]` as one block, the longest prefix of
+    /// drafts the trunk's own best tokens agree with, the rest rolled back, the kept rows' main rows committed.
+    /// Returns the committed tokens (the accepted drafts and the trunk's token after them) and how many were accepted.
+    pub fn dspark_round(&self, batch: &mut Batch, slot: i32, s: &mut Session, t1: i32, pol: &mut RoundPolicy, group: Option<&Group>) -> Result<(Vec<i32>, usize), Exception> {
+        self.dspark_round_with(batch, slot, s, t1, pol, &Sampling::greedy(), group)
+    }
+
+    /// `dspark_round` for a sampled request: keyed drafts, and the verify's tokens sampled with the same keys, so a
+    /// draft is accepted when it is the token the sampler draws (one-hot acceptance; the output is the sampler's).
+    #[allow(clippy::too_many_arguments)]
+    /// DSpark rounds for several slots at once (mlx-serve's `dspark_group.zig`): one stage pass drafts every slot's
+    /// block (`draft_many`), the group's verify rows are bought together (`policy::choose_group_rows`, priced by the
+    /// group's verify cost `gp.cost` at that many sessions), one block step verifies them, and each slot accepts under its
+    /// own sampling, keeps its accepted prefix and rolls the rest back. One drafting decision for the group
+    /// (`gp.drafting`); rank 0's decisions travel in one gathered vector. Returns each slot's committed tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dspark_group_round(&self, batch: &mut Batch, slots: &[i32], sessions: &mut [Session], lasts: &[i32], samplings: &[Sampling], gp: &mut RoundPolicy, group: Option<&Group>) -> Result<Vec<Vec<i32>>, Exception> {
+        use mlx_rs::ops::indexing::IndexOp;
+        let ds = self.dspark.as_ref().ok_or_else(|| Exception::custom("DSpark is not loaded (DSV41_DSPARK=1)"))?;
+        let n = slots.len();
+        if n == 0 || n > crate::policy::MAX_GROUP_ROWS || sessions.len() != n || lasts.len() != n || samplings.len() != n {
+            return Err(Exception::custom("dspark_group_round: 1 to 16 slots, each with a session, a last token and a sampling"));
+        }
+        let t0 = std::time::Instant::now();
+        crate::policy::rests_from_env();
+        let never_skip = crate::policy::NEVER_SKIP.load(std::sync::atomic::Ordering::Relaxed);
+        timeline::mark("group draft");
+        let draft = rank0_says(group, (gp.fixed || never_skip || gp.drafting.should_draft()) as i32)? != 0;
+        let pos: Vec<i32> = sessions.iter().map(|s| s.position).collect();
+        let pre_ids = if draft && engram_prefetch() { self.next_row_ids(&sessions.iter().collect::<Vec<_>>(), lasts) } else { Vec::new() };
+        let drafts: Vec<(Vec<i32>, Vec<f32>)> = std::thread::scope(|sc| -> Result<_, Exception> {
+            // the sessions' next rows' Engram rows into the row store while the drafter runs (`engram_prefetch`)
+            let reads: Vec<_> = self.engrams.iter().zip(&pre_ids).map(|((_, _, e), r)| {
+                let src = e.source();
+                sc.spawn(move || src.read(r))
+            }).collect();
+            let d = if draft { self.draft_many(batch, slots, &pos, lasts, samplings, group)? } else { vec![(Vec::new(), Vec::new()); n] };
+            for h in reads {
+                h.join().map_err(|_| Exception::custom("an Engram prefetch thread panicked"))??;
+            }
+            Ok(d)
+        })?;
+        let t1 = std::time::Instant::now();
+        if draft {
+            let ms = (t1 - t0).as_secs_f32() * 1e3;
+            gp.draft_ms = if gp.drafted == 0 { ms } else { gp.draft_ms + 0.1 * (ms - gp.draft_ms) };
+            gp.drafted += 1;
+        }
+        // the group's likeliest drafts, as many as pay at the group's verify price (rank 0's choice)
+        let mut probs_all: Vec<Vec<f32>> = Vec::new();
+        let takes: Vec<usize> = if !draft {
+            vec![0; n]
+        } else if gp.fixed {
+            let room = crate::policy::row_cap().saturating_sub(n);
+            let mut left = room;
+            drafts.iter().map(|d| { let t = d.0.len().min(left); left -= t; t }).collect()
+        } else {
+            let probs: Vec<Vec<f32>> = drafts.iter().map(|(_, c)| c.iter().map(|x| 1.0 / (1.0 + (-x).exp())).collect()).collect();
+            let refs: Vec<&[f32]> = probs.iter().map(|v| v.as_slice()).collect();
+            let v2 = crate::policy::policy_v2();
+            let (picks, _) = crate::policy::choose_group_rows(&refs, |rows| gp.draft_ms + if v2 { gp.cost.ms_v2(n, rows) } else { gp.cost.ms(n, rows) });
+            let picks: Vec<i32> = picks.iter().map(|&p| p as i32).collect();
+            probs_all = probs;
+            rank0_says_all(group, &picks)?.iter().map(|&p| p.max(0) as usize).collect()
+        };
+        let blocks: Vec<Vec<i32>> = (0..n)
+            .map(|k| {
+                let mut b = vec![lasts[k]];
+                b.extend_from_slice(&drafts[k].0[..takes[k].min(drafts[k].0.len())]);
+                b
+            })
+            .collect();
+        let snaps: Vec<VerifySnap> = sessions.iter().map(|s| batch.snapshot(s)).collect();
+        timeline::mark("group verify");
+        // `group_verify_each` (a lab switch): each session's block verified alone, row-exact as a lone round's, to
+        // tell what the batched verify's rounding does to the drafter's rings (their main rows) from the policy
+        // (each call leaves only its own session's compressor rows in `last_comp`: kept a session, put back for its
+        // rollback)
+        let mut comps: Vec<Vec<_>> = Vec::new();
+        let (logits, mh) = if crate::policy::VERIFY_EACH.load(std::sync::atomic::Ordering::Relaxed) && n > 1 {
+            let (mut ls, mut ms) = (Vec::with_capacity(n), Vec::with_capacity(n));
+            for k in 0..n {
+                let (l, m) = self.step_block(batch, &slots[k..k + 1], &mut sessions[k..k + 1], &blocks[k..k + 1], &ds.targets, group)?;
+                comps.push(batch.layers.iter().map(|l| l.last_comp.clone()).collect());
+                ls.push(l);
+                if let Some(m) = m {
+                    ms.push(m);
+                }
+            }
+            let mh = if ms.len() == n { Some(mlx_rs::ops::concatenate_axis(&ms, 0)?) } else { None };
+            (mlx_rs::ops::concatenate_axis(&ls, 0)?, mh)
+        } else {
+            self.step_block(batch, slots, sessions, &blocks, &ds.targets, group)?
+        };
+        // every row at once: row j of slot k is the prediction for position pos[k] + j + 1
+        let rows: Vec<(Sampling, i32)> = (0..n).flat_map(|k| { let (sk, pk) = (samplings[k], pos[k]); (0..blocks[k].len() as i32).map(move |j| (sk, pk + j + 1)) }).collect();
+        let early = if sample_first() { Some(self.sample_rows_start(&logits, &rows, group)?) } else { None };
+        // every block row's ring rows queued behind the verify (see `commit_prepare`), the kept ones scattered below
+        let prepared = match &mh {
+            Some(m) if !commit_late() => {
+                let at: Vec<i32> = (0..n).flat_map(|k| { let p = pos[k]; (0..blocks[k].len() as i32).map(move |j| p + j) }).collect();
+                let p = batch.commit_prepare_at(self, &at, m)?;
+                mlx_rs::transforms::async_eval(p.iter())?;
+                Some(p)
+            }
+            _ => None,
+        };
+        let best = match early {
+            Some(p) => self.sample_end(p)?,
+            None => self.sample_rows(&logits, &rows, group)?,
+        };
+        timeline::mark("group commit");
+        let t2 = std::time::Instant::now();
+        let verify_ms = (t2 - t1).as_secs_f32() * 1e3;
+        let total: usize = blocks.iter().map(|b| b.len()).sum();
+        gp.cost.sample(n, total, verify_ms);
+        let mut out = Vec::with_capacity(n);
+        let (mut off, mut accepted) = (0usize, 0usize);
+        let mut commits = Vec::with_capacity(n);
+        let mut kept_rows = Vec::with_capacity(n);
+        for k in 0..n {
+            let len = blocks[k].len();
+            let bk = &best[off..off + len];
+            let dk = &blocks[k][1..];
+            let mut a = 0;
+            while a < dk.len() && dk[a] == bk[a] {
+                a += 1;
+            }
+            let keep = a + 1;
+            if keep < len {
+                if let Some(c) = comps.get(k) {
+                    for (l, lc) in batch.layers.iter_mut().zip(c) {
+                        l.last_comp = lc.clone();
+                    }
+                }
+                batch.rollback(self, slots[k], &mut sessions[k], &snaps[k], &blocks[k], keep)?;
+            }
+            if let Some(mh) = &mh {
+                if prepared.is_none() {
+                    commits.push((slots[k], pos[k], mh.index((off as i32..(off + keep) as i32, ..))));
+                }
+            }
+            kept_rows.push((slots[k], pos[k], off as i32, keep as i32));
+            out.push(bk[..keep].to_vec());
+            gp.verified += (len - 1) as u64;
+            gp.accepted += a as u64;
+            accepted += a;
+            // by block position: verified, accepted, predicted (the chained probability the policy priced it at)
+            let mut chain = 1.0f64;
+            for j in 0..(len - 1).min(4) {
+                use std::sync::atomic::Ordering::Relaxed;
+                let pj = probs_all.get(k).and_then(|p| p.get(j)).copied().unwrap_or(0.0) as f64;
+                chain *= pj;
+                gp.predicted += chain;
+                crate::policy::GROUP_POS[j][0].fetch_add(1, Relaxed);
+                crate::policy::GROUP_POS[j][1].fetch_add((j < a) as u64, Relaxed);
+                crate::policy::GROUP_POS[j][2].fetch_add((chain * 1e6) as u64, Relaxed);
+            }
+            off += len;
+        }
+        // every slot's kept main rows into the drafter's rings at once
+        match &prepared {
+            Some(p) => batch.commit_prepared_many(self, p, &kept_rows)?,
+            None => batch.commit_main_many(self, &commits)?,
+        }
+        if draft && !gp.fixed {
+            // what the accepted drafts saved (plain group steps: one gives every slot a token) against what the round
+            // spent beyond one plain group step
+            let plain = gp.cost.plain_ms(n);
+            gp.drafting.record(accepted as f32 * plain / n as f32, gp.draft_ms + (verify_ms - plain).max(0.0));
+        }
+        // the round's state writes go to the GPU now (as a lone slot's round does)
+        let mut pend: Vec<&Array> = batch.stage_rings.iter().collect();
+        for l in &batch.layers {
+            pend.push(&l.ring);
+            if let Some(c) = &l.carry {
+                pend.push(c);
+            }
+        }
+        for s in sessions.iter() {
+            pend.extend(s.pending());
+        }
+        mlx_rs::transforms::async_eval(pend)?;
+        let t3 = std::time::Instant::now();
+        for (i, d) in [t1 - t0, t2 - t1, t3 - t2].iter().enumerate() {
+            GROUP_ROUND_NS[i].fetch_add(d.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        GROUP_ROUND_COUNT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        GROUP_ROUND_COUNT[1].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        GROUP_ROUND_COUNT[2].fetch_add(total as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(out)
+    }
+
+    pub fn dspark_round_with(&self, batch: &mut Batch, slot: i32, s: &mut Session, t1: i32, pol: &mut RoundPolicy, sampling: &Sampling, group: Option<&Group>) -> Result<(Vec<i32>, usize), Exception> {
+        use mlx_rs::ops::indexing::IndexOp;
+        let ds = self.dspark.as_ref().ok_or_else(|| Exception::custom("DSpark is not loaded (DSV41_DSPARK=1)"))?;
+        let t0 = std::time::Instant::now();
+        // whether this round drafts (a round that does not is a plain step that still commits its main row)
+        static NEVER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let never = *NEVER.get_or_init(|| std::env::var("DSV41_DSPARK_NEVER").is_ok());
+        // Every rank must run the same round: the policy reads each rank's own clock, so rank 0's decisions are the
+        // round's (mlx-serve: "rank 0's plan decides"), each sent in one small gather.
+        let draft = rank0_says(group, (!never && (pol.fixed || pol.drafting.should_draft())) as i32)? != 0;
+        lone_tick(0, t0);
+        timeline::mark("dspark draft");
+        let pre_ids = if draft && engram_prefetch() { self.next_row_ids(&[&*s], &[t1]) } else { Vec::new() };
+        let (drafts, conf) = std::thread::scope(|sc| -> Result<_, Exception> {
+            let reads: Vec<_> = self.engrams.iter().zip(&pre_ids).map(|((_, _, e), r)| {
+                let src = e.source();
+                sc.spawn(move || src.read(r))
+            }).collect();
+            let d = if draft { self.draft_with(batch, slot, s.position, t1, sampling, group)? } else { (Vec::new(), Vec::new()) };
+            for h in reads {
+                h.join().map_err(|_| Exception::custom("an Engram prefetch thread panicked"))??;
+            }
+            Ok(d)
+        })?;
+        timeline::mark("dspark verify");
+        let t1_ = std::time::Instant::now();
+        if draft {
+            let ms = (t1_ - t0).as_secs_f32() * 1e3;
+            pol.draft_ms = if pol.drafted == 0 { ms } else { pol.draft_ms + 0.1 * (ms - pol.draft_ms) };
+            pol.drafted += 1;
+        }
+        // the drafts worth their verify rows: each accepted (given the ones before were) at the sigmoid of its
+        // calibrated confidence logit, priced by the measured verify cost
+        let p: Vec<f32> = conf.iter().map(|c| 1.0 / (1.0 + (-c).exp())).collect();
+        let take = if !draft {
+            0
+        } else if pol.fixed {
+            drafts.len()
+        } else {
+            // a round's time is its draft and its verify: pricing the verify alone made one draft look best, and the
+            // drafting check then found drafting did not pay (window 24)
+            let (picks, _) = crate::policy::choose_group_rows(&[&p], |rows| pol.draft_ms + pol.cost.ms(1, rows));
+            let tr = std::time::Instant::now();
+            let v = rank0_says(group, picks[0] as i32)? as usize;
+            lone_tick(2, tr);
+            v
+        };
+        let drafts = &drafts[..take];
+        let mut chain = 1.0f64;
+        for &pk in &p[..take] {
+            chain *= pk as f64;
+            pol.predicted += chain;
+        }
+        let mut block = vec![t1];
+        block.extend_from_slice(drafts);
+        let tb = std::time::Instant::now();
+        let snap = batch.snapshot(s);
+        let pos0 = s.position;
+        let (logits, mh) = self.step_block(batch, &[slot], std::slice::from_mut(s), &[block.clone()], &ds.targets, group)?;
+        let positions: Vec<i32> = (1..=block.len() as i32).map(|k| pos0 + k).collect();
+        // `sample_first`: the verdict's launches go to the GPU ahead of the commit's projections
+        let early = if sample_first() { Some(self.sample_start(&logits, sampling, &positions, group)?) } else { None };
+        // every block row's ring rows queued behind the verify (`DSV41_COMMIT_LATE=1`: made after the verdict, as
+        // before); the verdict then only scatters the kept ones
+        let prepared = match &mh {
+            Some(m) if !commit_late() => {
+                let p = batch.commit_prepare(self, pos0, m)?;
+                mlx_rs::transforms::async_eval(p.iter())?;
+                Some(p)
+            }
+            _ => None,
+        };
+        lone_tick(3, tb);
+        let tw = std::time::Instant::now();
+        let best = match early {
+            Some(p) => self.sample_end(p)?,
+            None => self.sample_of(&logits, sampling, &positions, group)?,
+        };
+        lone_tick(4, tw);
+        timeline::mark("dspark commit");
+        let t2 = std::time::Instant::now();
+        let mut a = 0;
+        while a < drafts.len() && drafts[a] == best[a] {
+            a += 1;
+        }
+        let keep = a + 1;
+        let verify_ms = (t2 - t1_).as_secs_f32() * 1e3;
+        pol.cost.sample(1, block.len(), verify_ms);
+        if draft && !pol.fixed {
+            // what the accepted drafts saved (plain steps) against what the round spent beyond a plain step
+            let plain = pol.cost.plain_ms(1);
+            pol.drafting.record(a as f32 * plain, pol.draft_ms + (verify_ms - plain).max(0.0));
+        }
+        pol.verified += take as u64;
+        pol.accepted += a as u64;
+        if keep < block.len() {
+            batch.rollback(self, slot, s, &snap, &block, keep)?;
+        }
+        match (&prepared, mh) {
+            (Some(p), _) => batch.commit_prepared(self, slot, pos0, p, keep as i32)?,
+            (None, Some(mh)) => batch.commit_main(self, slot, pos0, &mh.index((..keep as i32, ..)))?,
+            (None, None) => {}
+        }
+        // the round's state writes go to the GPU now: left lazy, they ran inside the next draft's wait (a draft took
+        // 4.24 ms in rounds against 3.54 ms alone on four Macs, window 49); queued here they overlap the host's next
+        // policy and graph. `DSV41_ROUND_LAZY=1` leaves them lazy.
+        static LAZY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*LAZY.get_or_init(|| std::env::var("DSV41_ROUND_LAZY").is_ok()) {
+            let mut pend: Vec<&Array> = batch.stage_rings.iter().collect();
+            for l in &batch.layers {
+                pend.push(&l.ring);
+                if let Some(c) = &l.carry {
+                    pend.push(c);
+                }
+            }
+            pend.extend(s.pending());
+            mlx_rs::transforms::async_eval(pend)?;
+        }
+        static DTIME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *DTIME.get_or_init(|| std::env::var("DSV41_DSPARK_TIME").is_ok()) {
+            // the commit's arrays, so the next round's draft does not absorb them
+            for r in &batch.stage_rings {
+                r.eval()?;
+            }
+        }
+        let t3 = std::time::Instant::now();
+        for (i, d) in [t1_ - t0, t2 - t1_, t3 - t2].iter().enumerate() {
+            ROUND_NS[i].fetch_add(d.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok((best[..keep].to_vec(), a))
+    }
+
+    /// The Engram row ids, table by table, of each session's next row (`next[i]` after `sessions[i]`'s history), the
+    /// histories left as they are: the ids the verify's first row of each session asks for.
+    fn next_row_ids(&self, sessions: &[&Session], next: &[i32]) -> Vec<Vec<i64>> {
+        self.engrams
+            .iter()
+            .enumerate()
+            .map(|(k, (_, table, _))| {
+                let mut v = Vec::new();
+                for (s, &t) in sessions.iter().zip(next) {
+                    let mut h = s.history[k].clone();
+                    v.extend(self.hasher.rows(*table, &[t], &mut h));
+                }
+                v
+            })
+            .collect()
+    }
+
+    /// The Engram readers' counts so far, summed over the tables: (distinct rows asked for, rows from the drive, drive
+    /// microseconds).
+    pub fn engram_reads(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.engrams.iter().filter_map(|(_, _, e)| e.reader.as_ref()).fold((0, 0, 0), |a, r| (a.0 + r.stats.distinct.load(Relaxed), a.1 + r.stats.from_drive.load(Relaxed), a.2 + r.stats.drive_us.load(Relaxed)))
+    }
+
+    pub fn session(&self) -> Session {
+        Session {
+            windows: self.blocks.iter().map(|_| WindowState::default()).collect(),
+            sparse: self.blocks.iter().map(|_| SparseState::default()).collect(),
+            history: self.engrams.iter().map(|_| [-1i64; 3]).collect(),
+            main_rows: None,
+            position: 0,
+            all_logits: false,
+        }
+    }
+
+    /// Reads `ids` after what the session holds and returns the logits [ids, vocabulary] (float32).
+    pub fn extend(&self, s: &mut Session, ids: &[i32], group: Option<&Group>) -> Result<Array, Exception> {
+        self.extend_given(s, ids, group, None)
+    }
+
+    /// A prompt read in calls of `chunk` tokens (0, or a prompt no longer than that: one call), as the production
+    /// server reads one in 8,192-token chunks: each call after the first finds its Engram rows (this rank's share)
+    /// already read, on a thread that ran beside the call before it (`DSV41_PROMPT_AHEAD=0`: each call reads its
+    /// own). One call read 32K / 64K / 128K tokens in 7.1 / 13.7 / 54.1 s on four Macs, the production server
+    /// 3.9 / 7.0 / 14.6 s (window 69, 2026-11-28). Returns the last call's logits.
+    pub fn extend_chunked(&self, s: &mut Session, ids: &[i32], group: Option<&Group>, chunk: usize) -> Result<Array, Exception> {
+        let widths = prompt_call_widths(ids.len(), chunk);
+        if widths.len() <= 1 {
+            return self.extend(s, ids, group);
+        }
+        self.extend_calls(s, ids, &widths, group, false)
+    }
+
+    /// `extend_chunked`'s calls over `ids` with these widths (`prompt_call_widths` of the whole read, or a run of them):
+    /// every call but the last defers its decoder tail, and the last too when `last_defers` (a part of a longer read
+    /// whose last call is still to come); the Engram rows of each call after the first read behind the call before.
+    /// The same widths and deferral give the same session whether the calls run in one go or in parts.
+    pub fn extend_calls(&self, s: &mut Session, ids: &[i32], widths: &[usize], group: Option<&Group>, last_defers: bool) -> Result<Array, Exception> {
+        Ok(self.extend_calls_ahead(s, ids, widths, group, last_defers, None, None)?.0)
+    }
+
+    /// `extend_calls` with the Engram read-ahead carried across parts of a long read: `first_given` are the first call's
+    /// rows already read (by the part before), and `next_first` the next part's first call, whose rows are read behind
+    /// this part's last call and handed back (the same rows that call would read itself).
+    #[allow(clippy::too_many_arguments)]
+    pub fn extend_calls_ahead(
+        &self,
+        s: &mut Session,
+        ids: &[i32],
+        widths: &[usize],
+        group: Option<&Group>,
+        last_defers: bool,
+        mut first_given: Option<Vec<crate::engram::RawRows>>,
+        next_first: Option<&[i32]>,
+    ) -> Result<(Array, Option<Vec<crate::engram::RawRows>>), Exception> {
+        if widths.iter().sum::<usize>() != ids.len() || widths.is_empty() || widths.contains(&0) {
+            return Err(Exception::custom("extend_calls: the widths do not cover the tokens"));
+        }
+        let mut parts: Vec<&[i32]> = Vec::with_capacity(widths.len());
+        let mut off = 0;
+        for &w in widths {
+            parts.push(&ids[off..off + w]);
+            off += w;
+        }
+        let share = group
+            .filter(|g| g.size() > 1 && std::env::var("DSV41_ENGRAM_UNSHARED").is_err())
+            .map(|g| crate::engram_store::Share { rank: g.rank() as u8, size: g.size() as u8 });
+        // every call's row ids, from the n-gram history as that call will find it (each call moves the session's own)
+        let mut hist = s.history.clone();
+        let mut row_ids: Vec<Vec<Vec<i64>>> =
+            parts.iter().map(|p| self.engrams.iter().enumerate().map(|(k, (_, table, _))| self.hasher.rows(*table, p, &mut hist[k])).collect()).collect();
+        // the next part's first call, from the history as this part leaves it
+        let next_ids: Option<Vec<Vec<i64>>> = next_first.map(|p| self.engrams.iter().enumerate().map(|(k, (_, table, _))| self.hasher.rows(*table, p, &mut hist[k])).collect());
+        if let Some(n) = next_ids {
+            row_ids.push(n);
+        }
+        let ahead = std::env::var("DSV41_PROMPT_AHEAD").map(|v| v != "0").unwrap_or(true) && !self.engrams.is_empty();
+        let sources: Vec<crate::engram::Source<'_>> = self.engrams.iter().map(|(_, _, e)| e.source()).collect();
+        let carry_next = next_first.is_some() && !self.engrams.is_empty();
+        std::thread::scope(|sc| -> Result<(Array, Option<Vec<crate::engram::RawRows>>), Exception> {
+            let srcs = &sources;
+            let mut next: Option<std::thread::ScopedJoinHandle<'_, Result<Vec<crate::engram::RawRows>, Exception>>> = None;
+            let mut logits = None;
+            // `DSV41_CHUNK_TIME=1`: each call's time on stderr; the GPU timeline's phases carry the call's number
+            let timed = std::env::var("DSV41_CHUNK_TIME").is_ok();
+            let prefix = timeline::prefix();
+            // Engram reads, summed over the tables: (distinct rows, rows from the drive, drive microseconds)
+            let reads = || -> (u64, u64, u64) {
+                use std::sync::atomic::Ordering::Relaxed;
+                self.engrams.iter().filter_map(|(_, _, e)| e.reader.as_ref()).fold((0, 0, 0), |a, r| (a.0 + r.stats.distinct.load(Relaxed), a.1 + r.stats.from_drive.load(Relaxed), a.2 + r.stats.drive_us.load(Relaxed)))
+            };
+            for (i, p) in parts.iter().enumerate() {
+                let tc = std::time::Instant::now();
+                let at = s.position;
+                let r0 = reads();
+                timeline::set_prefix(&format!("{prefix}c{i:02} "));
+                // the first call's rows read here when read-ahead is on (timed as this call's wait; its layer 0 waited
+                // for them anyway), every later call's by the read-ahead thread during the call before
+                let given = match next.take() {
+                    Some(h) => Some(h.join().map_err(|_| Exception::custom("an Engram read-ahead thread panicked"))??),
+                    None if i == 0 && first_given.is_some() => first_given.take(),
+                    None if ahead && i == 0 => Some(
+                        srcs.iter()
+                            .zip(&row_ids[0])
+                            .map(|(src, ids)| match share {
+                                Some(sh) => src.read_share(ids, sh),
+                                None => src.read(ids),
+                            })
+                            .collect::<Result<Vec<_>, _>>()?,
+                    ),
+                    None => None,
+                };
+                let waited = tc.elapsed();
+                // the next call's rows behind this call (and behind the last call, the next part's first call's)
+                if (ahead && i + 1 < parts.len()) || (carry_next && i + 1 == parts.len()) {
+                    let r = &row_ids[i + 1];
+                    next = Some(sc.spawn(move || {
+                        srcs.iter()
+                            .zip(r)
+                            .map(|(src, ids)| match share {
+                                Some(sh) => src.read_share(ids, sh),
+                                None => src.read(ids),
+                            })
+                            .collect()
+                    }));
+                }
+                // every call but the last defers its decoder tail (`DSV41_CED_DEFER=0`: each call runs its own)
+                static DEFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let defer = (i + 1 < parts.len() || last_defers) && *DEFER.get_or_init(|| std::env::var("DSV41_CED_DEFER").map(|v| v != "0").unwrap_or(true));
+                CED_DEFER_TAIL.with(|c| c.set(defer));
+                let out = self.extend_given(s, p, group, given);
+                CED_DEFER_TAIL.with(|c| c.set(false));
+                logits = Some(out?);
+                if timed {
+                    let r1 = reads();
+                    eprintln!("[chunk] {i}: {} tokens at {at}: {:.0} ms, {:.0} ms of it waiting for Engram rows; reads while it ran: {} distinct rows, {} from the drive ({:.0} ms of drive reads)",
+                        p.len(), tc.elapsed().as_secs_f64() * 1e3, waited.as_secs_f64() * 1e3, r1.0 - r0.0, r1.1 - r0.1, (r1.2 - r0.2) as f64 / 1e3);
+                }
+                // `DSV41_PREFILL_CLEAR_EVERY=n`: MLX's parked buffers released after every nth call (the serving
+                // endpoint's MLX_SERVE_PREFILL_CLEAR_EVERY; its calls of one prompt reuse the buffers of the call before)
+                static EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                let every = *EVERY.get_or_init(|| std::env::var("DSV41_PREFILL_CLEAR_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+                if every > 0 && (i + 1) % every == 0 && i + 1 < parts.len() {
+                    unsafe { mlx_sys::mlx_clear_cache() };
+                }
+            }
+            timeline::set_prefix(&prefix);
+            // `DSV41_CLEAR_AFTER_READ=1`: MLX's parked buffers released at the end of a prompt read of several calls
+            // (the serving endpoint releases them at every prompt's end): decode steps then find no prompt-sized
+            // buffers parked
+            static AFTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *AFTER.get_or_init(|| std::env::var("DSV41_CLEAR_AFTER_READ").map(|v| v != "0").unwrap_or(false)) {
+                let (a, c, _) = mlx_memory();
+                unsafe { mlx_sys::mlx_clear_cache() };
+                if timed {
+                    eprintln!("[mlx-cache] after a read of {} calls: active {a:.1} GB, {c:.1} GB parked, released", parts.len());
+                }
+            }
+            let carried = match next.take() {
+                Some(h) => Some(h.join().map_err(|_| Exception::custom("an Engram read-ahead thread panicked"))??),
+                None => None,
+            };
+            Ok((logits.ok_or_else(|| Exception::custom("extend_chunked: no tokens"))?, carried))
+        })
+    }
+
+    /// `extend` with the call's Engram rows already read (`extend_chunked`), or None to read them in the call.
+    fn extend_given(&self, s: &mut Session, ids: &[i32], group: Option<&Group>, given: Option<Vec<crate::engram::RawRows>>) -> Result<Array, Exception> {
+        let mut logits = self.extend_lazy_given(s, ids, group, None, given)?;
+        // a split head's logits are this rank's columns whenever the head ran at decode width: a decode call, and a
+        // prompt-width call's last row (gathering them was missed for the latter, and every rank then took the best
+        // token of its own quarter of the vocabulary into the first decode step)
+        let local = self.ends.vocab_shards > 1 && logits.shape()[1] * self.ends.vocab_shards == self.ends.head_f32.shape()[0];
+        if let (Some(g), true) = (group, local) {
+            // decode width with the vocabulary split: every rank's columns, in rank order, are the whole row
+            let (t, per, n) = (logits.shape()[0], logits.shape()[1], self.ends.vocab_shards);
+            logits = g.all_gather(&logits)?.reshape(&[n, t, per])?.transpose_axes(&[1, 0, 2])?.reshape(&[t, n * per])?;
+        }
+        if ids.len() <= 16 {
+            graph_count::count(&[&logits]);
+        }
+        let t0 = std::time::Instant::now();
+        logits.eval()?;
+        if ids.len() <= 16 { tick(3, t0); }
+        Ok(logits)
+    }
+
+    /// `extend` without the final evaluation; `dep` (any array) is added to the step's input times zero, so a chain
+    /// of steps can be timed under one evaluation with every step's whole output on it (fused decode steps only
+    /// stay lazy; other paths evaluate a layer at a time as before).
+    pub fn extend_lazy(&self, s: &mut Session, ids: &[i32], group: Option<&Group>, dep: Option<&Array>) -> Result<Array, Exception> {
+        self.extend_lazy_given(s, ids, group, dep, None)
+    }
+
+    fn extend_lazy_given(&self, s: &mut Session, ids: &[i32], group: Option<&Group>, dep: Option<&Array>, given: Option<Vec<crate::engram::RawRows>>) -> Result<Array, Exception> {
+        // a prompt-width call shares its index rows across the group (`attn::SplitGuard`; `DSV41_IDX_ROW_SPLIT=0` off)
+        let _split = crate::attn::SplitGuard::set(if ids.len() > 16 { group } else { None });
+        // rows read ahead, a table each (the prompt path only)
+        let given: Vec<Option<crate::engram::RawRows>> = given.map(|v| v.into_iter().map(Some).collect()).unwrap_or_default();
+        let decode = ids.len() <= 16;
+        // rows read ahead: every table's exchange of the ranks' codes and its decode built and started NOW, before
+        // layer 0, so the exchange (on the CPU stream) runs beside the first layers' GPU work instead of being queued
+        // inside the Engram layer's graph (mlx-serve starts its codes exchange as soon as it is built);
+        // `DSV41_ENGRAM_EARLY_SUM=0`: built at the layer, as before
+        static EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let early = !decode && *EARLY.get_or_init(|| std::env::var("DSV41_ENGRAM_EARLY_SUM").map(|v| v != "0").unwrap_or(true));
+        let share_now = group.filter(|g| g.size() > 1 && std::env::var("DSV41_ENGRAM_UNSHARED").is_err());
+        let mut summed: Vec<Option<Array>> = Vec::with_capacity(given.len());
+        let mut given = given;
+        if early {
+            for g in given.iter_mut() {
+                summed.push(match g.take() {
+                    Some(raw) => {
+                        let r = crate::engram::Engram::rows_summed(raw, share_now)?;
+                        mlx_rs::transforms::async_eval([&r])?;
+                        Some(r)
+                    }
+                    None => None,
+                });
+            }
+        }
+        if decode {
+            timeline::mark("decode");
+        }
+        let t_all = std::time::Instant::now();
+        let (mut h, mut pre) = self.ends.begin(ids)?;
+        if let Some(d) = dep {
+            let z = d.sum(None)?.multiply(Array::from_slice(&[0.0f32], &[1]))?.as_dtype(h.dtype())?;
+            h = h.add(z.reshape(&[1, 1, 1])?)?;
+        }
+        let mut shared = Shared::default();
+        // Every table's row ids first (each table's history moves once a call). A decode step reads the rows on
+        // threads of their own from here on, and the layers before a lookup go to the GPU before the step waits for
+        // its rows (`async_eval`), as mlx-serve reads a step's rows beside its forward.
+        let skip_engram = decode && std::env::var("DSV41_ABLATE_ENGRAM").is_ok();
+        // `DSV41_ASYNC_EVERY=k`: a decode step's graph goes to the GPU every k layers (default 1, 6-10% faster than once at the end on one Mac; 0: once).
+        let async_every: usize = if decode { std::env::var("DSV41_ASYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1) } else { 0 };
+        // prompt-width calls too: their rows (24 a token a table, mostly from the drive) are read while the layers
+        // before each lookup run (`DSV41_ENGRAM_SYNC=1` reads them at the lookup)
+        let early = !skip_engram && std::env::var("DSV41_ENGRAM_SYNC").is_err();
+        let t0 = std::time::Instant::now();
+        let row_ids: Vec<Vec<i64>> = if skip_engram {
+            Vec::new()
+        } else {
+            self.engrams.iter().enumerate().map(|(k, (_, table, _))| self.hasher.rows(*table, ids, &mut s.history[k])).collect()
+        };
+        if decode { tick(0, t0); }
+        // CED (mlx-serve's causal encoder-decoder prefill): from the last key source on, every layer reads ratio-1
+        // compressed rows and its own window, so a prompt-width call in the server's flavour runs those layers over its
+        // last `window` rows only, after that layer's compressed rows of the rows before them are made; the tail's
+        // window starts at its first row, as the server's replay does (`DSV41_CED=0` runs every layer over every row).
+        let ced_split = if !decode && crate::attn::server_flavour() && std::env::var("DSV41_CED").map(|v| v != "0").unwrap_or(true) {
+            self.ced_split().filter(|_| ids.len() as i32 >= self.window() + 256)
+        } else {
+            None
+        };
+        let mut pos = s.position;
+        let mut deferred = false;
+        let n_groups = if decode { 1 } else { prompt_groups(ids.len(), group.is_some_and(|g| g.size() > 1)) };
+        let mut gs: Vec<PromptGroup> = Vec::new();
+        let (mut main_parts, mut main_at): (Vec<Array>, i32) = (Vec::new(), 0);
+        std::thread::scope(|sc| -> Result<(), Exception> {
+            // A prompt-width call in a tensor group reads each row once across the ranks (each its share, then the
+            // ranks' decoded parts summed: every row is non-zero in one part, so the sum is exact). On four Macs an
+            // 8,192-token prompt otherwise waited about 1.2 s a table for every rank to read every row from its drive.
+            let share = group.filter(|g| !decode && g.size() > 1 && std::env::var("DSV41_ENGRAM_UNSHARED").is_err()).map(|g| crate::engram_store::Share { rank: g.rank() as u8, size: g.size() as u8 });
+            // The tables' reads one after another, in layer order (`DSV41_ENGRAM_SERIAL=0`: all at once): the first
+            // table's rows are needed right after layer 0 (new text waited ~0.35 s for them at 8K on four Macs) while
+            // the second's are not needed for another dozen layers, and both at once share the drive.
+            static SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let serial = !decode && *SERIAL.get_or_init(|| std::env::var("DSV41_ENGRAM_SERIAL").map(|v| v != "0").unwrap_or(true));
+            let n_tables = self.engrams.len();
+            let mut waits: Vec<Option<std::sync::mpsc::Receiver<()>>> = (0..n_tables).map(|_| None).collect();
+            let mut signals: Vec<Option<std::sync::mpsc::Sender<()>>> = (0..n_tables).map(|_| None).collect();
+            if serial {
+                for k in 1..n_tables {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    signals[k - 1] = Some(tx);
+                    waits[k] = Some(rx);
+                }
+            }
+            // Lab: `DSV41_ENGRAM_DELAY_MS=d` (or `d0,d1` a table) holds each prompt-width table read d ms before it
+            // starts (after the table before it, when chained), to give rows from the row store a drive read's timing
+            // without the drive; `DSV41_ENGRAM_DELAY_SPIN=1` holds it on a busy thread instead of a sleeping one.
+            static DELAY: std::sync::OnceLock<(Vec<u64>, bool)> = std::sync::OnceLock::new();
+            let delays = DELAY.get_or_init(|| {
+                let v: Vec<u64> = std::env::var("DSV41_ENGRAM_DELAY_MS").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
+                (v, std::env::var("DSV41_ENGRAM_DELAY_SPIN").is_ok())
+            });
+            let delay_of = |k: usize| -> u64 { if decode || delays.0.is_empty() { 0 } else { delays.0[k.min(delays.0.len() - 1)] } };
+            let spin_hold = delays.1;
+            let mut reads: Vec<Option<std::thread::ScopedJoinHandle<'_, Result<crate::engram::RawRows, Exception>>>> = if early && given.is_empty() {
+                self.engrams
+                    .iter()
+                    .zip(&row_ids)
+                    .zip(waits.into_iter().zip(signals))
+                    .enumerate()
+                    .map(|(k, (((_, _, e), r), (wait, signal)))| {
+                        let src = e.source();
+                        let delay_ms = delay_of(k);
+                        Some(sc.spawn(move || {
+                            if let Some(w) = wait {
+                                let _ = w.recv();
+                            }
+                            if delay_ms > 0 {
+                                let until = std::time::Instant::now() + std::time::Duration::from_millis(delay_ms);
+                                if spin_hold {
+                                    while std::time::Instant::now() < until {
+                                        std::hint::spin_loop();
+                                    }
+                                } else {
+                                    std::thread::sleep(until - std::time::Instant::now());
+                                }
+                            }
+                            let out = match share {
+                                Some(sh) => src.read_share(r, sh),
+                                None => src.read(r),
+                            };
+                            if let Some(t) = signal {
+                                let _ = t.send(());
+                            }
+                            out
+                        }))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for (layer, block) in self.blocks.iter().enumerate() {
+                if !decode {
+                    lab_hold(layer)?;
+                }
+                if !gs.is_empty() && Some(layer) == ced_split {
+                    (h, pre, shared) = merge_groups(std::mem::take(&mut gs))?;
+                }
+                if Some(layer) == ced_split && !decode && CED_DEFER_TAIL.with(|c| c.get()) {
+                    // a chunk that is not the prompt's last (mlx-serve's CED_DEFER): every row's compressed rows at the
+                    // key source, and no tail: the decoder layers' window rows of a chunk's last rows are read by no later
+                    // row (the next chunk's tail starts its window at its own first row) and its logits by nobody
+                    if let Block::Sparse(b) = block {
+                        b.ced_compress(&h, &pre, pos, &mut s.sparse[layer])?;
+                    }
+                    deferred = true;
+                    break;
+                }
+                if Some(layer) == ced_split {
+                    let skip = h.shape()[0] - self.window();
+                    if let Block::Sparse(b) = block {
+                        b.ced_compress(&h.index((..skip, .., ..)), &pre.index((..skip, ..)), pos, &mut s.sparse[layer])?;
+                    }
+                    h = h.index((skip.., .., ..));
+                    pre = pre.index((skip.., ..));
+                    pos += skip;
+                }
+                if let Some(k) = self.engrams.iter().position(|e| e.0 == layer).filter(|_| !skip_engram) {
+                    let (_, _, engram) = &self.engrams[k];
+                    let t0 = std::time::Instant::now();
+                    let timed = !decode && std::env::var("DSV41_TIME_PROMPT").is_ok();
+                    let early_rows = summed.get_mut(k).and_then(Option::take);
+                    let ahead = given.get_mut(k).and_then(Option::take);
+                    let rows = if let Some(r) = early_rows { r } else { match (ahead, reads.get_mut(k).and_then(Option::take)) {
+                        (Some(raw), _) => {
+                            // read ahead (`extend_chunked`): this rank's share, the ranks' parts summed as below
+                            crate::engram::Engram::rows_summed(raw, group.filter(|_| share.is_some()))?
+                        }
+                        (None, Some(handle)) => {
+                            if layer > 0 && decode {
+                                graph_count::count(&[&h, &pre]);
+                                mlx_rs::transforms::async_eval([&h, &pre])?;
+                            }
+                            if timed {
+                                h.eval()?;
+                            }
+                            let tj = std::time::Instant::now();
+                            if !decode && *HOLD_GPU {
+                                gpu_busy_until(|| handle.is_finished())?;
+                            }
+                            let raw = handle.join().map_err(|_| Exception::custom("an Engram read thread panicked"))??;
+                            let td = std::time::Instant::now();
+                            // a prompt-width call's rows: the ranks' parts summed as codes, decoded on the GPU; a
+                            // decode step's few rows keep the host decode
+                            let r = if decode {
+                                let mut r = crate::engram::Engram::rows_from(raw)?;
+                                if let (Some(g), Some(_)) = (group, share) {
+                                    r = g.all_sum(&r)?;
+                                }
+                                r
+                            } else {
+                                crate::engram::Engram::rows_summed(raw, group.filter(|_| share.is_some()))?
+                            };
+                            if timed {
+                                r.eval()?;
+                                eprintln!("[prompt-time] layer {layer}: waited {:.1} ms for the rows, decoded them in {:.1} ms", (td - tj).as_secs_f64() * 1e3, td.elapsed().as_secs_f64() * 1e3);
+                            }
+                            r
+                        }
+                        (None, None) => engram.rows(&row_ids[k])?,
+                    } };
+                    if decode { tick(4, t0); }
+                    let t0 = std::time::Instant::now();
+                    // decode steps take the fused launches here too (the FP8 rounding in one launch, the gate in one)
+                    crate::quant::set_fast(decode && !self.fused.is_empty());
+                    let tf = std::time::Instant::now();
+                    if gs.is_empty() {
+                        let step = engram.forward_rows(&h, rows);
+                        crate::quant::set_fast(false);
+                        h = step?.0;
+                    } else {
+                        // a chunk in row groups: each group's rows of the table
+                        crate::quant::set_fast(false);
+                        for g in gs.iter_mut() {
+                            g.h = engram.forward_rows(&g.h, rows.index((g.lo..g.hi, ..)))?.0;
+                        }
+                    }
+                    if !decode && std::env::var("DSV41_TIME_PROMPT").is_ok() {
+                        h.eval()?;
+                        eprintln!("[prompt-time] layer {layer}: projection and gate {:.1} ms", tf.elapsed().as_secs_f64() * 1e3);
+                    }
+                    if decode && std::env::var("DSV41_TIME_ENGRAM").is_ok() { h.eval()?; tick(1, t0); }
+                }
+                if let (Some(f), true) = (self.fused.get(layer), ids.len() <= 16) {
+                    if timeline::layers_marked() {
+                        timeline::mark(&format!("L{layer:02}"));
+                    }
+                    crate::quant::set_fast(true);
+                    let step = match block {
+                        Block::Window(b) => b.forward_fused_tp(f, &h, &pre, s.position, &mut s.windows[layer], group),
+                        Block::Sparse(b) => b.forward_fused_tp(f, &h, &pre, s.position, &mut s.sparse[layer], &mut shared, group),
+                    };
+                    crate::quant::set_fast(false);
+                    (h, pre) = step?;
+                    // mlx-serve hands a decode step's layers to the GPU as they are built (its
+                    // MLX_SERVE_DSV41_ASYNC_EVERY, 1 best there), so the GPU runs a layer while the host builds the
+                    // next instead of waiting for the whole step's graph.
+                    if async_every > 0 && (layer + 1) % async_every == 0 {
+                        graph_count::count(&[&h, &pre]);
+                        mlx_rs::transforms::async_eval([&h, &pre])?;
+                    }
+                    continue;
+                }
+                crate::block::set_prompt_gu(self.fused.get(layer).map(|f| f.moe.gu().clone()));
+                // the server's flavour: the fused mixing launches and prompt experts (`DSV41_PROMPT_MIX_STOCK=1` keeps the
+                // op chains of `forward_tp`)
+                if let (Some(ds), false, true) = (&self.dspark, decode, gs.is_empty()) {
+                    if let Some(t) = ds.targets.iter().position(|&x| x == layer) {
+                        let m = h.as_dtype(mlx_rs::Dtype::Float32)?.mean_axis(1, false)?.as_dtype(mlx_rs::Dtype::Bfloat16)?;
+                        if t == 0 {
+                            main_parts.clear();
+                            main_at = pos;
+                        }
+                        main_parts.push(m);
+                    }
+                }
+                let prompt_fused = self.fused.get(layer).filter(|_| crate::attn::server_flavour() && std::env::var("DSV41_PROMPT_MIX_STOCK").is_err() && std::env::var("DSV41_PROMPT_MOE_STOCK").is_err() && std::env::var("DSV41_ABLATE_PROMPT").is_err());
+                // mlx-serve's row groups (`prompt_groups`): every group's attention phase goes to the GPU, then every
+                // group's expert phase, so each phase's cross-rank sum crosses while the next group's phase runs
+                let groupable = n_groups > 1 && prompt_fused.is_some() && ced_split.map_or(true, |c| layer < c);
+                if !groupable && !gs.is_empty() {
+                    (h, pre, shared) = merge_groups(std::mem::take(&mut gs))?;
+                }
+                if let (true, Some(f)) = (groupable, prompt_fused) {
+                    if gs.is_empty() {
+                        gs = split_groups(&h, &pre, &shared, n_groups)?;
+                    }
+                    let mut phase = Vec::with_capacity(gs.len());
+                    for (k, g) in gs.iter_mut().enumerate() {
+                        timeline::mark(&if timeline::layers_marked() { format!("attn g{k} L{layer:02}") } else { format!("attn g{k}") });
+                        let at = pos + g.lo;
+                        let (y, mixes) = match block {
+                            Block::Window(b) => b.prompt_attn(f, &g.h, &g.pre, at, &mut s.windows[layer], group)?,
+                            Block::Sparse(b) => b.prompt_attn(f, &g.h, &g.pre, at, &mut s.sparse[layer], &mut g.shared, group)?,
+                        };
+                        mlx_rs::transforms::async_eval([&y])?;
+                        layer_sums::push(format!("L{layer} g{k} attn"), &y)?;
+                        phase.push((y, mixes));
+                    }
+                    for (k, (g, (y, mixes))) in gs.iter_mut().zip(phase).enumerate() {
+                        timeline::mark(&if timeline::layers_marked() { format!("ffn g{k} L{layer:02}") } else { format!("ffn g{k}") });
+                        let ffn = match block {
+                            Block::Window(b) => b.ffn_half(),
+                            Block::Sparse(b) => b.ffn_half(),
+                        };
+                        let (ysum, h2, fm) = crate::block::prompt_ffn_parts(ffn, f, &g.h, &y, mixes, group)?;
+                        // only the experts and their sum go to the streams now; the write-back that waits for the
+                        // sum stays lazy until this group's next layer builds on it (behind the other groups' work)
+                        let mut keep: Vec<&Array> = vec![&ysum];
+                        keep.extend(g.shared.kv.iter());
+                        keep.extend(g.shared.index_keys.iter());
+                        mlx_rs::transforms::async_eval(keep)?;
+                        g.h = crate::block::prompt_write_back(&ysum, &h2, &fm)?;
+                        g.pre = fm.pre;
+                        layer_sums::push(format!("L{layer} g{k}"), &g.h)?;
+                    }
+                    continue;
+                }
+                if !decode {
+                    let tail = ced_split.map_or(false, |c| layer >= c);
+                    timeline::mark(match (tail, block) {
+                        (true, _) => "prompt tail",
+                        (false, Block::Window(_)) => "prompt window",
+                        (false, Block::Sparse(_)) => "prompt sparse",
+                    });
+                }
+                let (next, mix) = match (block, prompt_fused) {
+                    (Block::Window(b), Some(f)) => b.forward_prompt(f, &h, &pre, pos, &mut s.windows[layer], group)?,
+                    (Block::Sparse(b), Some(f)) => b.forward_prompt(f, &h, &pre, pos, &mut s.sparse[layer], &mut shared, group)?,
+                    (Block::Window(b), None) => b.forward_tp(&h, &pre, pos, &mut s.windows[layer], group)?,
+                    (Block::Sparse(b), None) => b.forward_tp(&h, &pre, pos, &mut s.sparse[layer], &mut shared, group)?,
+                };
+                let mut keep: Vec<&Array> = vec![&next, &mix];
+                keep.extend(shared.kv.iter());
+                keep.extend(shared.index_keys.iter());
+                // mlx-serve commits a wide layer and builds the next under its tail (`runLayers`); `DSV41_PROMPT_SYNC=1`
+                // waits for each layer as before
+                static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *SYNC.get_or_init(|| std::env::var("DSV41_PROMPT_SYNC").is_ok()) {
+                    eval(keep)?;
+                } else {
+                    mlx_rs::transforms::async_eval(keep)?;
+                }
+                (h, pre) = (next, mix);
+                if !decode {
+                    layer_sums::push(format!("L{layer}"), &h)?;
+                }
+            }
+            if !gs.is_empty() {
+                (h, pre, _) = merge_groups(std::mem::take(&mut gs))?;
+            }
+            Ok(())
+        })?;
+        s.position += ids.len() as i32;
+        if deferred {
+            // the key source's rows go to the GPU now; the caller keeps only the prompt's last call's logits
+            mlx_rs::transforms::async_eval(s.pending())?;
+            return Ok(Array::zeros::<f32>(&[1, 1])?);
+        }
+        if main_parts.len() == 3 {
+            s.main_rows = Some((main_at, mlx_rs::ops::concatenate_axis(&main_parts, -1)?));
+        }
+        // A prompt-width call hands back the last row's logits only (generation reads nothing else): the head over
+        // every row of a 1,400-token prompt was 40% of its read on one Mac. `Session::all_logits` keeps every row.
+        let (h, pre) = if !decode && !s.all_logits {
+            let t = h.shape()[0];
+            (h.index((t - 1.., .., ..)), pre.index((t - 1.., ..)))
+        } else {
+            (h, pre)
+        };
+        let logits = self.ends.logits(&h, &pre)?;
+        if decode { tick(2, t_all); }
+        Ok(logits)
+    }
+
+    /// The most likely token after the last row of `logits`.
+    /// Reads `ids` after what the session holds and returns the most likely next token: `greedy(extend(..))`, where
+    /// a split vocabulary sends each rank's best (value, token) instead of its logits.
+    pub fn next_token(&self, s: &mut Session, ids: &[i32], group: Option<&Group>) -> Result<i32, Exception> {
+        let Some(g) = group.filter(|_| self.ends.vocab_shards > 1 && ids.len() <= 16) else {
+            return Self::greedy(&self.extend(s, ids, group)?);
+        };
+        use mlx_rs::Dtype;
+        let logits = self.extend_lazy(s, ids, group, None)?;
+        let last = logits.index((logits.shape()[0] - 1.., ..)); // [1, vocab / size]
+        let best = last.max_axis(-1, true)?;
+        let at = mlx_rs::ops::indexing::argmax_axis(&last, -1, true)?.as_dtype(Dtype::Int32)?.add(Array::from_slice(&[self.ends.vocab_lo], &[1]))?;
+        // a token id below 2^24 is exact in float32
+        let pair = mlx_rs::ops::concatenate_axis(&[best, at.as_dtype(Dtype::Float32)?], 1)?; // [1, 2]
+        let all = g.all_gather(&pair)?; // [size, 2], rank order = vocabulary order
+        graph_count::count(&[&all]);
+        let t0 = std::time::Instant::now();
+        all.eval()?;
+        tick(3, t0);
+        let checks = crate::dist::take_checks();
+        if !checks.is_empty() {
+            eval(checks.iter())?;
+            let counts: Vec<i32> = checks.iter().map(|c| c.item::<i32>()).collect();
+            let bad = counts.iter().filter(|&&c| c > 0).count();
+            CHECKED.fetch_add(counts.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            if bad > 0 {
+                BAD.fetch_add(bad as u64, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("[sum-check] position {}: {bad} of {} sums differ from the fixed-order sum ({} values)", s.position, counts.len(), counts.iter().sum::<i32>());
+            }
+        }
+        let v = all.as_slice::<f32>();
+        let mut pick = 0;
+        for r in 1..v.len() / 2 {
+            if v[2 * r] > v[2 * pick] {
+                pick = r; // strictly greater: a tie keeps the lower token, as a whole-row argmax does
+            }
+        }
+        Ok(v[2 * pick + 1] as i32)
+    }
+
+    /// One decode step for several sessions at once (`ids[s]` the token session s reads next): every layer's weights
+    /// are read once for all their rows (the input and output projections, the experts, the head), each session's
+    /// own state (window ring, compressed rows, index pick, Engram history) kept apart, the weighted sums of up to
+    /// eight sessions in one launch. Needs the fused launches (`DSV41_FUSED=1`). Returns each session's next token.
+    pub fn step_many(&self, sessions: &mut [Session], ids: &[i32], group: Option<&Group>) -> Result<Vec<i32>, Exception> {
+        let n = sessions.len();
+        let logits = self.step_many_logits(sessions, ids, group)?;
+        self.best_tokens(&logits, n, group)
+    }
+
+    /// `step_many` on the batch's stacked state (`Batch`; session i in slot `slots[i]`, entered with `Batch::enter`).
+    pub fn step_batch(&self, batch: &mut Batch, slots: &[i32], sessions: &mut [Session], ids: &[i32], group: Option<&Group>) -> Result<Vec<i32>, Exception> {
+        let n = sessions.len();
+        let logits = self.step_rows(sessions, ids, group, Some(batch), slots)?;
+        self.best_tokens(&logits, n, group)
+    }
+
+    /// `step_batch`'s logits rows (this rank's columns).
+    pub fn step_batch_logits(&self, batch: &mut Batch, slots: &[i32], sessions: &mut [Session], ids: &[i32], group: Option<&Group>) -> Result<Array, Exception> {
+        self.step_rows(sessions, ids, group, Some(batch), slots)
+    }
+
+    /// One step of several consecutive rows per session on the batch's stacked state (session i in slot `slots[i]`,
+    /// reading `tokens[i]` from its position on: one decode row, or a verify block): this rank's logits for every row in
+    /// session order, and with `targets` (trunk layers) each row's mean over the stream's copies entering each of them
+    /// ([rows, targets x dim] bf16, what DSpark's stages read). The sessions advance by their rows.
+    pub fn step_block(&self, batch: &mut Batch, slots: &[i32], sessions: &mut [Session], tokens: &[Vec<i32>], targets: &[usize], group: Option<&Group>) -> Result<(Array, Option<Array>), Exception> {
+        let n_s = sessions.len();
+        if n_s == 0 || tokens.len() != n_s || slots.len() != n_s || self.fused.len() != self.blocks.len() {
+            return Err(Exception::custom("step_block takes a token list and a slot for each session, on the fused launches"));
+        }
+        let mut sess = Vec::with_capacity(n_s);
+        let (mut flat, mut pos_rows) = (Vec::new(), Vec::new());
+        for (i, s) in sessions.iter().enumerate() {
+            sess.push(crate::attn::SessionRows { slot: slots[i], r0: flat.len(), n: tokens[i].len(), pos: s.position });
+            pos_rows.extend((0..tokens[i].len() as i32).map(|j| s.position + j));
+            flat.extend_from_slice(&tokens[i]);
+        }
+        if flat.len() > 32 {
+            return Err(Exception::custom("step_block takes at most 32 rows (the expert launch's)"));
+        }
+        let (mut h, mut pre) = self.ends.begin(&flat)?;
+        let row_ids: Vec<Vec<i64>> = self
+            .engrams
+            .iter()
+            .enumerate()
+            .map(|(k, (_, table, _))| {
+                let mut v = Vec::new();
+                for (i, s) in sessions.iter_mut().enumerate() {
+                    v.extend(self.hasher.rows(*table, &tokens[i], &mut s.history[k]));
+                }
+                v
+            })
+            .collect();
+        let mut shared: Vec<Shared> = (0..n_s).map(|_| Shared::default()).collect();
+        let mut mh: Vec<Array> = Vec::new();
+        std::thread::scope(|sc| -> Result<(), Exception> {
+            let mut reads: Vec<Option<std::thread::ScopedJoinHandle<'_, Result<crate::engram::RawRows, Exception>>>> = self
+                .engrams
+                .iter()
+                .zip(&row_ids)
+                .map(|((_, _, e), r)| {
+                    let src = e.source();
+                    Some(sc.spawn(move || src.read(r)))
+                })
+                .collect();
+            let sync = layer_sync();
+            if sync {
+                mlx_rs::transforms::eval([&h, &pre])?;
+            }
+            for (layer, block) in self.blocks.iter().enumerate() {
+                let t_layer = std::time::Instant::now();
+                if let Some(k) = self.engrams.iter().position(|e| e.0 == layer) {
+                    let (_, _, engram) = &self.engrams[k];
+                    if layer > 0 {
+                        mlx_rs::transforms::async_eval([&h, &pre])?;
+                    }
+                    let handle = reads[k].take().ok_or_else(|| Exception::custom("an Engram table read twice"))?;
+                    // the wait for this table's rows (a verify block's draft tokens bring n-grams the store may not hold)
+                    let tj = std::time::Instant::now();
+                    let raw = handle.join().map_err(|_| Exception::custom("an Engram read thread panicked"))??;
+                    tick(4, tj);
+                    let rows = crate::engram::Engram::rows_from(raw)?;
+                    crate::quant::set_fast(true);
+                    let step = engram.forward_rows(&h, rows);
+                    crate::quant::set_fast(false);
+                    h = step?.0;
+                }
+                if targets.contains(&layer) {
+                    mh.push(h.as_dtype(mlx_rs::Dtype::Float32)?.mean_axis(1, false)?.as_dtype(mlx_rs::Dtype::Bfloat16)?);
+                }
+                let f = &self.fused[layer];
+                crate::quant::set_fast(true);
+                let tracing = BATCH_TRACE.with(|t| t.borrow().is_some());
+                TRACE_SUB.with(|s| s.set(tracing && layer == 0));
+                if tracing && layer == 0 {
+                    Self::trace_sub(&h)?;
+                    Self::trace_sub(&pre)?;
+                }
+                let step = match block {
+                    Block::Window(b) => b.forward_stacked_rows(f, &h, &pre, &pos_rows, &sess, &mut batch.layers[layer], group),
+                    Block::Sparse(b) => {
+                        let mut sts: Vec<&mut SparseState> = sessions.iter_mut().map(|s| &mut s.sparse[layer]).collect();
+                        b.forward_stacked_rows(f, &h, &pre, &pos_rows, &sess, &mut batch.layers[layer], &mut sts, &mut shared, group)
+                    }
+                };
+                crate::quant::set_fast(false);
+                TRACE_SUB.with(|s| s.set(false));
+                (h, pre) = step?;
+                // `trace_begin`: the first row's stream after each layer (`--stacked-diff`)
+                BATCH_TRACE.with(|t| -> Result<(), Exception> {
+                    if let Some(v) = t.borrow_mut().as_mut() {
+                        use mlx_rs::ops::indexing::IndexOp;
+                        v.push(h.index((0..1, .., ..)).reshape(&[1, -1])?.as_dtype(mlx_rs::Dtype::Float32)?);
+                    }
+                    Ok(())
+                })?;
+                if sync {
+                    mlx_rs::transforms::eval([&h, &pre])?;
+                    LAYER_NS[layer.min(63)].fetch_add(t_layer.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    mlx_rs::transforms::async_eval([&h, &pre])?;
+                }
+            }
+            Ok(())
+        })?;
+        for (i, s) in sessions.iter_mut().enumerate() {
+            s.position += tokens[i].len() as i32;
+        }
+        let logits = self.ends.logits(&h, &pre)?;
+        let mh = if mh.is_empty() { None } else { Some(mlx_rs::ops::concatenate_axis(&mh, -1)?) };
+        Ok((logits, mh))
+    }
+
+    /// Keyed Gumbel noise for the tokens at `positions` over this rank's vocabulary columns ([n, its columns]; with
+    /// `whole`, every column).
+    pub fn keyed_noise(&self, sampling: &Sampling, positions: &[i32], whole: bool) -> Result<Array, Exception> {
+        use mlx_rs::ops::indexing::IndexOp;
+        let vocab = self.ends.embed.shape()[0];
+        if crate::noise::fused() {
+            let keys: Vec<Option<u64>> = positions.iter().map(|&q| Some(sampling.key(q))).collect();
+            return self.noise_rows(&keys, whole);
+        }
+        let rows: Vec<Array> = positions.iter().map(|&q| crate::ffi::gumbel_row(sampling.key(q), vocab)).collect::<Result<_, _>>()?;
+        let all = if rows.len() == 1 { rows.into_iter().next().expect("one row") } else { mlx_rs::ops::concatenate_axis(&rows, 0)? };
+        let local = self.ends.head16.as_ref().map(|(_, w)| w.shape()[0]).unwrap_or(vocab);
+        if whole || local == vocab {
+            return Ok(all);
+        }
+        Ok(all.index((.., self.ends.vocab_lo..self.ends.vocab_lo + local)))
+    }
+
+    /// Keyed noise for rows of several requests in one launch (`crate::noise`): row k keyed by `keys[k]` (a
+    /// request's `Sampling::key` of the position it predicts), zeros for None; this rank's columns, or every column.
+    pub fn noise_rows(&self, keys: &[Option<u64>], whole: bool) -> Result<Array, Exception> {
+        let vocab = self.ends.embed.shape()[0];
+        let local = self.ends.head16.as_ref().map(|(_, w)| w.shape()[0]).unwrap_or(vocab);
+        if whole || local == vocab {
+            crate::noise::rows(keys, 0, vocab)
+        } else {
+            crate::noise::rows(keys, self.ends.vocab_lo, local)
+        }
+    }
+
+    /// The tokens sampled from this rank's logits rows [n, its columns] for the tokens at `positions` (row k's logits
+    /// are the prediction for position `positions[k]`): `best_of` at temperature 0, else keyed Gumbel sampling.
+    /// `sample_of`'s launches, evaluated asynchronously; `sample_end` reads the tokens. The same arithmetic.
+    pub fn sample_start(&self, logits: &Array, sampling: &Sampling, positions: &[i32], group: Option<&Group>) -> Result<SamplePending, Exception> {
+        let whole = logits.shape()[1] == self.ends.embed.shape()[0];
+        let scored = if sampling.temperature > 0.0 {
+            let noise = self.keyed_noise(sampling, positions, whole)?;
+            logits.as_dtype(mlx_rs::Dtype::Float32)?.multiply(Array::from_slice(&[1.0 / sampling.temperature], &[1]))?.add(&noise)?
+        } else {
+            logits.clone()
+        };
+        self.pending_of(&scored, whole, logits.shape()[0] as usize, group)
+    }
+
+    /// The best tokens' launches for `scored` rows, evaluated asynchronously.
+    fn pending_of(&self, scored: &Array, whole: bool, n: usize, group: Option<&Group>) -> Result<SamplePending, Exception> {
+        let p = if whole {
+            SamplePending::Whole(mlx_rs::ops::indexing::argmax_axis(scored, -1, false)?.as_dtype(mlx_rs::Dtype::Int32)?)
+        } else {
+            SamplePending::Gathered(self.best_pairs(scored, group)?, n)
+        };
+        match &p {
+            SamplePending::Whole(a) | SamplePending::Gathered(a, _) => mlx_rs::transforms::async_eval([a])?,
+        }
+        Ok(p)
+    }
+
+    /// The tokens of a `sample_start` or `sample_rows_start`.
+    pub fn sample_end(&self, p: SamplePending) -> Result<Vec<i32>, Exception> {
+        match p {
+            SamplePending::Whole(at) => {
+                at.eval()?;
+                Ok(at.as_slice::<i32>().to_vec())
+            }
+            SamplePending::Gathered(all, n) => Self::read_best(&all, n),
+        }
+    }
+
+    pub fn sample_of(&self, logits: &Array, sampling: &Sampling, positions: &[i32], group: Option<&Group>) -> Result<Vec<i32>, Exception> {
+        // logits over the whole vocabulary (a prompt's, gathered in a tensor group so every rank feeds the same token)
+        // take whole-vocabulary noise and need no gather; a decode step's are this rank's columns
+        let whole = logits.shape()[1] == self.ends.embed.shape()[0];
+        if sampling.temperature <= 0.0 && !whole {
+            return self.best_of(logits, group);
+        }
+        let scored = if sampling.temperature > 0.0 {
+            let noise = self.keyed_noise(sampling, positions, whole)?;
+            logits.as_dtype(mlx_rs::Dtype::Float32)?.multiply(Array::from_slice(&[1.0 / sampling.temperature], &[1]))?.add(&noise)?
+        } else {
+            logits.clone()
+        };
+        if whole {
+            let at = mlx_rs::ops::indexing::argmax_axis(&scored, -1, false)?.as_dtype(mlx_rs::Dtype::Int32)?;
+            at.eval()?;
+            return Ok(at.as_slice::<i32>().to_vec());
+        }
+        self.best_of(&scored, group)
+    }
+
+    /// `sample_rows`' launches, evaluated asynchronously (`sample_end` reads the tokens). The same arithmetic.
+    pub fn sample_rows_start(&self, logits: &Array, rows: &[(Sampling, i32)], group: Option<&Group>) -> Result<SamplePending, Exception> {
+        use mlx_rs::ops::indexing::IndexOp;
+        if rows.len() == 1 {
+            return self.sample_start(logits, &rows[0].0, &[rows[0].1], group);
+        }
+        let whole = logits.shape()[1] == self.ends.embed.shape()[0];
+        let scored = if rows.iter().all(|(s, _)| s.temperature <= 0.0) {
+            logits.clone()
+        } else {
+            let f = logits.as_dtype(mlx_rs::Dtype::Float32)?;
+            if crate::noise::fused() {
+                let inv: Vec<f32> = rows.iter().map(|(s, _)| if s.temperature > 0.0 { 1.0 / s.temperature } else { 1.0 }).collect();
+                let keys: Vec<Option<u64>> = rows.iter().map(|(s, q)| (s.temperature > 0.0).then(|| s.key(*q))).collect();
+                f.multiply(Array::from_slice(&inv, &[rows.len() as i32, 1]))?.add(&self.noise_rows(&keys, whole)?)?
+            } else {
+                let mut parts = Vec::with_capacity(rows.len());
+                for (k, (s, q)) in rows.iter().enumerate() {
+                    let row = f.index((k as i32..k as i32 + 1, ..));
+                    parts.push(if s.temperature > 0.0 { row.multiply(Array::from_slice(&[1.0 / s.temperature], &[1]))?.add(&self.keyed_noise(s, &[*q], whole)?)? } else { row });
+                }
+                mlx_rs::ops::concatenate_axis(&parts, 0)?
+            }
+        };
+        self.pending_of(&scored, whole, logits.shape()[0] as usize, group)
+    }
+
+    /// `sample_of` with each row's own sampling: row k of `logits` is sampled with `rows[k]` = (its request's
+    /// sampling, the position of the token it predicts). One gather for all rows.
+    pub fn sample_rows(&self, logits: &Array, rows: &[(Sampling, i32)], group: Option<&Group>) -> Result<Vec<i32>, Exception> {
+        use mlx_rs::ops::indexing::IndexOp;
+        if rows.len() == 1 {
+            return self.sample_of(logits, &rows[0].0, &[rows[0].1], group);
+        }
+        let whole = logits.shape()[1] == self.ends.embed.shape()[0];
+        if rows.iter().all(|(s, _)| s.temperature <= 0.0) && !whole {
+            return self.best_of(logits, group);
+        }
+        let f = logits.as_dtype(mlx_rs::Dtype::Float32)?;
+        let scored = if crate::noise::fused() {
+            // every row's 1 / T and its noise (zeros for a greedy row) in one launch
+            let inv: Vec<f32> = rows.iter().map(|(s, _)| if s.temperature > 0.0 { 1.0 / s.temperature } else { 1.0 }).collect();
+            let keys: Vec<Option<u64>> = rows.iter().map(|(s, q)| (s.temperature > 0.0).then(|| s.key(*q))).collect();
+            f.multiply(Array::from_slice(&inv, &[rows.len() as i32, 1]))?.add(&self.noise_rows(&keys, whole)?)?
+        } else {
+            let mut parts = Vec::with_capacity(rows.len());
+            for (k, (s, q)) in rows.iter().enumerate() {
+                let row = f.index((k as i32..k as i32 + 1, ..));
+                parts.push(if s.temperature > 0.0 { row.multiply(Array::from_slice(&[1.0 / s.temperature], &[1]))?.add(&self.keyed_noise(s, &[*q], whole)?)? } else { row });
+            }
+            mlx_rs::ops::concatenate_axis(&parts, 0)?
+        };
+        if whole {
+            let at = mlx_rs::ops::indexing::argmax_axis(&scored, -1, false)?.as_dtype(mlx_rs::Dtype::Int32)?;
+            at.eval()?;
+            return Ok(at.as_slice::<i32>().to_vec());
+        }
+        self.best_of(&scored, group)
+    }
+
+    /// Each row's best token from this rank's logits rows (`best_tokens`, public for a verify's acceptance).
+    pub fn best_of(&self, logits: &Array, group: Option<&Group>) -> Result<Vec<i32>, Exception> {
+        self.best_tokens(logits, logits.shape()[0] as usize, group)
+    }
+
+    /// Each row's best token over the whole vocabulary from this rank's logits rows [n, its columns].
+    fn best_tokens(&self, logits: &Array, n: usize, group: Option<&Group>) -> Result<Vec<i32>, Exception> {
+        let all = self.best_pairs(logits, group)?;
+        Self::read_best(&all, n)
+    }
+
+    /// `best_tokens`' graph: each row's best (value, token) over this rank's columns, gathered (the vocabulary order is
+    /// the rank order), [ranks x n, 2].
+    fn best_pairs(&self, logits: &Array, group: Option<&Group>) -> Result<Array, Exception> {
+        use mlx_rs::Dtype;
+        let best = logits.max_axis(-1, true)?;
+        let at = mlx_rs::ops::indexing::argmax_axis(logits, -1, true)?.as_dtype(Dtype::Int32)?.add(Array::from_slice(&[self.ends.vocab_lo], &[1]))?;
+        let pair = mlx_rs::ops::concatenate_axis(&[best, at.as_dtype(Dtype::Float32)?], 1)?; // [n, 2]
+        Ok(match group {
+            Some(g) if self.ends.vocab_shards > 1 => g.all_gather(&pair)?,
+            _ => pair,
+        })
+    }
+
+    /// `best_tokens`' readback of `best_pairs`.
+    fn read_best(all: &Array, n: usize) -> Result<Vec<i32>, Exception> {
+        all.eval()?;
+        let v = all.as_slice::<f32>();
+        let ranks = v.len() / (2 * n);
+        let next = (0..n)
+            .map(|i| {
+                let mut b = 0;
+                for r in 1..ranks {
+                    if v[(r * n + i) * 2] > v[(b * n + i) * 2] {
+                        b = r;
+                    }
+                }
+                v[(b * n + i) * 2 + 1] as i32
+            })
+            .collect();
+        Ok(next)
+    }
+
+    /// `step_many_logits` with every layer's stream of row 0 kept (f32, [1, n x dim]): the trace `--logit-check` compares.
+    /// Starts keeping row 0's stream after every layer of the next batched step (`trace_take` returns it).
+    pub fn trace_begin() {
+        BATCH_TRACE.with(|t| *t.borrow_mut() = Some(Vec::new()));
+    }
+
+    pub fn trace_take() -> Vec<Array> {
+        BATCH_TRACE.with(|t| t.borrow_mut().take()).unwrap_or_default()
+    }
+
+    /// While a `--stacked-diff` trace runs layer 0 (`TRACE_SUB`): `x`'s first row joins the trace (a stage's output).
+    pub fn trace_sub(x: &Array) -> Result<(), Exception> {
+        if !TRACE_SUB.with(|f| f.get()) {
+            return Ok(());
+        }
+        BATCH_TRACE.with(|t| -> Result<(), Exception> {
+            if let Some(v) = t.borrow_mut().as_mut() {
+                use mlx_rs::ops::indexing::IndexOp;
+                v.push(x.index((0..1,)).reshape(&[1, -1])?.as_dtype(mlx_rs::Dtype::Float32)?);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn step_many_traced(&self, sessions: &mut [Session], ids: &[i32], group: Option<&Group>) -> Result<(Array, Vec<Array>), Exception> {
+        BATCH_TRACE.with(|t| *t.borrow_mut() = Some(Vec::new()));
+        let l = self.step_many_logits(sessions, ids, group);
+        let trace = BATCH_TRACE.with(|t| t.borrow_mut().take()).unwrap_or_default();
+        Ok((l?, trace))
+    }
+
+    /// `step_many`'s rows of this rank's logits ([sessions, its vocabulary columns]), the sessions advanced a token.
+    pub fn step_many_logits(&self, sessions: &mut [Session], ids: &[i32], group: Option<&Group>) -> Result<Array, Exception> {
+        self.step_rows(sessions, ids, group, None, &[])
+    }
+
+    fn step_rows(&self, sessions: &mut [Session], ids: &[i32], group: Option<&Group>, mut batch: Option<&mut Batch>, slots: &[i32]) -> Result<Array, Exception> {
+        let issue = std::time::Instant::now();
+        let n = sessions.len();
+        if n == 0 || n != ids.len() || n > 16 || self.fused.len() != self.blocks.len() {
+            return Err(Exception::custom("step_many takes 1 to 16 sessions, a token each, on the fused launches"));
+        }
+        let pos: Vec<i32> = sessions.iter().map(|s| s.position).collect();
+        let (mut h, mut pre) = self.ends.begin(ids)?;
+        let row_ids: Vec<Vec<i64>> = self
+            .engrams
+            .iter()
+            .enumerate()
+            .map(|(k, (_, table, _))| {
+                let mut v = Vec::new();
+                for (i, s) in sessions.iter_mut().enumerate() {
+                    v.extend(self.hasher.rows(*table, &ids[i..i + 1], &mut s.history[k]));
+                }
+                v
+            })
+            .collect();
+        let mut shared: Vec<Shared> = (0..n).map(|_| Shared::default()).collect();
+        std::thread::scope(|sc| -> Result<(), Exception> {
+            let mut reads: Vec<Option<std::thread::ScopedJoinHandle<'_, Result<crate::engram::RawRows, Exception>>>> = self
+                .engrams
+                .iter()
+                .zip(&row_ids)
+                .map(|((_, _, e), r)| {
+                    let src = e.source();
+                    Some(sc.spawn(move || src.read(r)))
+                })
+                .collect();
+            for (layer, block) in self.blocks.iter().enumerate() {
+                if let Some(k) = self.engrams.iter().position(|e| e.0 == layer) {
+                    let (_, _, engram) = &self.engrams[k];
+                    if layer > 0 {
+                        graph_count::count(&[&h, &pre]);
+                        let t = std::time::Instant::now();
+                        mlx_rs::transforms::async_eval([&h, &pre])?;
+                        crate::attn::host_add(6, t);
+                    }
+                    let handle = reads[k].take().ok_or_else(|| Exception::custom("an Engram table read twice"))?;
+                    let t = std::time::Instant::now();
+                    let rows = crate::engram::Engram::rows_from(handle.join().map_err(|_| Exception::custom("an Engram read thread panicked"))??)?;
+                    crate::attn::host_add(7, t);
+                    crate::quant::set_fast(true);
+                    let step = engram.forward_rows(&h, rows);
+                    crate::quant::set_fast(false);
+                    h = step?.0;
+                }
+                let f = &self.fused[layer];
+                crate::quant::set_fast(true);
+                let step = match (block, batch.as_deref_mut()) {
+                    (Block::Window(b), Some(bt)) => b.forward_stacked(f, &h, &pre, &pos, slots, &mut bt.layers[layer], group),
+                    (Block::Sparse(b), Some(bt)) => {
+                        let mut sts: Vec<&mut SparseState> = sessions.iter_mut().map(|s| &mut s.sparse[layer]).collect();
+                        b.forward_stacked(f, &h, &pre, &pos, slots, &mut bt.layers[layer], &mut sts, &mut shared, group)
+                    }
+                    (Block::Window(b), None) => {
+                        let mut sts: Vec<&mut WindowState> = sessions.iter_mut().map(|s| &mut s.windows[layer]).collect();
+                        b.forward_batch(f, &h, &pre, &pos, &mut sts, group)
+                    }
+                    (Block::Sparse(b), None) => {
+                        let mut sts: Vec<&mut SparseState> = sessions.iter_mut().map(|s| &mut s.sparse[layer]).collect();
+                        b.forward_batch(f, &h, &pre, &pos, &mut sts, &mut shared, group)
+                    }
+                };
+                crate::quant::set_fast(false);
+                (h, pre) = step?;
+                BATCH_TRACE.with(|t| -> Result<(), Exception> {
+                    if let Some(v) = t.borrow_mut().as_mut() {
+                        use mlx_rs::ops::indexing::IndexOp;
+                        v.push(h.reshape(&[n as i32, -1])?.index((0..1, ..)).as_dtype(mlx_rs::Dtype::Float32)?);
+                    }
+                    Ok(())
+                })?;
+                graph_count::count(&[&h, &pre]);
+                let t = std::time::Instant::now();
+                mlx_rs::transforms::async_eval([&h, &pre])?;
+                crate::attn::host_add(6, t);
+            }
+            Ok(())
+        })?;
+        for s in sessions.iter_mut() {
+            s.position += 1;
+        }
+        let l = self.ends.logits(&h, &pre);
+        STEP_ISSUE_NS.fetch_add(issue.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        l
+    }
+
+    /// The last layer with a compressor (the decoder's first layer under CED), where every layer from it on pools at
+    /// ratio 1; None where the layout has no such split.
+    fn ced_split(&self) -> Option<usize> {
+        let last = self.blocks.iter().rposition(|b| matches!(b, Block::Sparse(s) if s.attn.compressor.is_some()))?;
+        let ratio1 = self.blocks[last..].iter().all(|b| matches!(b, Block::Sparse(s) if s.attn.ratio == 1));
+        let engram_before = self.engrams.iter().all(|e| e.0 < last);
+        (last > 0 && ratio1 && engram_before).then_some(last)
+    }
+
+    /// The sliding window of the trunk's layers.
+    fn window(&self) -> i32 {
+        match &self.blocks[0] {
+            Block::Window(b) => b.attn.window,
+            Block::Sparse(b) => b.attn.base.window,
+        }
+    }
+
+    pub fn greedy(logits: &Array) -> Result<i32, Exception> {
+        let last = logits.index(logits.shape()[0] - 1);
+        Ok(mlx_rs::ops::indexing::argmax(&last, None)?.as_dtype(mlx_rs::Dtype::Int32)?.item::<i32>())
+    }
+}
+
+fn resident(moe: &crate::moe::MoeLayer) -> Result<(), Exception> {
+    let mut all: Vec<&Array> = vec![&moe.gate_wt, &moe.gate_bias];
+    for p in moe.routed.iter().chain(moe.shared.iter()) {
+        all.push(&p.weight);
+        all.push(&p.scales);
+    }
+    eval(all)
+}

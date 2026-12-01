@@ -1,0 +1,622 @@
+//! Serving: the operations rank 0's scheduler decides and every rank applies in the same order, so the ranks make
+//! the same model calls (their cross-Mac sums meet) and hold the same sessions and the same prefix cache.
+//!
+//! A request's prompt is read in two parts: its stable part (the conversation up to the assistant's opening, what
+//! the next request of the same conversation starts with) and the opening. The session after the stable part is kept
+//! as a cache entry (a clone: MLX arrays are shared, nothing is copied), and a later prompt that starts with an
+//! entry's tokens reads only the rest.
+//!
+//! Decoding: one active request takes DSpark rounds (draft, verify, the longest accepted prefix); several take one
+//! batched step together (`step_block` with a token each, which also commits each session's main rows, so its drafter
+//! stays current for when it is alone again).
+
+use std::collections::HashMap;
+
+use mlx_rs::{error::Exception, ops::indexing::IndexOp};
+use serde_json::{json, Value};
+
+use crate::{
+    dist::Group,
+    model::{Batch, RankModel, RoundPolicy, Sampling, Session},
+};
+
+/// `DSV41_SERVE_TIME=1`: admissions timed by part (the stable part waited for) on stderr.
+fn timed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DSV41_SERVE_TIME").is_ok())
+}
+
+/// A step that took over 60 ms (`DSV41_SERVE_TIME=1`), on stderr.
+fn slow_step(t: std::time::Instant, sessions: usize, tokens: usize) {
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    if timed() && ms > 60.0 {
+        eprintln!("[serve-time] slow step: {sessions} sessions, {tokens} tokens in {ms:.0} ms");
+    }
+}
+
+/// One operation of the serving loop.
+#[derive(Clone, Debug)]
+pub enum Op {
+    /// A request's prompt into `slot`: the cache entry `from` (a session that read a prefix of the prompt) or a fresh
+    /// session reads `stable` (the rest of the prompt's stable part); that session is kept as cache entry `keep`; it
+    /// reads `suffix` and samples the first token.
+    Admit { slot: i32, from: Option<u64>, stable: Vec<i32>, suffix: Vec<i32>, keep: Option<u64>, sampling: Sampling },
+    /// Boundary admission: a run of a long read's calls (`widths`, as `model::prompt_call_widths` gave them for the
+    /// whole stable part) into `slot`'s pending session, started from cache entry `from` (or fresh) at the first part;
+    /// `last_defers` when the read's last call is still to come; `next`: the next part's first call, whose Engram rows
+    /// are read behind this part's last call for it. The `Admit` that follows (no stable tokens) resumes the session.
+    ReadPart { slot: i32, from: Option<u64>, tokens: Vec<i32>, widths: Vec<usize>, last_defers: bool, next: Vec<i32> },
+    /// One decode step for these slots: a DSpark round for a slot alone (with the drafter loaded), else one batched
+    /// step.
+    Step { slots: Vec<i32> },
+    /// The request in `slot` ended.
+    Free { slot: i32 },
+    /// Cache entry `entry` is dropped.
+    Evict { entry: u64 },
+    /// The shapes a server meets compiled before it serves (prompt widths with and without row groups, the drafter's
+    /// verify widths, batched steps of every width).
+    Warm,
+    /// A runtime switch set on every rank at this op boundary (`set_switch`; the server's `POST /x/set`), so one
+    /// server start can alternate settings for an A/B.
+    Set { name: String, value: i64 },
+    Quit,
+}
+
+impl Op {
+    /// One JSON line (the control channel's message).
+    pub fn to_line(&self) -> String {
+        let v = match self {
+            Op::Admit { slot, from, stable, suffix, keep, sampling } => {
+                json!({"op": "admit", "slot": slot, "from": from, "stable": stable, "suffix": suffix, "keep": keep, "t": sampling.temperature, "seed": sampling.seed})
+            }
+            Op::ReadPart { slot, from, tokens, widths, last_defers, next } => {
+                json!({"op": "read_part", "slot": slot, "from": from, "tokens": tokens, "widths": widths, "last_defers": last_defers, "next": next})
+            }
+            Op::Step { slots } => json!({"op": "step", "slots": slots}),
+            Op::Free { slot } => json!({"op": "free", "slot": slot}),
+            Op::Evict { entry } => json!({"op": "evict", "entry": entry}),
+            Op::Warm => json!({"op": "warm"}),
+            Op::Set { name, value } => json!({"op": "set", "name": name, "value": value}),
+            Op::Quit => json!({"op": "quit"}),
+        };
+        let mut s = v.to_string();
+        s.push('\n');
+        s
+    }
+
+    pub fn from_line(line: &str) -> Result<Op, String> {
+        let v: Value = serde_json::from_str(line).map_err(|e| format!("a control line: {e}"))?;
+        let ints = |k: &str| -> Result<Vec<i32>, String> {
+            v[k].as_array().ok_or(format!("{k}: not a list"))?.iter().map(|x| x.as_i64().map(|x| x as i32).ok_or(format!("{k}: not an int"))).collect()
+        };
+        let int = |k: &str| v[k].as_i64().map(|x| x as i32).ok_or(format!("{k}: not an int"));
+        Ok(match v["op"].as_str().unwrap_or("") {
+            "admit" => Op::Admit {
+                slot: int("slot")?,
+                from: v["from"].as_u64(),
+                stable: ints("stable")?,
+                suffix: ints("suffix")?,
+                keep: v["keep"].as_u64(),
+                sampling: Sampling { temperature: v["t"].as_f64().unwrap_or(0.0) as f32, seed: v["seed"].as_u64().unwrap_or(0) },
+            },
+            "read_part" => Op::ReadPart {
+                slot: int("slot")?,
+                from: v["from"].as_u64(),
+                tokens: ints("tokens")?,
+                widths: v["widths"].as_array().ok_or("widths: not a list")?.iter().map(|x| x.as_u64().map(|x| x as usize).ok_or("widths: not an int")).collect::<Result<_, _>>()?,
+                last_defers: v["last_defers"].as_bool().unwrap_or(false),
+                next: if v["next"].is_array() { ints("next")? } else { Vec::new() },
+            },
+            "step" => Op::Step { slots: ints("slots")? },
+            "free" => Op::Free { slot: int("slot")? },
+            "evict" => Op::Evict { entry: v["entry"].as_u64().ok_or("entry")? },
+            "warm" => Op::Warm,
+            "set" => Op::Set { name: v["name"].as_str().ok_or("name")?.to_string(), value: v["value"].as_i64().ok_or("value")? },
+            "quit" => Op::Quit,
+            other => return Err(format!("unknown op {other:?}")),
+        })
+    }
+}
+
+struct Live {
+    last: i32,
+    sampling: Sampling,
+    /// When the request's decoding began and how many tokens its rounds committed (`DSV41_SERVE_TIME=1` logs them).
+    since: std::time::Instant,
+    committed: usize,
+    /// This request's round policy: its own drafting record (a run of short or hard requests must not stop the
+    /// next one's drafting: windows 40 and 44 decoded a lone stream at 85-90 tok/s against 121 when the shared record
+    /// had turned drafting off), the machine's verify-cost model copied in, and back when it ends.
+    pol: RoundPolicy,
+    rounds: u32,
+    /// `pol.drafted` when the request began: the shared draft-time average comes with it (a request's first draft is
+    /// often slow, and seeding a fresh average with it made the policy skip 192 of 256 rounds: window 46, 85 tok/s).
+    drafted0: u64,
+}
+
+/// A rank's serving state: the batch's slots and their sessions, and the prefix cache.
+pub struct Engine<'m> {
+    model: &'m RankModel,
+    batch: Batch,
+    sessions: Vec<Option<Session>>,
+    live: Vec<Option<Live>>,
+    cache: HashMap<u64, Session>,
+    /// Long reads in progress (boundary admission): the slot's session between its `ReadPart`s and its `Admit`.
+    reading: HashMap<i32, Session>,
+    /// The Engram rows of a long read's next part's first call, read behind its part before.
+    prefetched: HashMap<i32, Vec<crate::engram::RawRows>>,
+    /// The machine's verify-cost model (a request's policy starts from it and hands it back).
+    pub pol: RoundPolicy,
+    /// Group rounds' policy (`DSV41_GROUP_ROUNDS=1`): the group verify's cost by sessions and rows, and one drafting
+    /// record for whichever sessions decode together (mlx-serve keeps one a model).
+    pub gpol: RoundPolicy,
+}
+
+/// Whether several sessions decoding together take DSpark group rounds (`RankModel::dspark_group_round`: one stage
+/// pass drafts for all, one verify) instead of plain batched steps (`DSV41_GROUP_ROUNDS=1`; every rank must agree).
+fn group_rounds() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match GROUP_ROUNDS.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            // on by default since 2026-11-29 (same texts as the endpoint: 6 x 57K 291 against its 297, 4 x 57K 244
+            // against 251; plain batched steps ~3% lower); `DSV41_GROUP_ROUNDS=0` or the `group_rounds` switch: plain
+            let on = std::env::var("DSV41_GROUP_ROUNDS").map(|v| v != "0").unwrap_or(true);
+            GROUP_ROUNDS.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
+/// `group_rounds`' setting once read (2: not read yet) and `group_max`'s (0: not read yet); `Op::Set` changes them.
+static GROUP_ROUNDS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+static GROUP_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The runtime switches `Op::Set` takes: `group_rounds` (0/1), `group_max` (1 to 16 sessions), `engram_gcd` (0/1:
+/// decode-time Engram misses on GCD's pool or on threads). Every rank applies the same op at the same boundary, so
+/// the ranks agree. False for a name it does not know.
+/// Group rounds run since the start (the policy line every 100 and the `group_stats` snapshot read it).
+static GROUP_ROUNDS_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_switch(name: &str, value: i64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match name {
+        "group_rounds" => GROUP_ROUNDS.store((value != 0) as u8, Relaxed),
+        "group_max" => GROUP_MAX.store(value.clamp(1, 16) as usize, Relaxed),
+        "engram_gcd" => crate::engram_store::set_gcd(value != 0),
+        "group_row_us" => crate::policy::ROW_US.store(value.clamp(0, 100_000) as u32, Relaxed),
+        "group_never_skip" => crate::policy::NEVER_SKIP.store(value != 0, Relaxed),
+        "group_row_tie" => crate::policy::ROW_TIE_PM.store(value.clamp(0, 500) as u32, Relaxed),
+        "group_row_cap" => crate::policy::ROW_CAP.store(value.clamp(1, crate::policy::MAX_GROUP_ROWS as i64) as usize, Relaxed),
+        "group_policy_v2" => crate::policy::POLICY_V2.store(value != 0, Relaxed),
+        "noise_fused" => crate::noise::set_fused(value != 0),
+        "group_verify_each" => crate::policy::VERIFY_EACH.store(value != 0, Relaxed),
+        "wo_a_nax" => crate::wo_a::NAX_ON.store(value != 0, Relaxed),
+        "commit_late" => crate::model::COMMIT_LATE.store((value != 0) as u8, Relaxed),
+        "sample_first" => crate::model::SAMPLE_FIRST.store((value != 0) as u8, Relaxed),
+        "first_call" => crate::model::FIRST_CALL.store(value.clamp(0, 1 << 20) as usize, Relaxed),
+        "engram_prefetch" => crate::model::ENGRAM_PREFETCH.store((value != 0) as u8, Relaxed),
+        "moe_tops" => crate::gather_tops::MOE_TOPS.store((value != 0) as u8, Relaxed),
+        "moe_mapped" => crate::gather_nax::MOE_MAPPED.store((value != 0) as u8, Relaxed),
+        "dec_dense" => crate::moe::DEC_DENSE.store((value != 0) as u8, Relaxed),
+        "idx_nax" => crate::attn::IDX_NAX.store(value.clamp(0, 2) as u8, Relaxed),
+        "attn_wide" => crate::attn::ATTN_WIDE.store(value.clamp(0, 2) as u8, Relaxed),
+        "attn_fewest" => crate::attn::ATTN_FEWEST.store((value != 0) as u8, Relaxed),
+        "group_len_few" => crate::model::GROUP_LEN[0].store(value.clamp(1, 16) as i32, Relaxed),
+        "group_len_many" => crate::model::GROUP_LEN[1].store(value.clamp(1, 16) as i32, Relaxed),
+        _ => return false,
+    }
+    true
+}
+
+/// The most sessions a group round takes (`DSV41_GROUP_MAX`, default 6); more decode on plain batched steps. Window
+/// 90: group rounds 242 tok/s against 229 plain at 5 in flight, 279 against 287-290 at 8.
+fn group_max() -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    match GROUP_MAX.load(Relaxed) {
+        0 => {
+            let n = std::env::var("DSV41_GROUP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(6usize).max(1);
+            GROUP_MAX.store(n, Relaxed);
+            n
+        }
+        n => n,
+    }
+}
+
+
+/// Prompt-width reads go in calls of this many tokens (`DSV41_PROMPT_CHUNK`, default 16,384; 0: one call). Every rank
+/// must use the same (each call's sums are the group's). With the decoder tail deferred to a prompt's last call, wider
+/// calls spread each call's fixed costs: warm 64K reads on four Macs 7.60 s in 8,192-token calls (2 row groups), 7.38
+/// in 16,384 (3 groups), 7.40 in 24,576, 7.33 in 32,768 (windows 120-121, 2026-11-29).
+pub fn prompt_chunk() -> usize {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("DSV41_PROMPT_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(16_384))
+}
+
+impl<'m> Engine<'m> {
+    /// The model's Engram reader counts (`RankModel::engram_reads`), for the scheduler's step lines.
+    pub fn model_engram_reads(&self) -> (u64, u64, u64) {
+        self.model.engram_reads()
+    }
+
+    pub fn new(model: &'m RankModel, slots: i32) -> Result<Self, Exception> {
+        Ok(Self {
+            model,
+            batch: Batch::new(model, slots)?,
+            sessions: (0..slots).map(|_| None).collect(),
+            reading: HashMap::new(),
+            prefetched: HashMap::new(),
+            live: (0..slots).map(|_| None).collect(),
+            cache: HashMap::new(),
+            pol: RoundPolicy::default(),
+            gpol: RoundPolicy::default(),
+        })
+    }
+
+    pub fn slots(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// The session in `slot`'s position (tokens read so far).
+    pub fn position(&self, slot: i32) -> Option<i32> {
+        self.sessions.get(slot as usize).and_then(|s| s.as_ref()).map(|s| s.position)
+    }
+
+    /// Applies `op`; returns the tokens it committed, by slot.
+    pub fn apply(&mut self, op: &Op, group: Option<&Group>) -> Result<Vec<(i32, Vec<i32>)>, Exception> {
+        match op {
+            Op::ReadPart { slot, from, tokens, widths, last_defers, next } => {
+                let k = *slot as usize;
+                if k >= self.sessions.len() || self.sessions[k].is_some() {
+                    return Err(Exception::custom(format!("read part into slot {slot}: not free")));
+                }
+                let tm = std::time::Instant::now();
+                let mut s = match self.reading.remove(slot) {
+                    Some(s) => s,
+                    None => match from {
+                        Some(e) => self.cache.get(e).cloned().ok_or_else(|| Exception::custom(format!("read part: no cache entry {e}")))?,
+                        None => self.model.session(),
+                    },
+                };
+                crate::model::timeline::set_prefix("part ");
+                let at = s.position;
+                let given = self.prefetched.remove(slot);
+                let carried = self.model.extend_calls_ahead(&mut s, tokens, widths, group, *last_defers, given, if next.is_empty() { None } else { Some(next) })?.1;
+                if let Some(rows) = carried {
+                    self.prefetched.insert(*slot, rows);
+                }
+                crate::model::timeline::set_prefix("");
+                if timed() {
+                    eprintln!("[serve-time] read part into slot {slot}: {} tokens at {at} in {} call(s), {:.0} ms", tokens.len(), widths.len(), tm.elapsed().as_secs_f64() * 1e3);
+                }
+                self.reading.insert(*slot, s);
+                Ok(Vec::new())
+            }
+            Op::Admit { slot, from, stable, suffix, keep, sampling } => {
+                let k = *slot as usize;
+                if k >= self.sessions.len() || self.sessions[k].is_some() {
+                    return Err(Exception::custom(format!("admit into slot {slot}: not free")));
+                }
+                if suffix.is_empty() {
+                    return Err(Exception::custom("admit: an empty suffix (the last prompt token goes there)"));
+                }
+                let tm = std::time::Instant::now();
+                // a long read's session from its parts (boundary admission), else the cache entry or a fresh one
+                let resumed = self.reading.remove(slot);
+                self.prefetched.remove(slot);
+                let was_resumed = resumed.is_some();
+                let mut s = match (resumed, from) {
+                    (Some(s), _) => s,
+                    (None, Some(e)) => self.cache.get(e).cloned().ok_or_else(|| Exception::custom(format!("admit: no cache entry {e}")))?,
+                    (None, None) => self.model.session(),
+                };
+                // the GPU timeline's phases (lab libmlx, MLX_GPU_TIMELINE) tagged by the read's size and part
+                let tag = if stable.is_empty() && suffix.len() > 16 { "one-call" } else if stable.len() + suffix.len() > 4000 { "big" } else { "small" };
+                crate::model::timeline::set_prefix(&format!("{tag} stable "));
+                if !stable.is_empty() {
+                    let l = self.model.extend_chunked(&mut s, stable, group, prompt_chunk())?;
+                    if timed() {
+                        l.eval()?;
+                    }
+                }
+                let t_stable = tm.elapsed();
+                if let Some(e) = keep {
+                    if timed() {
+                        // what a cache entry costs this rank (`DSV41_SERVE_TIME=1`), for sizing `DSV41_CACHE_TOKENS`
+                        let b = s.nbytes();
+                        eprintln!("[serve-time] cache entry {e}: {} tokens, {:.1} MB on this rank ({:.1} KB a token); {} entries kept", s.position, b as f64 / 1e6, b as f64 / 1e3 / s.position.max(1) as f64, self.cache.len() + 1);
+                    }
+                    self.cache.insert(*e, s.clone());
+                }
+                crate::model::timeline::set_prefix(&format!("{tag} opening "));
+                crate::model::timeline::set_layers_marked(true);
+                // A session that read something already takes its opening (the assistant's first tokens, after a cache
+                // entry's stable part) as ONE block step on the batch's stacked state: the single-session decode call
+                // after a prompt-width read cost ~0.11-0.26 s on four Macs (its layers 0-14), and its rows never
+                // reached the drafter's ring. `DSV41_OPEN_PLAIN=1` keeps that call.
+                static PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                // A follow-up's new tokens (a turn's tail after a cached prefix: 23 in a two-message follow-up) up to 64 go
+                // the same way in blocks of 16 rows (the decode-width launches'): a prompt-width call for them took
+                // ~70 ms where mlx-serve answers in ~20 (window 118). `DSV41_OPEN_BLOCK_MAX` (16 to 64, default 64).
+                static OPEN_MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                let open_max = *OPEN_MAX.get_or_init(|| std::env::var("DSV41_OPEN_BLOCK_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(64usize).clamp(16, 64));
+                let via_batch = (was_resumed || !stable.is_empty() || from.is_some()) && suffix.len() <= open_max && !*PLAIN.get_or_init(|| std::env::var("DSV41_OPEN_PLAIN").is_ok());
+                let t0 = if via_batch {
+                    self.batch.enter(self.model, *slot, &mut s)?;
+                    let targets: Vec<usize> = self.model.dspark.as_ref().map(|d| d.targets.clone()).unwrap_or_default();
+                    let mut last = None;
+                    for block in suffix.chunks(16) {
+                        let pos0 = s.position;
+                        let (logits, mh) = self.model.step_block(&mut self.batch, &[*slot], std::slice::from_mut(&mut s), &[block.to_vec()], &targets, group)?;
+                        if let Some(mh) = mh {
+                            self.batch.commit_main(self.model, *slot, pos0, &mh)?;
+                        }
+                        last = Some((logits, pos0, block.len() as i32));
+                    }
+                    let (logits, pos0, n) = last.ok_or_else(|| Exception::custom("admit: an empty suffix"))?;
+                    self.model.sample_of(&logits.index((n - 1..n, ..)), sampling, &[pos0 + n], group)?[0]
+                } else {
+                    let logits = self.model.extend_chunked(&mut s, suffix, group, prompt_chunk())?;
+                    // a decode-width read (16 tokens or fewer, a fresh short prompt) hands back every row's logits:
+                    // the first token follows the LAST row (row 0's was taken before 2026-11-29, so a short raw
+                    // completion began from the prompt's first token)
+                    let rows = logits.shape()[0];
+                    let logits = if rows > 1 { logits.index((rows - 1.., ..)) } else { logits };
+                    let t = self.model.sample_of(&logits, sampling, &[s.position], group)?[0];
+                    self.batch.enter(self.model, *slot, &mut s)?;
+                    t
+                };
+                crate::model::timeline::set_layers_marked(false);
+                crate::model::timeline::set_prefix("");
+                crate::model::timeline::mark("serving");
+                let t_suffix = tm.elapsed();
+                // the drafter's rings as they are now go to the GPU: a commit left lazy waits for the next draft,
+                // and every admission without a draft between makes that draft's graph longer (a 1.4 s round seen)
+                mlx_rs::transforms::async_eval(self.batch.stage_rings.iter())?;
+                if timed() {
+                    let (ma, mc, mp) = crate::model::mlx_memory();
+                    eprintln!("[serve-time] admit slot {slot}: {} + {} tokens: stable part {:.0} ms, opening and first token {:.0} ms, entering the batch {:.0} ms; MLX active {ma:.1} GB, parked {mc:.1} GB, peak {mp:.1} GB",
+                        stable.len(), suffix.len(), t_stable.as_secs_f64() * 1e3, (t_suffix - t_stable).as_secs_f64() * 1e3, (tm.elapsed() - t_suffix).as_secs_f64() * 1e3);
+                }
+                self.sessions[k] = Some(s);
+                // the machine's costs come with the request: verify costs and the draft-time average (its count, so the
+                // average goes on); the drafting record starts fresh
+                let pol = RoundPolicy { cost: self.pol.cost.clone(), draft_ms: self.pol.draft_ms, drafted: self.pol.drafted, fixed: self.pol.fixed, ..Default::default() };
+                let drafted0 = pol.drafted;
+                self.live[k] = Some(Live { last: t0, sampling: *sampling, pol, rounds: 0, since: std::time::Instant::now(), committed: 0, drafted0 });
+                Ok(vec![(*slot, vec![t0])])
+            }
+            Op::Step { slots } => self.step(slots, group),
+            Op::Free { slot } => {
+                let k = *slot as usize;
+                self.reading.remove(slot);
+                self.prefetched.remove(slot);
+                if let Some(mut s) = self.sessions.get_mut(k).and_then(|s| s.take()) {
+                    self.batch.leave(self.model, *slot, &mut s)?;
+                }
+                if let Some(l) = self.live.get_mut(k).and_then(|l| l.take()) {
+                    if timed() && l.rounds > 0 {
+                        let p = &l.pol;
+                        eprintln!("[serve-time] slot {slot} done: {} drafter rounds committed {} tokens in {:.2} s ({:.1} tok/s alone); {} rounds drafted ({} skipped by the policy), {} drafts verified, {} accepted ({:.1} predicted); a draft {:.1} ms; a verify of 1 / 2 / 4 / 6 rows {:.1} / {:.1} / {:.1} / {:.1} ms",
+                            l.rounds, l.committed, l.since.elapsed().as_secs_f64(), l.committed as f64 / l.since.elapsed().as_secs_f64().max(1e-9),
+                            p.drafted - l.drafted0, p.drafting.skipped, p.verified, p.accepted, p.predicted, p.draft_ms, p.cost.ms(1, 1), p.cost.ms(1, 2), p.cost.ms(1, 4), p.cost.ms(1, 6));
+                    }
+                    if l.rounds > 0 {
+                        self.pol.cost = l.pol.cost;
+                        self.pol.draft_ms = l.pol.draft_ms;
+                        self.pol.drafted = l.pol.drafted;
+                    }
+                }
+                Ok(Vec::new())
+            }
+            Op::Evict { entry } => {
+                self.cache.remove(entry);
+                Ok(Vec::new())
+            }
+            Op::Warm => {
+                self.warm(group)?;
+                Ok(Vec::new())
+            }
+            Op::Set { name, value } => {
+                if name == "group_stats" {
+                    // a snapshot of the group policy's counters (no change): the RSI loop's before / after a run
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let g = &self.gpol;
+                    let by_pos: Vec<String> = crate::policy::GROUP_POS
+                        .iter()
+                        .map(|c| format!("{}/{} ({:.0})", c[1].load(Relaxed), c[0].load(Relaxed), c[2].load(Relaxed) as f64 / 1e6))
+                        .collect();
+                    eprintln!(
+                        "[serve] group stats: {} rounds; drafts {} verified, {} accepted ({:.1} predicted; by position {}); {} rounds skipped",
+                        GROUP_ROUNDS_DONE.load(Relaxed), g.verified, g.accepted, g.predicted, by_pos.join(" "), g.drafting.skipped
+                    );
+                    return Ok(Vec::new());
+                }
+                if name == "group_fixed" {
+                    // the group policy's own `fixed` (verify every draft that fits): a lab switch
+                    self.gpol.fixed = *value != 0;
+                    eprintln!("[serve] switch {name} = {value}");
+                } else if set_switch(name, *value) {
+                    eprintln!("[serve] switch {name} = {value}");
+                } else {
+                    eprintln!("[serve] no switch named {name:?}: nothing changed");
+                }
+                Ok(Vec::new())
+            }
+            Op::Quit => Ok(Vec::new()),
+        }
+    }
+
+    fn step(&mut self, slots: &[i32], group: Option<&Group>) -> Result<Vec<(i32, Vec<i32>)>, Exception> {
+        if slots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let missing = || Exception::custom("step: a slot without a session");
+        let tm = std::time::Instant::now();
+        if slots.len() == 1 && self.model.dspark.is_some() {
+            let k = slots[0];
+            let s = self.sessions[k as usize].as_mut().ok_or_else(missing)?;
+            let l = self.live[k as usize].as_mut().ok_or_else(missing)?;
+            // a request's first round absorbs the GPU work its prompt left queued (its draft measured 13-17 ms against
+            // 4.4 ms after: windows 46 and 47): that round's costs and drafting record are not kept
+            let before = if l.rounds == 0 { Some(l.pol.clone()) } else { None };
+            let (toks, _) = self.model.dspark_round_with(&mut self.batch, k, s, l.last, &mut l.pol, &l.sampling, group)?;
+            if let Some(b) = before {
+                l.pol.cost = b.cost;
+                l.pol.drafting = b.drafting;
+                l.pol.draft_ms = b.draft_ms;
+                l.pol.drafted = b.drafted;
+            }
+            l.rounds += 1;
+            l.committed += toks.len();
+            l.last = *toks.last().ok_or_else(|| Exception::custom("a round committed no token"))?;
+            slow_step(tm, 1, toks.len());
+            return Ok(vec![(k, toks)]);
+        }
+        let mut sess = Vec::with_capacity(slots.len());
+        for &k in slots {
+            sess.push(self.sessions[k as usize].take().ok_or_else(missing)?);
+        }
+        let pos0: Vec<i32> = sess.iter().map(|s| s.position).collect();
+        let lasts: Vec<i32> = slots.iter().map(|&k| self.live[k as usize].as_ref().map(|l| l.last).unwrap_or(0)).collect();
+        if group_rounds() && self.model.dspark.is_some() && slots.len() <= group_max().min(crate::policy::MAX_GROUP_ROWS) {
+            // a group round: every session's block drafted in one stage pass, one verify, each keeps its prefix
+            let samplings: Vec<Sampling> = slots.iter().map(|&k| self.live[k as usize].as_ref().map(|l| l.sampling).unwrap_or(Sampling::greedy())).collect();
+            let done = self.model.dspark_group_round(&mut self.batch, slots, &mut sess, &lasts, &samplings, &mut self.gpol, group);
+            for (&k, s) in slots.iter().zip(sess) {
+                self.sessions[k as usize] = Some(s);
+            }
+            let toks = done?;
+            let mut out = Vec::with_capacity(slots.len());
+            let mut n_tok = 0;
+            for (&k, t) in slots.iter().zip(toks) {
+                if let Some(l) = self.live[k as usize].as_mut() {
+                    l.last = *t.last().ok_or_else(|| Exception::custom("a group round committed no token for a slot"))?;
+                    l.committed += t.len();
+                    l.rounds += 1;
+                }
+                n_tok += t.len();
+                out.push((k, t));
+            }
+            slow_step(tm, slots.len(), n_tok);
+            // the group's policy every 100 group rounds (rank 0's log carries it)
+            let r = GROUP_ROUNDS_DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if r % 100 == 0 {
+                let g = &self.gpol;
+                // by block position: accepted / verified (predicted)
+                let by_pos: Vec<String> = crate::policy::GROUP_POS
+                    .iter()
+                    .map(|c| {
+                        let (v, a, p) = (c[0].load(std::sync::atomic::Ordering::Relaxed), c[1].load(std::sync::atomic::Ordering::Relaxed), c[2].load(std::sync::atomic::Ordering::Relaxed));
+                        format!("{a}/{v} ({:.0})", p as f64 / 1e6)
+                    })
+                    .collect();
+                eprintln!(
+                    "[serve] group rounds: {r} in all; drafts {} verified, {} accepted ({:.1} predicted; by position {}); drafting gain {:.1} ms spent {:.1} ms a drafted round, {} rounds skipped; verify plain {}: {:.1} ms, a draft row {:.2} ms; a draft {:.1} ms",
+                    g.verified, g.accepted, g.predicted, by_pos.join(" "), g.drafting.gain, g.drafting.spent, g.drafting.skipped, slots.len(), g.cost.plain_ms(slots.len()), g.cost.row_ms(), g.draft_ms
+                );
+            }
+            return Ok(out);
+        }
+        // Batched steps take `step_batch` (measured on one Mac, 8 sessions: 668-727 tok/s against 434-537 on
+        // `step_block`); a session's drafter then misses the rows it decoded in company until its ring refills.
+        // `DSV41_SERVE_BLOCK_BATCH=1`: `step_block`, which commits every session's main rows.
+        static PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let plain = *PLAIN.get_or_init(|| std::env::var("DSV41_SERVE_BLOCK_BATCH").is_err());
+        let stepped = match self.model.dspark.as_ref().filter(|_| !plain) {
+            Some(ds) => {
+                let toks: Vec<Vec<i32>> = lasts.iter().map(|&t| vec![t]).collect();
+                self.model.step_block(&mut self.batch, slots, &mut sess, &toks, &ds.targets, group)
+            }
+            None => self.model.step_batch_logits(&mut self.batch, slots, &mut sess, &lasts, group).map(|l| (l, None)),
+        };
+        // the sessions go back whatever the step did
+        let (logits, mh) = match stepped {
+            Ok(v) => v,
+            Err(e) => {
+                for (&k, s) in slots.iter().zip(sess) {
+                    self.sessions[k as usize] = Some(s);
+                }
+                return Err(e);
+            }
+        };
+        let rows: Vec<(Sampling, i32)> = slots.iter().zip(&pos0).map(|(&k, &p)| (self.live[k as usize].as_ref().map(|l| l.sampling).unwrap_or(Sampling::greedy()), p + 1)).collect();
+        let next = self.model.sample_rows(&logits, &rows, group);
+        if let (Some(mh), true) = (&mh, next.is_ok()) {
+            for (i, &k) in slots.iter().enumerate() {
+                self.batch.commit_main(self.model, k, pos0[i], &mh.index((i as i32..i as i32 + 1, ..)))?;
+            }
+            mlx_rs::transforms::async_eval(self.batch.stage_rings.iter())?;
+        }
+        for (&k, s) in slots.iter().zip(sess) {
+            self.sessions[k as usize] = Some(s);
+        }
+        let next = next?;
+        let mut out = Vec::with_capacity(slots.len());
+        for (&k, &t) in slots.iter().zip(&next) {
+            if let Some(l) = self.live[k as usize].as_mut() {
+                l.last = t;
+            }
+            out.push((k, vec![t]));
+        }
+        slow_step(tm, slots.len(), slots.len());
+        Ok(out)
+    }
+
+    /// Compiles what serving meets, on throwaway sessions: prompt reads of a few widths (with the row groups a
+    /// tensor group takes from 4,096 rows), the drafter's verify widths, a batched step of every width.
+    fn warm(&mut self, group: Option<&Group>) -> Result<(), Exception> {
+        let t = std::time::Instant::now();
+        let ids = |n: usize, salt: usize| -> Vec<i32> { (0..n).map(|i| 1000 + ((i * 7919 + salt * 104_729) % 60_000) as i32).collect() };
+        for (n, salt) in [(600usize, 1usize), (5_000, 2), (13_000, 3)] {
+            let mut s = self.model.session();
+            let l = self.model.extend_chunked(&mut s, &ids(n, salt), group, prompt_chunk())?;
+            l.eval()?;
+            eprintln!("[serve] warm: a {n}-token prompt read ({:.1} s)", t.elapsed().as_secs_f64());
+        }
+        let slots = self.slots() as i32;
+        for k in 0..slots {
+            let op = Op::Admit { slot: k, from: None, stable: ids(300, 10 + k as usize), suffix: vec![128804, 128821], keep: None, sampling: Sampling { temperature: 1.0, seed: k as u64 } };
+            self.apply(&op, group)?;
+        }
+        eprintln!("[serve] warm: {slots} sessions admitted ({:.1} s)", t.elapsed().as_secs_f64());
+        if self.model.dspark.is_some() {
+            let s = self.sessions[0].as_mut().expect("slot 0");
+            let last = self.live[0].as_ref().map(|l| l.last).unwrap_or(0);
+            self.model.warm_rounds(&mut self.batch, 0, s, last, group)?;
+            for _ in 0..3 {
+                self.step(&[0], group)?;
+            }
+        }
+        eprintln!("[serve] warm: drafter rounds done ({:.1} s)", t.elapsed().as_secs_f64());
+        for n in 2..=slots {
+            let all: Vec<i32> = (0..n).collect();
+            self.step(&all, group)?;
+        }
+        eprintln!("[serve] warm: batched steps of 2 to {slots} sessions done ({:.1} s)", t.elapsed().as_secs_f64());
+        if group_rounds() && self.model.dspark.is_some() {
+            // every group size's draft and verify shapes compiled before traffic (their first rounds would have made the
+            // group's drafting record judge drafting by compile times): drafting forced, then the record reset
+            self.gpol.fixed = true;
+            for n in 2..=slots.min(group_max() as i32) {
+                let all: Vec<i32> = (0..n).collect();
+                for _ in 0..2 {
+                    self.step(&all, group)?;
+                }
+            }
+            self.gpol.fixed = false;
+            let cost = std::mem::take(&mut self.gpol.cost);
+            self.gpol = RoundPolicy { cost, ..Default::default() };
+            eprintln!("[serve] warm: group rounds of 2 to {slots} sessions done ({:.1} s)", t.elapsed().as_secs_f64());
+        }
+        for k in 0..slots {
+            self.apply(&Op::Free { slot: k }, group)?;
+        }
+        // the warm-up's drafting record is not the traffic's (its verify costs are the machine's: kept)
+        let cost = std::mem::take(&mut self.pol.cost);
+        self.pol = RoundPolicy { cost, ..Default::default() };
+        eprintln!("[serve] warm in {:.1} s", t.elapsed().as_secs_f64());
+        Ok(())
+    }
+}

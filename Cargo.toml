@@ -1,0 +1,103 @@
+[package]
+name = "deepseek-v41-mlx"
+version = "0.1.0"
+edition = "2021"
+description = "DeepSeek-V4.1-Flash building blocks on MLX: MoE layer on the released MXFP4/MXFP8 weights, FP8 activation rounding, distributed (JACCL) helpers"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+mlx-rs = { path = "../mlx-rs", features = ["metal", "accelerate"] }
+mlx-sys = { path = "../mlx-rs/mlx-sys" }
+serde_json = { version = "1", features = ["preserve_order"] }
+# the serving binary (`dsv41-serve`): the tokenizer and mlx-serve's DeepSeek V4.1 chat template
+tokenizers = "0.21"
+minijinja = { version = "2", features = ["loop_controls", "json", "preserve_order"] }
+
+[[bin]]
+name = "dsv41-moe-bench"
+path = "src/bin/moe_bench.rs"
+
+[[bin]]
+name = "dsv41-moe-tp-bench"
+path = "src/bin/moe_tp_bench.rs"
+
+[[bin]]
+name = "dsv41-moe-fused-check"
+path = "src/bin/moe_fused_check.rs"
+
+[[bin]]
+name = "dsv41-sync-bench"
+path = "src/bin/sync_bench.rs"
+
+[[bin]]
+name = "dsv41-ffn-check"
+path = "src/bin/ffn_check.rs"
+
+[[bin]]
+name = "dsv41-attn-check"
+path = "src/bin/attn_check.rs"
+
+[[bin]]
+name = "dsv41-block-check"
+path = "src/bin/block_check.rs"
+
+[[bin]]
+name = "dsv41-step-bench"
+path = "src/bin/step_bench.rs"
+
+[[bin]]
+name = "dsv41-compressor-check"
+path = "src/bin/compressor_check.rs"
+
+[[bin]]
+name = "dsv41-sparse-check"
+path = "src/bin/sparse_check.rs"
+
+[[bin]]
+name = "dsv41-attn-lab"
+path = "src/bin/attn_lab.rs"
+
+[[bin]]
+name = "dsv41-overlap-lab"
+path = "src/bin/overlap_lab.rs"
+
+[[bin]]
+name = "dsv41-rank"
+path = "src/bin/rank.rs"
+
+[[bin]]
+name = "dsv41-launch-lab"
+path = "src/bin/launch_lab.rs"
+
+[[bin]]
+name = "dsv41-ends-check"
+path = "src/bin/ends_check.rs"
+
+[[bin]]
+name = "dsv41-engram-check"
+path = "src/bin/engram_check.rs"
+
+[[bin]]
+name = "dsv41-layer1-check"
+path = "src/bin/layer1_check.rs"
+
+[[bin]]
+name = "dsv41-sparse-block-check"
+path = "src/bin/sparse_block_check.rs"
+
+[[bin]]
+name = "dsv41-forward"
+path = "src/bin/forward.rs"
+
+[[bin]]
+name = "dsv41-engram-reader"
+path = "src/bin/engram_reader.rs"
+
+
+[[bin]]
+name = "dsv41-chat-check"
+path = "src/bin/chat_check.rs"
+
+[[bin]]
+name = "dsv41-serve"
+path = "src/bin/serve.rs"
