@@ -125,6 +125,18 @@ In code: `SamplingConfig::default()` has both on, `SamplingConfig::unguarded()` 
 length guard logs `length guard: stopped at N tokens` on stderr. The 10-identical-tokens stop and
 the context-echo re-transcription stay as before.
 
+### 6. Many clips in one run
+
+`batch_transcribe` loads the model once and transcribes a JSONL manifest (one
+`{"audio": "clip.wav", "context": "optional keywords"}` per line) into JSONL (`audio`, `hyp`, `secs`,
+`elapsed`). A re-run skips clips already in the output, so an interrupted run resumes. Decoding and guards
+are the same as `transcribe`; MLX's buffer cache is capped (`--cache-limit-gb`, default 4), because with
+clips of varying length it otherwise grows by gigabytes per clip.
+
+```bash
+cargo run --release --example batch_transcribe -- ~/.OminiX/models/qwen3-asr-1.7b manifest.jsonl hyps.jsonl
+```
+
 ## Supported Models
 
 | Model | HuggingFace Repo | Size | Speed |
