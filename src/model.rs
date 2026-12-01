@@ -1689,6 +1689,18 @@ impl RankModel {
     }
 
     pub fn dspark_round_with(&self, batch: &mut Batch, slot: i32, s: &mut Session, t1: i32, pol: &mut RoundPolicy, sampling: &Sampling, group: Option<&Group>) -> Result<(Vec<i32>, usize), Exception> {
+        self.lone_round(batch, slot, s, t1, pol, sampling, group, None)
+    }
+
+    /// Copy proposals use the same target sampler, rollback and DSpark ring commits as a normal round.
+    pub(crate) fn copy_round_with(&self, batch: &mut Batch, slot: i32, s: &mut Session, t1: i32, pol: &mut RoundPolicy, sampling: &Sampling, group: Option<&Group>, drafts: &[i32]) -> Result<(Vec<i32>, usize), Exception> {
+        if drafts.is_empty() || drafts.len() >= crate::policy::MAX_GROUP_ROWS {
+            return Err(Exception::custom("copy round: invalid draft count"));
+        }
+        self.lone_round(batch, slot, s, t1, pol, sampling, group, Some(drafts))
+    }
+
+    fn lone_round(&self, batch: &mut Batch, slot: i32, s: &mut Session, t1: i32, pol: &mut RoundPolicy, sampling: &Sampling, group: Option<&Group>, copy: Option<&[i32]>) -> Result<(Vec<i32>, usize), Exception> {
         use mlx_rs::ops::indexing::IndexOp;
         let ds = self.dspark.as_ref().ok_or_else(|| Exception::custom("DSpark is not loaded (DSV41_DSPARK=1)"))?;
         let t0 = std::time::Instant::now();
@@ -1697,11 +1709,12 @@ impl RankModel {
         let never = *NEVER.get_or_init(|| std::env::var("DSV41_DSPARK_NEVER").is_ok());
         // Every rank must run the same round: the policy reads each rank's own clock, so rank 0's decisions are the
         // round's (mlx-serve: "rank 0's plan decides"), each sent in one small gather.
-        let draft = rank0_says(group, (!never && (pol.fixed || pol.drafting.should_draft())) as i32)? != 0;
+        // Rank 0 already sent the copy proposal to each rank in the serving operation.
+        let draft = copy.is_none() && rank0_says(group, (!never && (pol.fixed || pol.drafting.should_draft())) as i32)? != 0;
         lone_tick(0, t0);
         timeline::mark("dspark draft");
         let pre_ids = if draft && engram_prefetch() { self.next_row_ids(&[&*s], &[t1]) } else { Vec::new() };
-        let (drafts, conf) = std::thread::scope(|sc| -> Result<_, Exception> {
+        let (stage_drafts, conf) = std::thread::scope(|sc| -> Result<_, Exception> {
             let reads: Vec<_> = self.engrams.iter().zip(&pre_ids).map(|((_, _, e), r)| {
                 let src = e.source();
                 sc.spawn(move || src.read(r))
@@ -1722,7 +1735,10 @@ impl RankModel {
         // the drafts worth their verify rows: each accepted (given the ones before were) at the sigmoid of its
         // calibrated confidence logit, priced by the measured verify cost
         let p: Vec<f32> = conf.iter().map(|c| 1.0 / (1.0 + (-c).exp())).collect();
-        let take = if !draft {
+        let drafts = copy.unwrap_or(&stage_drafts);
+        let take = if copy.is_some() {
+            drafts.len()
+        } else if !draft {
             0
         } else if pol.fixed {
             drafts.len()
@@ -1737,7 +1753,7 @@ impl RankModel {
         };
         let drafts = &drafts[..take];
         let mut chain = 1.0f64;
-        for &pk in &p[..take] {
+        for &pk in p.iter().take(take) {
             chain *= pk as f64;
             pol.predicted += chain;
         }
@@ -1781,8 +1797,10 @@ impl RankModel {
             let plain = pol.cost.plain_ms(1);
             pol.drafting.record(a as f32 * plain, pol.draft_ms + (verify_ms - plain).max(0.0));
         }
-        pol.verified += take as u64;
-        pol.accepted += a as u64;
+        if copy.is_none() {
+            pol.verified += take as u64;
+            pol.accepted += a as u64;
+        }
         if keep < block.len() {
             batch.rollback(self, slot, s, &snap, &block, keep)?;
         }

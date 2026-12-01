@@ -151,7 +151,7 @@ fn worker_loop(eng: &mut Engine, addr: &str, rank: i32, group: Option<&Group>) -
         if matches!(op, Op::Warm) {
             log(&format!("rank {rank}: warming"));
         }
-        let is_step = matches!(op, Op::Step { .. });
+        let is_step = matches!(op, Op::Step { .. } | Op::CopyStep { .. });
         if is_step {
             if let Some(t) = after_step.take() {
                 waited += (got - t).as_secs_f64();
@@ -187,6 +187,39 @@ struct Request {
     /// Content not yet handed out (held back while it could be the start of a stop string).
     held: String,
     done: Option<&'static str>,
+    unindexed: Vec<i32>,
+    copy_history: Option<CopyHistory>,
+    copy_proposed: usize,
+    copy_accepted: usize,
+}
+
+const COPY_MATCH: usize = 16;
+
+/// History contains the original prompt and only the committed output of this request.
+#[derive(Default)]
+struct CopyHistory {
+    tokens: Vec<i32>,
+    following: HashMap<[i32; COPY_MATCH], usize>,
+}
+
+impl CopyHistory {
+    fn push(&mut self, token: i32) {
+        if let Some(suffix) = self.suffix().copied() {
+            self.following.insert(suffix, self.tokens.len());
+        }
+        self.tokens.push(token);
+    }
+
+    fn suffix(&self) -> Option<&[i32; COPY_MATCH]> {
+        self.tokens.get(self.tokens.len().checked_sub(COPY_MATCH)?..)?.try_into().ok()
+    }
+
+    fn draft(&self, limit: usize) -> Option<&[i32]> {
+        let &start = self.following.get(self.suffix()?)?;
+        // A short repeated motif should not replace a useful DSpark round with a one-row proposal.
+        let len = limit.min(self.tokens.len() - start);
+        (len >= 4).then(|| &self.tokens[start..start + len])
+    }
 }
 
 struct Entry {
@@ -254,6 +287,11 @@ fn emit(r: &mut Request, tokens: &Tokens, t: i32) {
         return;
     }
     r.generated += 1;
+    if let Some(history) = &mut r.copy_history {
+        history.push(t);
+    } else {
+        r.unindexed.push(t);
+    }
     let piece = r.detok.push(tokens, t);
     let in_reasoning = r.job.thinking && !r.split_done();
     if in_reasoning {
@@ -379,7 +417,7 @@ fn admitted(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, toke
         }
     };
     log(&format!("admit slot {slot}: prompt {} tokens, {} from the cache, read {} {how}in {:.2} s", job.prompt.len(), start, job.prompt.len() - start, t.elapsed().as_secs_f64()));
-    let mut r = Request { split: ThinkSplit::new(job.thinking), job, slot, detok: Detok::default(), generated: 0, reasoning_tokens: 0, cached: start, held: String::new(), done: None };
+    let mut r = Request { split: ThinkSplit::new(job.thinking), job, slot, detok: Detok::default(), generated: 0, reasoning_tokens: 0, cached: start, held: String::new(), done: None, unindexed: Vec::new(), copy_history: None, copy_proposed: 0, copy_accepted: 0 };
     for (_, toks) in &out {
         for &t in toks {
             emit(&mut r, tokens, t);
@@ -511,6 +549,7 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
     let mut read_share_pct = envu("DSV41_READ_SHARE_PCT", 0).min(50);
     // Keep widths fixed for a long read once started so Engram can prefetch the next part.
     let mut read_chunk_tokens = envu("DSV41_READ_CHUNK_TOKENS", 0);
+    let mut copy_width = envu("DSV41_COPY_WIDTH", 0).min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS - 1);
     // short requests first (`DSV41_SHORT_FIRST=1` or the `short_first` switch; off by default until measured, 2026-11-30):
     // a waiting job with at most `short_max` tokens to read (`DSV41_SHORT_MAX`, 4,096) is admitted ahead of longer
     // waiting jobs, each of which goes next once passed `short_bypass` times (`DSV41_SHORT_BYPASS`, 4)
@@ -547,6 +586,8 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
                 read_share_pct = value.clamp(0, 50) as usize;
             } else if name == "read_chunk_tokens" {
                 read_chunk_tokens = value.max(0) as usize;
+            } else if name == "copy_width" {
+                copy_width = (value.max(0) as usize).min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS - 1);
             } else if name == "short_first" {
                 short_first = value != 0;
             } else if name == "short_max" {
@@ -636,6 +677,9 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
             if live[k].done.is_some() {
                 let mut r = live.remove(k);
                 run(eng, workers, &Op::Free { slot: r.slot }, group)?;
+                if r.copy_proposed > 0 {
+                    log(&format!("copy drafts for slot {}: {}/{} accepted", r.slot, r.copy_accepted, r.copy_proposed));
+                }
                 let (reasoning, content) = r.split.finish();
                 let content = if r.job.stop.is_empty() { content } else { std::mem::take(&mut r.held) + &content };
                 if !reasoning.is_empty() || !content.is_empty() {
@@ -666,7 +710,26 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
             }
         }
         let lone_between = if n_live == 1 { lone_after.take().map(|t| t.elapsed().as_secs_f64()) } else { None };
-        let out = run(eng, workers, &Op::Step { slots }, group)?;
+        let mut op = Op::Step { slots };
+        if copy_width > 0 && n_live == 1 {
+            let r = &mut live[0];
+            let history = r.copy_history.get_or_insert_with(|| {
+                let mut history = CopyHistory::default();
+                for token in r.job.prompt.iter().copied().chain(r.unindexed.drain(..)) {
+                    history.push(token);
+                }
+                history
+            });
+            let limit = copy_width.min(r.job.max_tokens.saturating_sub(r.generated + 1));
+            if let Some(drafts) = history.draft(limit) {
+                op = Op::CopyStep { slot: r.slot, drafts: drafts.to_vec() };
+                r.copy_proposed += drafts.len();
+            }
+        }
+        let out = run(eng, workers, &op, group)?;
+        if matches!(op, Op::CopyStep { .. }) {
+            live[0].copy_accepted += out.first().map_or(0, |(_, t)| t.len().saturating_sub(1));
+        }
         let t_emit = Instant::now();
         if n_live == 1 {
             lone.1 += (t_emit - t_step).as_secs_f64();
@@ -822,7 +885,7 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
             let (Some(name), Some(value)) = (body.get("name").and_then(|v| v.as_str()), body.get("value").and_then(|v| v.as_i64())) else {
                 return error(&mut c, 400, "a name and an integer value are required");
             };
-            if !["group_rounds", "group_max", "engram_gcd", "admit_per_step", "group_row_us", "group_never_skip", "noise_fused", "group_verify_each", "group_fixed", "wo_a_nax", "commit_late", "sample_first", "first_call", "engram_prefetch", "group_len_few", "group_len_many", "boundary", "read_steps", "read_share_pct", "read_chunk_tokens", "short_first", "short_max", "short_bypass", "moe_tops", "group_stats", "group_row_tie", "group_row_cap", "group_policy_v2", "moe_mapped", "dec_dense", "idx_nax", "attn_wide", "attn_fewest"].contains(&name) {
+            if !["group_rounds", "group_max", "engram_gcd", "admit_per_step", "group_row_us", "group_never_skip", "noise_fused", "group_verify_each", "group_fixed", "wo_a_nax", "commit_late", "sample_first", "first_call", "engram_prefetch", "group_len_few", "group_len_many", "boundary", "read_steps", "read_share_pct", "read_chunk_tokens", "copy_width", "short_first", "short_max", "short_bypass", "moe_tops", "group_stats", "group_row_tie", "group_row_cap", "group_policy_v2", "moe_mapped", "dec_dense", "idx_nax", "attn_wide", "attn_fewest"].contains(&name) {
                 return error(&mut c, 400, &format!("no switch named {name:?}"));
             }
             let (tx, rx) = mpsc::channel();
@@ -1017,10 +1080,33 @@ fn main() -> Result<(), Exception> {
 
 #[cfg(test)]
 mod tests {
-    use super::DecodeBudget;
-    use super::{Entry, Scheduler};
+    use super::{CopyHistory, DecodeBudget, Entry, Scheduler};
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn copy_history_can_propose_from_the_prompt_and_respects_the_token_budget() {
+        let mut history = CopyHistory::default();
+        for token in 10..50 {
+            history.push(token);
+        }
+        assert!(history.draft(8).is_none());
+        for token in 14..30 {
+            history.push(token);
+        }
+        assert_eq!(history.draft(5), Some([30, 31, 32, 33, 34].as_slice()));
+        assert!(history.draft(3).is_none());
+    }
+
+    #[test]
+    fn copy_step_preserves_the_proposal_in_the_rank_protocol() {
+        use deepseek_v41_mlx::serve::Op;
+        let op = Op::CopyStep { slot: 3, drafts: vec![4, 5, 6, 7] };
+        match Op::from_line(op.to_line().trim()) {
+            Ok(Op::CopyStep { slot, drafts }) => assert_eq!((slot, drafts), (3, vec![4, 5, 6, 7])),
+            other => panic!("copy step did not round trip: {other:?}"),
+        }
+    }
 
     #[test]
     fn decode_share_tracks_prefill_time_and_skips_the_final_part() {

@@ -49,6 +49,8 @@ pub enum Op {
     /// One decode step for these slots: a DSpark round for a slot alone (with the drafter loaded), else one batched
     /// step.
     Step { slots: Vec<i32> },
+    /// Verify a prompt-lookup proposal for one live slot. Rank 0 sends the same tokens to every rank.
+    CopyStep { slot: i32, drafts: Vec<i32> },
     /// The request in `slot` ended.
     Free { slot: i32 },
     /// Cache entry `entry` is dropped.
@@ -73,6 +75,7 @@ impl Op {
                 json!({"op": "read_part", "slot": slot, "from": from, "tokens": tokens, "widths": widths, "last_defers": last_defers, "next": next})
             }
             Op::Step { slots } => json!({"op": "step", "slots": slots}),
+            Op::CopyStep { slot, drafts } => json!({"op": "copy_step", "slot": slot, "drafts": drafts}),
             Op::Free { slot } => json!({"op": "free", "slot": slot}),
             Op::Evict { entry } => json!({"op": "evict", "entry": entry}),
             Op::Warm => json!({"op": "warm"}),
@@ -108,6 +111,7 @@ impl Op {
                 next: if v["next"].is_array() { ints("next")? } else { Vec::new() },
             },
             "step" => Op::Step { slots: ints("slots")? },
+            "copy_step" => Op::CopyStep { slot: int("slot")?, drafts: ints("drafts")? },
             "free" => Op::Free { slot: int("slot")? },
             "evict" => Op::Evict { entry: v["entry"].as_u64().ok_or("entry")? },
             "warm" => Op::Warm,
@@ -387,7 +391,8 @@ impl<'m> Engine<'m> {
                 self.live[k] = Some(Live { last: t0, sampling: *sampling, pol, rounds: 0, since: std::time::Instant::now(), committed: 0, drafted0 });
                 Ok(vec![(*slot, vec![t0])])
             }
-            Op::Step { slots } => self.step(slots, group),
+            Op::Step { slots } => self.step(slots, group, None),
+            Op::CopyStep { slot, drafts } => self.step(&[*slot], group, Some(drafts)),
             Op::Free { slot } => {
                 let k = *slot as usize;
                 self.reading.remove(slot);
@@ -448,7 +453,7 @@ impl<'m> Engine<'m> {
         }
     }
 
-    fn step(&mut self, slots: &[i32], group: Option<&Group>) -> Result<Vec<(i32, Vec<i32>)>, Exception> {
+    fn step(&mut self, slots: &[i32], group: Option<&Group>, copy: Option<&[i32]>) -> Result<Vec<(i32, Vec<i32>)>, Exception> {
         if slots.is_empty() {
             return Ok(Vec::new());
         }
@@ -461,7 +466,10 @@ impl<'m> Engine<'m> {
             // a request's first round absorbs the GPU work its prompt left queued (its draft measured 13-17 ms against
             // 4.4 ms after: windows 46 and 47): that round's costs and drafting record are not kept
             let before = if l.rounds == 0 { Some(l.pol.clone()) } else { None };
-            let (toks, _) = self.model.dspark_round_with(&mut self.batch, k, s, l.last, &mut l.pol, &l.sampling, group)?;
+            let (toks, _) = match copy {
+                Some(drafts) => self.model.copy_round_with(&mut self.batch, k, s, l.last, &mut l.pol, &l.sampling, group, drafts)?,
+                None => self.model.dspark_round_with(&mut self.batch, k, s, l.last, &mut l.pol, &l.sampling, group)?,
+            };
             if let Some(b) = before {
                 l.pol.cost = b.cost;
                 l.pol.drafting = b.drafting;
@@ -586,13 +594,13 @@ impl<'m> Engine<'m> {
             let last = self.live[0].as_ref().map(|l| l.last).unwrap_or(0);
             self.model.warm_rounds(&mut self.batch, 0, s, last, group)?;
             for _ in 0..3 {
-                self.step(&[0], group)?;
+                self.step(&[0], group, None)?;
             }
         }
         eprintln!("[serve] warm: drafter rounds done ({:.1} s)", t.elapsed().as_secs_f64());
         for n in 2..=slots {
             let all: Vec<i32> = (0..n).collect();
-            self.step(&all, group)?;
+            self.step(&all, group, None)?;
         }
         eprintln!("[serve] warm: batched steps of 2 to {slots} sessions done ({:.1} s)", t.elapsed().as_secs_f64());
         if group_rounds() && self.model.dspark.is_some() {
@@ -602,7 +610,7 @@ impl<'m> Engine<'m> {
             for n in 2..=slots.min(group_max() as i32) {
                 let all: Vec<i32> = (0..n).collect();
                 for _ in 0..2 {
-                    self.step(&all, group)?;
+                    self.step(&all, group, None)?;
                 }
             }
             self.gpol.fixed = false;

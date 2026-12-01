@@ -24,3 +24,9 @@ Long-prefill experiments use `DSV41_BOUNDARY=1` with optional
 default to off. In a four-Mac mixed-load fixture, 2K and 4K chunks
 shortened worst-case token gaps at a cost to throughput and new-prompt
 first-token latency.
+
+`DSV41_COPY_WIDTH=8` enables prompt-lookup drafting for a single active
+stream with DSpark loaded. The default value of zero disables it.
+The draft proposes up to eight tokens after an exact 16-token suffix
+match. The standard target sampler verifies the proposals and the
+standard rollback path keeps only accepted state.
