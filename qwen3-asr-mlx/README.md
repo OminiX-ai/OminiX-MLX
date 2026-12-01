@@ -143,8 +143,15 @@ cargo run --release --example batch_transcribe -- ~/.OminiX/models/qwen3-asr-1.7
 |-------|-----------------|------|-------|
 | **Qwen3-ASR-1.7B-8bit** | `mlx-community/Qwen3-ASR-1.7B-8bit` | 2.46 GB | ~30x RT |
 | Qwen3-ASR-0.6B-8bit | `mlx-community/Qwen3-ASR-0.6B-8bit` | 1.01 GB | ~22x RT |
+| Qwen3-ASR-1.7B-TermFT-8bit (Chinese tech talks) | [`MoYoYoTech/Qwen3-ASR-1.7B-TermFT-MLX-8bit`](https://huggingface.co/MoYoYoTech/Qwen3-ASR-1.7B-TermFT-MLX-8bit) | 2.46 GB | as 1.7B |
 
 Speed measured on Apple M4 Max with 37-minute Chinese business meeting audio.
+
+Qwen3-ASR-1.7B-TermFT is Qwen3-ASR-1.7B fine-tuned for Chinese technical talks that mix in English
+product names and terms (`finetune/`). On 16 held-out GOSIM talks, scored against the organisers'
+subtitles with this crate (8-bit, per-talk keywords), it lowers English WER from 55.0% to 46.6% and raises
+term recall from 82.6% to 93.8%. The model card has the full table and an `eval/` folder for re-running
+the evaluation.
 
 ## Architecture
 
