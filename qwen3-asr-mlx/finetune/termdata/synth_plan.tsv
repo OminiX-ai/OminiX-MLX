@@ -1,0 +1,934 @@
+term	sentences	base_recall	segments
+AI	12	0.98	1979
+Rust	12	0.976	736
+API	12	0.911	302
+GPU	12	0.954	283
+Web	12	0.951	243
+CPU	12	0.957	254
+仓颉	30	0.981	308
+OS	12	0.906	193
+Dora	12	0.838	179
+Llama	30	0.75	188
+Python	12	0.978	178
+MCP	12	0.805	154
+GitHub	12	0.97	197
+Linux	12	0.983	179
+鸿蒙	30	0.983	230
+ChatGPT	12	0.81	169
+WebAssembly	30	0.78	109
+具身	30	0.336	232
+DeepSeek	12	0.97	132
+Diffusion	12	0.968	124
+ARM	12	0.984	124
+RAG	12	0.846	104
+GPT	12	0.976	126
+UI	12	0.932	117
+Git	12	0.97	101
+ROS	30	0.727	99
+GoSim	30	0.44	102
+OpenXR	30	0.65	80
+Cache	12	0.891	92
+XR	12	0.934	91
+PyTorch	12	0.846	78
+OpenAI	12	0.86	100
+vLLM	30	0.026	77
+OpenHarmony	30	0.506	85
+Carla	30	0.708	65
+KV	12	0.987	77
+千问	30	0.926	95
+Docker	12	0.911	56
+Cargo	12	0.941	51
+VLM	12	0.915	61
+CPU GPU	12	0.0	1
+VM	12	0.982	55
+LoRA	12	0.833	48
+Markdown	12	0.983	58
+PPT	12	1.0	67
+Java	12	1.0	59
+Ray	12	0.921	38
+VR	12	0.95	60
+Sim	12	0.804	51
+Google	12	0.955	66
+Kotlin	30	0.692	52
+Solid	12	1.0	30
+SFT	12	0.86	50
+SGLang	30	0.137	51
+MOE	30	0.78	50
+NPU	12	0.936	47
+LLM	30	0.509	55
+AGI	30	0.545	55
+ID	12	1.0	52
+Kubernetes	12	0.891	46
+XLang	30	0.765	34
+CUDA	30	0.769	39
+AR	12	1.0	45
+Cross	12	1.0	38
+C++	30	0.431	51
+wasm	30	0.579	38
+SaaS	12	0.974	39
+ArkTS	30	0.5	36
+PR	12	0.886	44
+CSDN	12	0.857	49
+SDK	12	1.0	42
+CPS	12	0.972	36
+prefill	30	0.667	33
+worker	12	0.879	33
+host	12	0.857	42
+Core	12	0.974	38
+IDE	30	0.795	39
+Apache	12	1.0	39
+JS	30	0.727	33
+NVIDIA	12	0.804	46
+Zenoh	30	0.0	32
+KV Cache	12	0.887	62
+宇树	30	0.295	44
+机理	30	0.98	49
+PC	12	0.86	43
+RTOS	12	0.933	30
+URL	12	0.812	32
+Foundation	12	0.977	43
+device	12	0.897	39
+key	12	0.862	29
+SBI	12	0.88	25
+机械臂	30	1.0	47
+RISC-V	30	0.727	33
+ArkUI	30	0.688	32
+law	12	0.806	36
+Bridge	12	0.968	31
+Cosmos	12	0.943	35
+VLA	12	0.886	35
+MemOS	30	0.621	30
+HTML	12	0.963	27
+Windows	12	1.0	32
+Pod	12	0.917	24
+Mobile	12	0.939	33
+MCP Server	30	0.75	40
+RLHF	30	0.568	37
+LM	30	0.657	35
+升腾	30	1.0	40
+Next	12	0.943	35
+OpenVINO	12	0.923	26
+Oracle	12	1.0	19
+MindSpore	30	0.483	29
+KMP	30	0.783	23
+Open Source	12	0.976	83
+YouTube	12	1.0	34
+MR	12	0.967	30
+IP	12	0.941	34
+iPhone	12	1.0	26
+DDS	12	0.967	30
+agent	12	0.931	566
+GitCode	30	0.75	28
+Android	12	0.875	24
+Solana	30	0.65	20
+C Rust	5	None	0
+GPU CPU	5	None	0
+端侧	30	0.733	86
+infra	30	0.571	28
+Cocos	30	0.792	24
+agentic	12	0.808	26
+crate	30	0.792	24
+AutoWare	30	0.5	28
+BigDL-LLM	30	0.0	21
+AIGC	30	0.448	29
+PPO	12	0.944	18
+JavaScript	12	0.964	28
+fine-tune	30	0.19	21
+Hub	12	0.955	22
+sparse	12	0.864	22
+World	12	0.815	27
+Swift	12	1.0	22
+ArkUI-X	30	0.0	22
+Volcano	30	0.765	17
+具身智能	30	0.38	192
+Copilot	12	0.92	25
+Cursor	12	0.808	26
+main	12	0.889	19
+TensorFlow	12	0.962	26
+plugin	12	0.864	22
+Makepad	30	0.435	23
+OSI	12	0.909	22
+Diffusion Stable	5	None	0
+React	12	0.9	20
+side	12	0.875	16
+AI Agent	12	0.923	52
+BERT	12	0.889	18
+DeFi	12	0.941	17
+RL	30	0.455	22
+YAML	12	0.857	21
+path	30	0.72	25
+Robo	12	1.0	15
+智源	30	0.776	49
+CI	12	0.818	22
+MTP	30	0.588	17
+TSP	12	0.85	20
+GC	12	0.944	18
+Pico	30	0.714	14
+HarmonyOS	12	0.833	18
+RPC	12	0.95	20
+UE	12	1.0	16
+expert	30	0.786	14
+CPP	30	0.5	14
+reinforcement	12	0.895	19
+Chromium	12	0.833	12
+shared	30	0.789	19
+GPL	12	1.0	15
+Dora-rs	30	0.0	20
+Blink	12	1.0	16
+Electron	12	1.0	11
+dataset	12	0.857	21
+JVM	12	1.0	15
+Coze	30	0.0	10
+CTH	12	0.867	15
+Web MCP	30	0.545	11
+思维链	30	1.0	10
+GUI	12	0.952	21
+Assembly	12	1.0	13
+KubeCon	30	0.048	21
+Internet	12	1.0	17
+Panda	12	1.0	19
+BMC	12	0.867	15
+Crates.io	30	0.25	16
+Web Agent	12	1.0	19
+Raspberry Pi	12	0.938	16
+昇腾	30	0.136	22
+开源之夏	30	0.095	21
+Triton	12	0.812	16
+Transformers	12	1.0	16
+LangChain	30	0.4	15
+Gemini	30	0.75	20
+Pro	12	1.0	17
+Compose	12	1.0	15
+ground	12	0.8	15
+MIT	12	1.0	21
+head	12	0.857	14
+RoboBrain	30	0.368	20
+Facebook	12	1.0	17
+MCU	12	1.0	18
+V8	12	0.917	12
+Dify	30	0.071	14
+Rust WebAssembly	5	None	0
+Markdown Flow	12	1.0	20
+倚天	30	1.0	21
+Flash	12	0.933	15
+Lidar	30	0.667	18
+VAE	12	0.917	12
+Kimi	12	0.889	18
+mesh	30	0.789	19
+Vulkan	30	0.625	16
+DeepSpeed	12	0.833	18
+Torch	12	0.8	15
+CTO	12	0.889	18
+structure	12	0.875	16
+truth	30	0.769	13
+LLVM	12	0.933	15
+Hyper	12	1.0	12
+AIKG	30	0.7	10
+苍颉	5	1.0	19
+Forum	12	0.944	18
+AWS	12	0.944	18
+instance	12	0.875	16
+EP	30	0.733	15
+serving	12	0.882	17
+Midjourney	30	0.333	18
+TCP	12	1.0	16
+TTS	12	1.0	14
+Chris	12	1.0	11
+Tokyo	12	1.0	11
+Qwen	30	0.083	12
+Jerry	12	1.0	15
+CUDA Graph	12	0.818	11
+Docker WebAssembly	5	None	0
+AI SaaS	5	1.0	1
+Rust Python	5	1.0	3
+Kotlin Multiplatform	30	0.588	17
+thread	12	0.846	13
+DSL	12	0.929	14
+GMC	12	1.0	11
+BP	30	0.714	14
+CNCF	12	0.933	15
+Ego	12	0.625	8
+SIG	30	0.636	11
+chunk	30	0.688	16
+Michael	12	1.0	13
+P2P	12	1.0	15
+SOC	12	0.833	12
+ML	12	0.917	12
+length	30	0.769	13
+S3	12	1.0	10
+QLoRA	30	0.667	12
+Python C	5	1.0	3
+ChatGPT AI	5	None	0
+Face Hugging	5	None	0
+Chat GPT	12	0.917	12
+Dora ROS	5	None	0
+ARM AI	5	1.0	2
+ARM CPU	5	1.0	4
+句号	5	None	0
+serverless	30	0.636	11
+Oasis	12	1.0	10
+Richard	12	1.0	12
+Alan	12	1.0	12
+Harmony	12	0.923	13
+MediaPipe	12	0.818	11
+Whisper	12	0.909	11
+ArcTS	12	0.778	9
+Zephyr	12	0.889	9
+lib	12	0.833	12
+ResNet	12	1.0	11
+daemon	12	0.8	10
+Vue	30	0.636	11
+pack	12	0.889	9
+SFL	5	1.0	9
+CodeGeeX	12	0.0	9
+GitHub Star	12	1.0	10
+Rust AI	5	None	0
+C OS	5	1.0	3
+Web Coding	12	0.947	19
+LLaMA Factory	30	0.393	28
+AI Cross	5	None	0
+Control CPS	12	0.857	7
+DSP	5	1.0	8
+FPGA	12	1.0	12
+Meetup	12	0.9	10
+define	12	0.875	8
+NPC	12	0.667	9
+Kit	12	0.8	10
+Transfer	12	0.909	11
+content	12	0.833	12
+DHT	12	1.0	10
+Day	12	1.0	11
+Cron	12	0.75	4
+DOM	12	0.429	7
+process	12	0.857	7
+Open AGI	30	0.071	14
+AGI Forum	30	0.067	15
+Python Rust	5	None	0
+Open AI	12	1.0	15
+Rust Git	5	None	0
+GPU NPU	12	0.0	1
+智元	5	1.0	12
+full	12	0.833	12
+MQTT	12	1.0	12
+Manus	30	0.364	11
+Slack	5	1.0	9
+NLP	12	0.818	11
+section	12	0.875	8
+ZTM	12	0.889	9
+TVM	12	1.0	10
+Apple	12	1.0	11
+GoSum	12	0.909	11
+RAGFlow	30	0.0	11
+Unix	12	1.0	12
+Avatar	5	1.0	6
+QuickJS	12	0.889	9
+UniApp	12	0.556	9
+binding	12	0.778	9
+Mind	12	0.75	8
+Director	12	1.0	12
+XPU	5	1.0	8
+BOM	12	0.571	7
+WebAssembly Docker	5	None	0
+OpenXR API	12	0.333	6
+解释性	12	0.767	43
+CogVideoX	12	0.0	4
+pre	12	0.875	8
+Shapley	12	0.286	7
+DevOps	12	0.909	11
+Red	12	1.0	10
+Redis	12	0.9	10
+L3	5	1.0	9
+NeRF	30	0.75	12
+support	12	0.889	9
+Futurewei	12	0.917	12
+DeepMind	12	0.909	11
+states	12	0.818	11
+FFI	12	1.0	11
+V3	12	1.0	10
+insight	12	0.8	10
+Fire	12	1.0	10
+scheduling	12	0.818	11
+PBR	12	1.0	10
+poll	12	0.833	6
+Arc	12	0.818	11
+UEFI	5	1.0	5
+AIPC	12	0.571	7
+OpenMind	30	0.6	10
+AI Web	5	1.0	1
+Agent AI	5	1.0	4
+Linux Foundation	12	0.909	11
+PyTorch TensorFlow	12	0.0	1
+AR VR	5	None	0
+Server MCP	5	None	0
+Deep Research	12	0.909	11
+Mobile Rust	5	1.0	9
+C Python	5	None	0
+Llama CPP	30	0.2	10
+WebAssembly AI	5	None	0
+Linux Rust	5	None	0
+Rust API	5	1.0	3
+MCP Web	5	1.0	1
+W3C	5	1.0	9
+Lang	5	1.0	9
+Bench	5	1.0	9
+Plus	12	0.889	9
+Bazel	12	0.571	7
+Spark	12	0.9	10
+trust	12	0.818	11
+WiFi	12	1.0	10
+Hackathon	12	0.625	8
+Mega	5	1.0	6
+Compute	12	0.889	9
+iPad	5	1.0	7
+Anthropic	30	0.7	10
+ROI	12	0.9	10
+MMU	5	1.0	9
+Labs	5	1.0	9
+SIMD	30	0.7	10
+CVE	12	0.9	10
+modeling	12	0.8	10
+CTS	12	0.8	5
+GIL	5	1.0	4
+throughput	12	0.889	9
+HIS	12	0.625	8
+CrossAI	5	1.0	8
+Screen	5	1.0	5
+GRPO	12	0.5	8
+AI Open	5	1.0	3
+C C++	5	None	0
+C++ Rust	5	None	0
+Cloud Code	12	1.0	12
+Carla Leaderboard	12	0.333	6
+Flash Attention	5	1.0	9
+Rust Cargo	5	1.0	1
+PPT AI	5	None	0
+SBI Rust	5	None	0
+昌捷	12	0.889	9
+简体	5	1.0	1
+kernel	12	0.914	116
+XML	12	0.889	9
+Render	12	0.875	8
+CSS	5	1.0	6
+Lambda	12	0.625	8
+metadata	12	0.875	8
+precision	12	0.625	8
+OCR	12	0.833	6
+route	12	0.778	9
+ChatGLM	12	0.375	8
+Lite	12	0.667	9
+GTC	12	0.778	9
+prefix	12	0.875	8
+RHF	12	0.857	7
+SOTA	5	1.0	9
+left	12	0.833	6
+speed	12	0.875	8
+FP	12	0.75	4
+decoder	12	0.857	7
+IOT	12	1.0	10
+Colossal	12	0.714	7
+TikTok	5	1.0	9
+station	12	0.875	8
+UAV	5	1.0	6
+Smalltalk	5	1.0	5
+QoS	5	1.0	9
+DevEco	12	0.222	9
+position	12	0.857	7
+CSN	12	0.667	9
+know-how	12	0.0	6
+ASTC	12	0.833	6
+SBOM	12	0.167	6
+CP	12	0.5	8
+P1	12	0.833	6
+Spanner	12	0.667	6
+transport	12	0.875	8
+causal	30	0.7	10
+Mooncake	12	0.778	9
+WebXR	5	1.0	6
+bytes	12	0.857	7
+DPO	12	0.875	8
+KubeEdge	12	0.167	6
+common	12	0.875	8
+LiveSim	5	1.0	8
+Bing	12	0.5	8
+Coder	12	0.857	7
+Web UI	5	1.0	5
+UI Web	5	None	0
+AI DeepSeek	5	None	0
+OpenAI API	12	0.667	3
+B Llama	5	None	0
+AI PPT	5	1.0	3
+GPU AI	5	None	0
+AI ARM	5	None	0
+API Rust	5	None	0
+Mono Repo	5	1.0	7
+Design Pattern	12	1.0	16
+粒度	12	0.667	30
+Gen	12	0.714	7
+IR	12	0.889	9
+ring	12	0.6	5
+NOA	12	0.625	8
+README	5	1.0	6
+MySQL	5	1.0	5
+QQ	5	1.0	8
+Omni	12	0.857	7
+China	5	1.0	9
+verify	12	0.889	9
+Kafka	12	0.833	6
+IMU	12	0.444	9
+CV	12	0.75	8
+CMake	12	0.571	7
+WebKit	5	1.0	5
+AlphaGo	12	0.5	9
+Hadoop	12	0.667	6
+IDF	5	1.0	4
+HAL	12	0.75	4
+layout	12	0.889	9
+ACE	12	0.375	8
+RFC	5	1.0	8
+Observable	5	1.0	3
+Tokio	12	0.571	7
+programming	12	0.778	9
+Piper	12	0.75	8
+BigDL	5	1.0	7
+Spear	5	1.0	9
+ITSC	12	0.8	5
+Web AI	5	1.0	1
+Llama C	30	0.545	11
+Agentic Web	30	0.667	12
+React Flow	12	0.833	6
+OS Linux	5	None	0
+Rust Linux	5	None	0
+OpenXR XR	5	None	0
+Rust C++	5	None	0
+MCP Director	12	0.778	9
+Sim Dora	12	0.0	1
+技术栈	12	0.75	40
+云侧	30	0.308	13
+train	12	0.993	142
+fine-tuning	12	0.0	2
+function	12	0.912	68
+training	12	0.989	88
+Endpoint	12	0.875	8
+middleware	12	0.875	8
+softmax	12	0.5	8
+A10	5	1.0	6
+Eval	5	1.0	4
+GoCM	5	1.0	6
+Runner	5	1.0	8
+YOLO	12	0.375	8
+TensorRT	12	0.875	8
+IBM	5	1.0	8
+TOPS	5	1.0	5
+GAN	12	0.75	8
+FBX	5	1.0	6
+Office	5	1.0	7
+power	12	0.875	8
+IPFS	12	0.833	6
+ERP	12	0.8	5
+AIoT	5	1.0	4
+TB	12	0.857	7
+spanning	12	0.8	5
+RDF	5	1.0	5
+PCIe	12	0.857	7
+Board	12	0.875	8
+Mark	5	1.0	7
+TypeScript	5	1.0	6
+WasmEdge	12	0.143	7
+RS	12	0.75	8
+Super	12	0.833	6
+Flutter	5	1.0	7
+BEV	12	0.667	3
+byte	12	0.833	6
+WS	5	1.0	4
+HR	5	1.0	8
+overflow	12	0.833	6
+GitLab	5	1.0	7
+PG	5	1.0	8
+term	12	0.8	5
+MD	5	1.0	5
+DP	12	0.8	5
+Py	12	0.571	7
+Dify.AI	12	0.0	5
+Fleet	5	1.0	6
+Emily	12	0.833	6
+Kotlin Swift	5	None	0
+GitHub Copilot	5	1.0	4
+AI AGI	5	None	0
+Face Transformers	5	1.0	1
+AI PC	12	0.667	6
+B Function	12	0.0	1
+Java C	5	None	0
+AI C	12	0.947	38
+Digital Twin	12	1.0	12
+AR MR	5	None	0
+Server Web	5	None	0
+RAG Agent	5	None	0
+Agent MCP	5	None	0
+VR MR	5	None	0
+Sim Isaac	5	None	0
+Batch Size	12	0.933	30
+Flow AI	5	None	0
+Java JVM	5	1.0	1
+Pod Group	5	1.0	6
+API OpenXR	5	None	0
+Seed	5	1.0	5
+Snap	5	1.0	5
+realistic	12	0.857	7
+MLA	5	1.0	6
+TTFT	12	0.857	7
+OPEA	5	1.0	4
+GM	5	1.0	4
+StarCoder	5	1.0	6
+best	12	0.667	6
+CNN	5	1.0	7
+PhD	5	1.0	7
+Unicode	5	1.0	3
+Simple	5	1.0	6
+AEB	12	0.857	7
+Orin	12	0.667	6
+embodied	12	0.857	7
+PLG	12	0.667	3
+ZeroTier	12	0.667	3
+HTTPS	12	0.429	7
+ISO	12	0.857	7
+stop	12	0.857	7
+M2	5	1.0	6
+MPC	5	1.0	4
+vCPU	12	0.667	3
+Flink	5	1.0	4
+FP16	5	1.0	4
+CC	12	0.833	6
+GGML	5	1.0	5
+GoSing	5	1.0	5
+install	12	0.714	7
+GDP	12	0.833	6
+OpenCL	12	0.833	6
+Rose	12	0.75	4
+USB	5	1.0	6
+DB	5	1.0	7
+vendor	12	0.714	7
+ESP32	5	1.0	4
+VAD	5	1.0	3
+scene	12	0.667	6
+annotation	12	0.833	6
+V2	5	1.0	4
+RVP	12	0.857	7
+callback	12	0.857	7
+ImageNet	12	0.2	5
+uni-app	12	0.0	6
+MIR	5	1.0	5
+Discord	5	1.0	6
+CodeX	5	1.0	6
+Vivian	5	1.0	6
+copyleft	12	0.571	7
+Pip	12	0.667	6
+OMS	12	0.857	7
+FP8	5	1.0	2
+Weights	12	0.75	4
+Diffusers	12	0.75	4
+Mamba	5	1.0	2
+LimSim	12	0.4	5
+Ball	5	1.0	2
+C Java	5	1.0	1
+DeepSeek AI	5	None	0
+AI Linux	5	None	0
+AI MCP	5	None	0
+Unreal Engine	5	1.0	6
+WebAssembly Ray	5	None	0
+SaaS AI	5	None	0
+CPU ARM	5	None	0
+ARM IP	12	0.8	5
+Colossal AI	12	0.5	6
+AI OpenAI	12	0.0	1
+Python Docker	5	None	0
+AI Paris	5	1.0	7
+RAG Flow	12	0.909	11
+GoSim AI	12	0.0	3
+Rust Dora	5	None	0
+App Store	5	1.0	7
+Dora Rust	5	None	0
+MR AR	5	None	0
+AI GPT	5	None	0
+Core ML	5	1.0	4
+Eleven Labs	5	1.0	5
+C API	5	1.0	7
+Cache KV	5	None	0
+BigDL-LLM Intel	5	None	0
+GPT AI	5	None	0
+AI BOM	12	0.833	6
+Class AI	5	1.0	4
+MVC	5	1.0	6
+Berkeley	12	0.833	6
+MVP	5	1.0	6
+L4	5	1.0	6
+end-to-end	12	0.833	6
+bandwidth	12	0.75	4
+Moonshot	12	0.75	4
+gRPC	12	0.333	6
+CRD	5	1.0	3
+GoLang	5	1.0	6
+FASM	5	1.0	2
+Air	5	1.0	6
+Wasmtime	12	0.0	2
+NN	12	0.25	4
+V2X	5	1.0	4
+Alice	5	1.0	5
+Unity	5	1.0	5
+Nano	5	1.0	5
+AMP	5	1.0	6
+Summit	12	0.667	6
+CPM	12	0.833	6
+Siri	5	1.0	5
+MLIR	12	0.5	4
+OEM	5	1.0	6
+TLS	12	0.667	6
+Diaspora	5	1.0	4
+Tim	12	0.75	4
+Salesforce	12	0.833	6
+Elasticsearch	12	0.0	2
+Mojo	12	0.25	4
+Mozilla	5	1.0	6
+Rayon	12	0.8	5
+Hinton	12	0.667	6
+HDR	5	1.0	3
+ICT	12	0.833	6
+ability	12	0.8	5
+Minecraft	5	1.0	6
+OpenRA	12	0.5	4
+AIOS	5	1.0	4
+FOV	12	0.167	6
+MU	5	1.0	4
+Circle	12	0.75	4
+ScanNet	12	0.6	5
+FFN	5	1.0	4
+JPEG	5	1.0	4
+A3	5	1.0	5
+IOC	12	0.667	3
+WebGPU	12	0.6	5
+ABI	12	0.833	6
+Cyclone	12	0.667	3
+CCF	12	0.8	5
+NP-hard	5	1.0	4
+Sync	12	0.5	6
+maintainer	12	0.833	6
+CubeCon	5	1.0	2
+active	12	0.833	6
+Flex	5	1.0	5
+CFG	5	1.0	5
+Wiki	5	1.0	5
+Rlib	12	0.8	5
+rustc	12	0.0	4
+OpenRank	12	0.2	5
+NAPI	12	0.8	5
+EGL	12	0.8	5
+IntelliJ	12	0.333	6
+Juno	5	1.0	3
+R1	5	1.0	5
+Ktor	12	0.2	5
+Stefano	5	1.0	6
+GraphQL	5	1.0	3
+TensorRT-LLM	12	0.0	4
+Web HTTP	5	1.0	1
+Source AI	5	1.0	8
+Java Python	5	None	0
+X YouTube	5	1.0	1
+NPU AI	5	None	0
+API OpenAI	5	None	0
+LLM AI	5	1.0	1
+AI G	5	1.0	8
+SFT RL	5	None	0
+Ray Core	5	1.0	2
+TensorFlow PyTorch	5	None	0
+Llama Mistral	5	None	0
+ChatGPT API	5	1.0	1
+Compute Library	12	0.8	5
+Solid Web	5	1.0	1
+Web Solid	5	None	0
+Solid Pod	12	0.75	4
+ROS Bridge	12	0.833	6
+GitHub CSDN	5	None	0
+Rust OpenHarmony	5	None	0
+Python API	5	1.0	2
+CSDN AI	5	None	0
+CI CD	5	None	0
+Cargo Rust	5	None	0
+R Core	12	0.938	16
+Chris Io	5	1.0	4
+GitCode AI	5	1.0	3
+MCP AI	5	None	0
+Chat Law	5	1.0	5
+PyTorch Llama	5	None	0
+Leader Worker	5	1.0	3
+Hybrid Automata	5	1.0	8
+IDM Mobile	5	None	0
+Robo Brain	5	1.0	5
+Rust Solana	5	1.0	1
+TEE	12	0.333	3
+OpenAPI	12	0.0	3
+MOF	12	0.5	4
+Stanford	5	1.0	4
+topology	12	0.8	5
+Ask	5	1.0	4
+metrics	12	0.8	5
+curl	12	0.25	4
+GAI	12	0.75	4
+ILHF	5	1.0	3
+Word	5	1.0	3
+Photoshop	5	1.0	5
+Web3	12	0.667	3
+OpenScenario	12	0.4	5
+OSS	12	0.8	5
+Crytek	12	0.6	5
+OSD	12	0.667	3
+PHP	5	1.0	5
+FSDP	12	0.8	5
+Zenno	5	1.0	3
+FPS	5	1.0	5
+Zeno	12	0.667	3
+RESTful	5	1.0	5
+GEMM	12	0.0	3
+Moxin	12	0.75	4
+Fair	12	0.333	3
+SDXL	5	1.0	2
+Turbo	5	1.0	4
+credentials	12	0.667	3
+POS	5	1.0	5
+ORCA	5	1.0	3
+Founder	5	1.0	5
+NUMA	5	1.0	3
+HPC	5	1.0	4
+Int8	5	1.0	5
+Perf	5	1.0	4
+BF	12	0.75	4
+Josh	5	1.0	3
+Gitee	12	0.2	5
+Clang	12	0.2	5
+Learn	5	1.0	4
+GOCN	12	0.333	3
+RSI	12	0.75	4
+crates	12	0.6	5
+MobileNet	12	0.25	4
+OpenSora	12	0.25	4
+Ascend	12	0.75	4
+Builder	5	1.0	5
+ES	12	0.8	5
+Ark	12	0.75	4
+Promise	5	1.0	3
+TBC	5	1.0	4
+KB	5	1.0	5
+Databricks	12	0.75	4
+dataflow	12	0.75	4
+Taro	12	0.667	3
+Prometheus	12	0.667	3
+WebView	12	0.5	4
+RGB	12	0.75	4
+NDT	5	1.0	3
+ICP	12	0.75	4
+RTK	5	1.0	4
+NumPy	12	0.8	5
+GPT-4	12	0.25	4
+SD	5	1.0	5
+comment	12	0.6	5
+RAM	5	1.0	4
+FlexScale	12	0.4	5
+SpatialLM	12	0.4	5
+Reality	5	1.0	5
+Zebra	5	1.0	5
+Reddit	12	0.8	5
+Lava	5	1.0	5
+Executor	12	0.667	3
+bean	12	0.0	1
+swap	12	0.6	5
+killer	12	0.5	4
+Special	5	1.0	4
+SGen	12	0.333	3
+Neo	5	1.0	5
+RustSBI	12	0.25	4
+SFP	5	1.0	5
+Quiz.io	5	1.0	1
+Bob	5	1.0	4
+NVLink	5	1.0	5
+H100	5	1.0	5
+CMT	5	1.0	2
+Colo	5	1.0	2
+A100	5	1.0	5
+Mosaic	5	1.0	2
+Eich	12	0.25	4
+PaddlePaddle	12	0.4	5
+NCF	5	1.0	5
+BASH	12	0.5	2
+OpenRAIL	12	0.0	2
+ModelScope	5	1.0	3
+Angry	5	1.0	4
+Rustu	5	1.0	1
+drone	12	0.0	2
+Web API	5	1.0	1
+Markdown HTML	5	None	0
+Linux Windows	5	None	0
+Windows Mac	5	1.0	1
+YouTube AI	5	1.0	1
+Leaderboard Carla	5	None	0
+Fine Tune	12	0.929	28
+Red Hat	5	1.0	5
+Python JavaScript	5	None	0
+Python Java	5	None	0
+C Llama	5	None	0
+Web WebAssembly	5	1.0	3
+TensorFlow OpenVINO	5	None	0
+Vision Pro	12	0.75	4
+AI Chat	5	1.0	4
+AI Cursor	5	None	0
+Dora S	5	1.0	3
+CSDN GoSim	5	None	0
+AI Agents	5	1.0	6
+Mini App	5	1.0	5
+CPU NPU	5	None	0
+Android Studio	5	1.0	4
+Foundation Model	12	0.889	9
+CSDN GitHub	5	None	0
+CPP Llama	5	None	0
+B AI	5	1.0	1
+Windows Linux	5	None	0
+Linux AI	5	None	0
+NPU GPU	5	None	0
+API Agent	5	None	0
+OpenAI AI	5	None	0
+Chromium Night	5	1.0	3
+Electron Mini	5	None	0
+TCP IP	5	None	0
+Dora YAML	5	None	0
+Data Flow	12	1.0	21
+Forum CSN	5	None	0
+ESP IDF	5	1.0	2
+DeepSeek V2	5	1.0	3
+Diffusion XL	5	1.0	5
+HarmonyOS Next	5	1.0	5
+Rust RPC	5	1.0	4
+O CPU	12	0.5	2
+Coding Web	5	None	0
+User Research	12	0.857	7
+Git GitHub	5	None	0
+MCP API	5	None	0
+Language Modeling	12	0.75	8
+XR OpenXR	5	None	0
+OpenXR CTS	5	None	0
+AI GC	5	1.0	4
+ChatGPT GPT	5	None	0
+DOM Tree	12	0.0	2
+Intel XPU	5	1.0	3
+PyTorch API	5	1.0	2
+DeepSeek V3	5	1.0	4
+Rust UI	5	1.0	4
+Transformer AI	5	None	0
+KubeEdge AI	5	None	0
+OpenVINO AI	5	None	0
+Assembly Web	5	None	0
+KMP Kotlin	5	None	0
+Compose Multiplatform	12	0.6	5
+Cut AI	5	1.0	1
+Python XLang	5	None	0
+X Lang	5	1.0	6
+Pattern Design	5	None	0
+CPS Control	5	None	0
+MindSpore SGLang	5	None	0
+Math Ball	5	1.0	1

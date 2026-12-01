@@ -1,0 +1,1148 @@
+term	category	correct	count	segments	base_recall	split
+AI	tech		2965	1979	0.98	train
+Rust	name		1155	736	0.976	train
+API	tech		433	302	0.911	train
+GPU	tech		409	283	0.954	train
+Web	tech		364	243	0.951	train
+CPU	tech		357	254	0.957	train
+仓颉	name		308	308	0.981	train
+OS	tech		283	193	0.906	train
+Dora	name		282	179	0.838	train
+Llama	name		273	188	0.75	train
+Python	name		272	178	0.978	train
+MCP	name		262	154	0.805	train
+GitHub	name		249	197	0.97	train
+Linux	name		239	179	0.983	train
+鸿蒙	name		230	230	0.983	train
+ChatGPT	name		209	169	0.81	train
+WebAssembly	name		197	109	0.78	train
+具身	tech		192	232	0.336	train
+DeepSeek	name		189	132	0.97	train
+Diffusion	tech		175	124	0.968	train
+ARM	name		174	124	0.984	train
+RAG	tech		169	104	0.846	train
+GPT	name		167	126	0.976	train
+UI	tech		166	117	0.932	train
+Git	name		165	101	0.97	train
+Stable	word		153	106	0.972	heldout
+ROS	name		151	99	0.727	train
+GoSim	typo	GOSIM	132	102	0.44	train
+OpenXR	name		128	80	0.65	train
+Cache	tech		125	92	0.891	train
+XR	tech		124	91	0.934	train
+PyTorch	name		122	78	0.846	train
+Stable Diffusion	name		118	103	0.961	heldout
+OpenAI	name		117	100	0.86	train
+vLLM	name		113	77	0.026	train
+OpenHarmony	name		111	85	0.506	train
+Carla	name		103	65	0.708	train
+KV	tech		102	77	0.987	train
+Hugging Face	name		97	74	0.878	heldout
+千问	name		95	95	0.926	train
+Docker	name		93	56	0.911	train
+Cargo	name		91	51	0.941	train
+VLM	tech		89	61	0.915	train
+CPU GPU	junk		89	1	0.0	train
+VM	tech		85	55	0.982	train
+LoRA	tech		83	48	0.833	train
+Markdown	name		81	58	0.983	train
+PPT	word		80	67	1.0	train
+Java	name		78	59	1.0	train
+Meta	name		78	67	0.985	heldout
+Ray	name		78	38	0.921	train
+VR	tech		78	60	0.95	train
+Sim	word		76	51	0.804	train
+Google	name		74	66	0.955	train
+Kotlin	name		71	52	0.692	train
+Solid	word		71	30	1.0	train
+iOS	name		70	59	0.949	heldout
+SFT	tech		69	50	0.86	train
+SGLang	name		68	51	0.137	train
+MOE	typo	MoE	65	50	0.78	train
+NPU	tech		64	47	0.936	train
+LLM	tech		64	55	0.509	train
+AGI	tech		63	55	0.545	train
+ID	word		61	52	1.0	train
+HTTP	tech		61	47	0.936	heldout
+Kubernetes	name		61	46	0.891	train
+XLang	name		60	34	0.765	train
+CUDA	name		59	39	0.769	train
+AR	tech		59	45	1.0	train
+Cross	word		59	38	1.0	train
+C++	name		58	51	0.431	train
+wasm	tech		57	38	0.579	train
+SaaS	tech		57	39	0.974	train
+ArkTS	name		56	36	0.5	train
+PR	word		56	44	0.886	train
+CSDN	name		55	49	0.857	train
+SDK	tech		54	42	1.0	train
+CPS	word		54	36	0.972	train
+prefill	tech		53	33	0.667	train
+worker	word		53	33	0.879	train
+host	tech		51	42	0.857	train
+JSON	tech		51	39	0.821	heldout
+Core	word		51	38	0.974	train
+IDE	tech		50	39	0.795	train
+Apache	name		50	39	1.0	train
+Me	word		50	31	0.871	heldout
+JS	tech		49	33	0.727	train
+NVIDIA	name		49	46	0.804	train
+Zenoh	name		49	32	0.0	train
+KV Cache	tech		49	62	0.887	train
+宇树	name		49	44	0.295	train
+机理	word		49	49	0.98	train
+PC	tech		48	43	0.86	train
+RTOS	tech		48	30	0.933	train
+URL	tech		47	32	0.812	train
+Foundation	word		47	43	0.977	train
+device	tech		47	39	0.897	train
+key	word		47	29	0.862	train
+SBI	tech		47	25	0.88	train
+机械臂	word		47	47	1.0	train
+RISC-V	name		46	33	0.727	train
+ArkUI	name		46	32	0.688	train
+law	word		45	36	0.806	train
+Intel	name		45	34	0.971	heldout
+Bridge	word		44	31	0.968	train
+Cosmos	name		44	35	0.943	train
+VLA	tech		44	35	0.886	train
+MemOS	name		44	30	0.621	train
+HTML	tech		43	27	0.963	train
+Windows	name		43	32	1.0	train
+Pod	tech		43	24	0.917	train
+Mac	name		42	32	1.0	heldout
+Mobile	word		42	33	0.939	train
+Factory	word		42	38	0.737	heldout
+MCP Server	tech		42	40	0.75	train
+RLHF	tech		41	37	0.568	train
+Chrome	name		41	24	0.958	heldout
+LM	tech		40	35	0.657	train
+升腾	typo	昇腾	40	40	1.0	train
+Next	name		39	35	0.943	train
+OpenVINO	name		39	26	0.923	train
+Oracle	name		39	19	1.0	train
+MindSpore	name		39	29	0.483	train
+KMP	tech		39	23	0.783	train
+Open Source	word		39	83	0.976	train
+YouTube	name		38	34	1.0	train
+MR	tech		38	30	0.967	train
+Hypervisor	tech		38	27	0.852	heldout
+Cross AI	junk		38	27	1.0	heldout
+IP	tech		37	34	0.941	train
+iPhone	name		36	26	1.0	train
+issue	word		36	30	0.833	heldout
+DDS	tech		36	30	0.967	train
+agent	tech		36	566	0.931	train
+GitCode	name		35	28	0.75	train
+Studio	word		35	25	1.0	heldout
+Android	name		35	24	0.875	train
+Solana	name		35	20	0.65	train
+C Rust	junk		35	0	None	train
+Rust C	junk		35	14	1.0	heldout
+GPU CPU	junk		35	0	None	train
+端侧	tech		35	86	0.733	train
+infra	tech		34	28	0.571	train
+RTS	tech		34	26	0.808	heldout
+Cocos	name		34	24	0.792	train
+agentic	tech		33	26	0.808	train
+crate	tech		33	24	0.792	train
+AutoWare	name		33	28	0.5	train
+Isaac Sim	name		33	17	0.353	heldout
+Rust OS	junk		33	0	None	heldout
+GB	word		32	26	0.885	heldout
+Pi	name		32	23	0.957	heldout
+DMA	tech		32	15	1.0	heldout
+BigDL-LLM	name		32	21	0.0	train
+Llama B	typo	Llama 3	32	1	0.0	heldout
+AIGC	tech		31	29	0.448	train
+PPO	tech		31	18	0.944	train
+JavaScript	name		31	28	0.964	train
+fine-tune	tech		31	21	0.19	train
+Hub	word		30	22	0.955	train
+sparse	tech		30	22	0.864	train
+World	word		30	27	0.815	train
+Swift	name		29	22	1.0	train
+ArkUI-X	name		29	22	0.0	train
+Volcano	name		29	17	0.765	train
+具身智能	tech		29	192	0.38	train
+Copilot	name		28	25	0.92	train
+Cursor	name		28	26	0.808	train
+Color	word		28	13	1.0	heldout
+main	word		28	19	0.889	train
+TensorFlow	name		28	26	0.962	train
+plugin	tech		28	22	0.864	train
+Makepad	name		28	23	0.435	train
+OSI	name		28	22	0.909	train
+Diffusion Stable	typo	Stable Diffusion	28	0	None	train
+React	name		27	20	0.9	train
+side	word		27	16	0.875	train
+AI Agent	tech		27	52	0.923	train
+tool	word		26	22	0.773	heldout
+BERT	name		26	18	0.889	train
+DeFi	tech		26	17	0.941	train
+RL	tech		26	22	0.455	train
+YAML	tech		26	21	0.857	train
+path	word		26	25	0.72	train
+Magic	word		26	21	0.952	heldout
+Ops	tech		26	22	0.955	heldout
+Robo	word		26	15	1.0	train
+智源	name		26	49	0.776	train
+CI	tech		25	22	0.818	train
+MTP	tech		25	17	0.588	train
+IO	tech		25	18	0.722	heldout
+TSP	tech		25	20	0.85	train
+GC	tech		25	18	0.944	train
+Pico	name		25	14	0.714	train
+Rust SBI	junk		25	10	0.8	heldout
+HarmonyOS	name		24	18	0.833	train
+RPC	tech		24	20	0.95	train
+UE	name		24	16	1.0	train
+expert	word		24	14	0.786	train
+CPP	name		24	14	0.5	train
+reinforcement	word		24	19	0.895	train
+OS Rust	junk		24	0	None	heldout
+Chromium	name		23	12	0.833	train
+shared	word		23	19	0.789	train
+GPL	name		23	15	1.0	train
+Dora-rs	name		23	20	0.0	train
+Blink	name		23	16	1.0	train
+Electron	name		23	11	1.0	train
+dataset	word		23	21	0.857	train
+JVM	tech		23	15	1.0	train
+Coze	name		23	10	0.0	train
+Multiplatform	tech		23	19	0.684	heldout
+CTH	junk		23	15	0.867	train
+Web MCP	junk		23	11	0.545	train
+思维链	tech		23	10	1.0	train
+GUI	tech		22	21	0.952	train
+Assembly	tech		22	13	1.0	train
+KubeCon	name		22	21	0.048	train
+Internet	word		22	17	1.0	train
+Panda	name		22	19	1.0	train
+TS	tech		22	19	0.895	heldout
+BMC	tech		22	15	0.867	train
+Crates.io	name		22	16	0.25	train
+Web Agent	tech		22	19	1.0	train
+Raspberry Pi	name		22	16	0.938	train
+昇腾	name		22	22	0.136	train
+开源之夏	name		22	21	0.095	train
+Triton	name		21	16	0.812	train
+Transformers	name		21	16	1.0	train
+AMD	name		21	21	0.952	heldout
+LangChain	name		21	15	0.4	train
+Gemini	name		21	20	0.75	train
+Pro	word		21	17	1.0	train
+Compose	name		21	15	1.0	train
+ground	word		21	15	0.8	train
+MIT	name		21	21	1.0	train
+head	word		21	14	0.857	train
+RoboBrain	name		21	20	0.368	train
+Facebook	name		21	17	1.0	train
+MCU	tech		21	18	1.0	train
+SMMU	tech		21	9	0.556	heldout
+V8	name		21	12	0.917	train
+Dify	name		21	14	0.071	train
+Rust WebAssembly	junk		21	0	None	train
+Markdown Flow	junk		21	20	1.0	train
+倚天	name		21	21	1.0	train
+Flash	name		20	15	0.933	train
+Lidar	tech		20	18	0.667	train
+VAE	tech		20	12	0.917	train
+Megatron	name		20	17	0.882	heldout
+Kimi	name		20	18	0.889	train
+mesh	tech		20	19	0.789	train
+Vulkan	name		20	16	0.625	train
+DeepSpeed	name		20	18	0.833	train
+AI Markdown	junk		20	0	None	heldout
+Torch	name		19	15	0.8	train
+CEO	word		19	19	1.0	heldout
+CTO	word		19	18	0.889	train
+structure	word		19	16	0.875	train
+TP	tech		19	14	0.929	heldout
+K8S	name		19	14	1.0	heldout
+truth	word		19	13	0.769	train
+LLVM	name		19	15	0.933	train
+Hyper	name		19	12	1.0	train
+AIKG	junk		19	10	0.7	train
+苍颉	name		19	19	1.0	train
+Forum	word		18	18	0.944	train
+AWS	name		18	18	0.944	train
+instance	word		18	16	0.875	train
+EP	tech		18	15	0.733	train
+Mistral	name		18	13	0.692	heldout
+serving	tech		18	17	0.882	train
+Midjourney	name		18	18	0.333	train
+TCP	tech		18	16	1.0	train
+TTS	tech		18	14	1.0	train
+Chris	name		18	11	1.0	train
+Tokyo	name		18	11	1.0	train
+Qwen	name		18	12	0.083	train
+Jerry	name		18	15	1.0	train
+CUDA Graph	tech		18	11	0.818	train
+Docker WebAssembly	junk		18	0	None	train
+AI SaaS	tech		18	1	1.0	train
+Rust Python	junk		18	3	1.0	train
+Kotlin Multiplatform	name		18	17	0.588	train
+naive	word		17	14	0.786	heldout
+thread	tech		17	13	0.846	train
+DSL	tech		17	14	0.929	train
+Unreal	name		17	13	1.0	heldout
+Matrix	name		17	16	0.875	heldout
+GMC	name		17	11	1.0	train
+BP	word		17	14	0.714	train
+SUMO	name		17	15	0.733	heldout
+CNCF	name		17	15	0.933	train
+Ego	word		17	8	0.625	train
+Shader	tech		17	13	0.769	heldout
+liveness	tech		17	14	0.786	heldout
+SIG	name		16	11	0.636	train
+PDF	tech		16	15	1.0	heldout
+chunk	tech		16	16	0.688	train
+Michael	name		16	13	1.0	train
+P2P	tech		16	15	1.0	train
+SOC	tech		16	12	0.833	train
+ML	tech		16	12	0.917	train
+length	word		16	13	0.769	train
+S3	name		16	10	1.0	train
+QLoRA	tech		16	12	0.667	train
+Python C	junk		16	3	1.0	train
+ChatGPT AI	junk		16	0	None	train
+Web Assembly	typo	WebAssembly	16	12	1.0	heldout
+Face Hugging	typo	Hugging Face	16	0	None	train
+Chat GPT	typo	ChatGPT	16	12	0.917	train
+Dora ROS	junk		16	0	None	train
+ARM AI	junk		16	2	1.0	train
+ARM CPU	junk		16	4	1.0	train
+句号	word		16	0	None	train
+serverless	tech		15	11	0.636	train
+Twitter	name		15	12	1.0	heldout
+Oasis	name		15	10	1.0	train
+Molly	name		15	8	1.0	heldout
+Richard	name		15	12	1.0	train
+social	word		15	11	0.818	heldout
+Alan	name		15	12	1.0	train
+Harmony	name		15	13	0.923	train
+MediaPipe	name		15	11	0.818	train
+Whisper	name		15	11	0.909	train
+ArcTS	name		15	9	0.778	train
+Zephyr	name		15	9	0.889	train
+lib	word		15	12	0.833	train
+Spaces	name		15	8	1.0	heldout
+ResNet	name		15	11	1.0	train
+daemon	tech		15	10	0.8	train
+Vue	name		15	11	0.636	train
+pack	word		15	9	0.889	train
+SFL	junk		15	9	1.0	train
+CodeGeeX	name		15	9	0.0	train
+GitHub Star	name		15	10	1.0	train
+Rust AI	junk		15	0	None	train
+C OS	junk		15	3	1.0	train
+OS C	junk		15	2	0.0	heldout
+Web Coding	junk		15	19	0.947	train
+LLaMA Factory	name		15	28	0.393	train
+AI Cross	junk		15	0	None	train
+Control CPS	junk		15	7	0.857	train
+Ubuntu	name		14	12	0.917	heldout
+Lab	word		14	14	0.929	heldout
+DSP	tech		14	8	1.0	train
+L2	tech		14	7	1.0	heldout
+FPGA	tech		14	12	1.0	train
+PD	junk		14	12	0.75	heldout
+Meetup	word		14	10	0.9	train
+Excel	name		14	11	1.0	heldout
+define	word		14	8	0.875	train
+NPC	word		14	9	0.667	train
+Kit	word		14	10	0.8	train
+Transfer	word		14	11	0.909	train
+Delta	name		14	9	0.889	heldout
+Robotics	word		14	11	0.909	heldout
+content	word		14	12	0.833	train
+DHT	tech		14	10	1.0	train
+Day	word		14	11	1.0	train
+Cron	tech		14	4	0.75	train
+Pingcap	name		14	9	0.889	heldout
+DOM	tech		14	7	0.429	train
+process	word		14	7	0.857	train
+Open AGI	junk		14	14	0.071	train
+AGI Forum	name		14	15	0.067	train
+C AI	junk		14	7	0.857	heldout
+Python Rust	junk		14	0	None	train
+Open AI	typo	OpenAI	14	15	1.0	train
+Rust Git	junk		14	0	None	train
+GPU NPU	junk		14	1	0.0	train
+智元	name		14	12	1.0	train
+full	word		13	12	0.833	train
+Queen	word		13	10	1.0	heldout
+MQTT	tech		13	12	1.0	train
+Manus	name		13	11	0.364	train
+Slack	name		13	9	1.0	train
+NLP	tech		13	11	0.818	train
+section	word		13	8	0.875	train
+ZTM	name		13	9	0.889	train
+TVM	name		13	10	1.0	train
+Apple	name		13	11	1.0	train
+GoSum	typo	GOSIM	13	11	0.909	train
+RAGFlow	name		13	11	0.0	train
+Unix	name		13	12	1.0	train
+Avatar	word		13	6	1.0	train
+QuickJS	name		13	9	0.889	train
+waker	tech		13	9	0.778	heldout
+UniApp	name		13	9	0.556	train
+binding	tech		13	9	0.778	train
+Mind	word		13	8	0.75	train
+Director	word		13	12	1.0	train
+XPU	tech		13	8	1.0	train
+BOM	tech		13	7	0.571	train
+WebAssembly Docker	junk		13	0	None	train
+ROS Dora	junk		13	0	None	heldout
+OpenXR API	junk		13	6	0.333	train
+解释性	word		13	43	0.767	train
+CogVideoX	name		13	4	0.0	train
+pre	word		12	8	0.875	train
+Shapley	tech		12	7	0.286	train
+ONNX	name		12	6	0.667	heldout
+DevOps	tech		12	11	0.909	train
+Red	word		12	10	1.0	train
+Redis	name		12	10	0.9	train
+L3	tech		12	9	1.0	train
+NeRF	tech		12	12	0.75	train
+support	word		12	9	0.889	train
+Futurewei	name		12	12	0.917	train
+DeepMind	name		12	11	0.909	train
+Node.js	name		12	8	0.75	heldout
+states	word		12	11	0.818	train
+FFI	tech		12	11	1.0	train
+V3	word		12	10	1.0	train
+insight	word		12	10	0.8	train
+Fire	word		12	10	1.0	train
+scheduling	tech		12	11	0.818	train
+PBR	tech		12	10	1.0	train
+poll	tech		12	6	0.833	train
+Arc	tech		12	11	0.818	train
+UEFI	name		12	5	1.0	train
+Volo	name		12	9	0.667	heldout
+AIPC	tech		12	7	0.571	train
+OpenMind	name		12	10	0.6	train
+AI Web	junk		12	1	1.0	train
+Agent AI	junk		12	4	1.0	train
+Linux Foundation	name		12	11	0.909	train
+PyTorch TensorFlow	junk		12	1	0.0	train
+AR VR	junk		12	0	None	train
+Server MCP	junk		12	0	None	train
+Deep Research	name		12	11	0.909	train
+Mobile Rust	junk		12	9	1.0	train
+C Python	junk		12	0	None	train
+Llama CPP	name		12	10	0.2	train
+WebAssembly AI	junk		12	0	None	train
+Apache Arrow	name		12	9	1.0	heldout
+Linux Rust	junk		12	0	None	train
+Rust API	junk		12	3	1.0	train
+MCP Web	junk		12	1	1.0	train
+W3C	name		11	9	1.0	train
+SQL	tech		11	9	1.0	heldout
+Lang	word		11	9	1.0	train
+Bench	word		11	9	1.0	train
+Plus	word		11	9	0.889	train
+Bazel	name		11	7	0.571	train
+Spark	name		11	10	0.9	train
+SpecForge	name		11	8	0.875	heldout
+Touch	word		11	8	1.0	heldout
+trust	word		11	11	0.818	train
+affordance	tech		11	9	0.889	heldout
+WiFi	name		11	10	1.0	train
+Hackathon	word		11	8	0.625	train
+Mega	word		11	6	1.0	train
+Compute	word		11	9	0.889	train
+OpenCV	name		11	9	0.889	heldout
+iPad	name		11	7	1.0	train
+Anthropic	name		11	10	0.7	train
+ROI	tech		11	10	0.9	train
+MMU	tech		11	9	1.0	train
+Labs	word		11	9	1.0	train
+SIMD	tech		11	10	0.7	train
+CVE	tech		11	10	0.9	train
+modeling	word		11	10	0.8	train
+CTS	name		11	5	0.8	train
+GIL	tech		11	4	1.0	train
+throughput	tech		11	9	0.889	train
+HIS	word		11	8	0.625	train
+CrossAI	name		11	8	1.0	train
+Screen	word		11	5	1.0	train
+GRPO	tech		11	8	0.5	train
+AI Open	junk		11	3	1.0	train
+C C++	junk		11	0	None	train
+C++ Rust	junk		11	0	None	train
+Cloud Code	name		11	12	1.0	train
+Carla Leaderboard	name		11	6	0.333	train
+Flash Attention	name		11	9	1.0	train
+Python AI	junk		11	0	None	heldout
+AI Python	junk		11	0	None	heldout
+Alan Kay	name		11	8	0.75	heldout
+Rust Cargo	junk		11	1	1.0	train
+PPT AI	junk		11	0	None	train
+SBI Rust	junk		11	0	None	train
+昌捷	name		11	9	0.889	train
+简体	word		11	1	1.0	train
+kernel	tech		11	116	0.914	train
+XML	tech		10	9	0.889	train
+Render	tech		10	8	0.875	train
+CSS	tech		10	6	1.0	train
+Lambda	tech		10	8	0.625	train
+metadata	tech		10	8	0.875	train
+Science	word		10	9	1.0	heldout
+precision	tech		10	8	0.625	train
+OCR	tech		10	6	0.833	train
+route	tech		10	9	0.778	train
+ChatGLM	name		10	8	0.375	train
+Lite	word		10	9	0.667	train
+GTC	name		10	9	0.778	train
+prefix	tech		10	8	0.875	train
+RHF	typo	RLHF	10	7	0.857	train
+Claude	name		10	9	0.556	heldout
+rule	word		10	8	0.875	heldout
+SOTA	tech		10	9	1.0	train
+left	word		10	6	0.833	train
+speed	word		10	8	0.875	train
+FP	tech		10	4	0.75	train
+decoder	tech		10	7	0.857	train
+IOT	tech		10	10	1.0	train
+Colossal	name		10	7	0.714	train
+TikTok	name		10	9	1.0	train
+station	word		10	8	0.875	train
+UAV	tech		10	6	1.0	train
+Smalltalk	name		10	5	1.0	train
+QoS	tech		10	9	1.0	train
+DevEco	name		10	9	0.222	train
+MPU	tech		10	9	0.889	heldout
+position	word		10	7	0.857	train
+CSN	name		10	9	0.667	train
+know-how	word		10	6	0.0	train
+ASTC	tech		10	6	0.833	train
+SBOM	tech		10	6	0.167	train
+CP	tech		10	8	0.5	train
+P1	word		10	6	0.833	train
+Spanner	name		10	6	0.667	train
+transport	tech		10	8	0.875	train
+causal	tech		10	10	0.7	train
+JetBrains	name		10	8	0.625	heldout
+Mooncake	name		10	9	0.778	train
+WebXR	tech		10	6	1.0	train
+bytes	word		10	7	0.857	train
+DPO	tech		10	8	0.875	train
+chatbot	tech		10	8	0.875	heldout
+KubeEdge	name		10	6	0.167	train
+common	word		10	8	0.875	train
+LiveSim	name		10	8	1.0	train
+Bing	name		10	8	0.5	train
+Coder	name		10	7	0.857	train
+Web UI	tech		10	5	1.0	train
+UI Web	junk		10	0	None	train
+AI DeepSeek	junk		10	0	None	train
+OpenAI API	name		10	3	0.667	train
+B Llama	junk		10	0	None	train
+Function B	junk		10	8	1.0	heldout
+AI PPT	junk		10	3	1.0	train
+GPU AI	junk		10	0	None	train
+AI ARM	junk		10	0	None	train
+AI Rust	junk		10	0	None	heldout
+Open Harmony	name		10	9	1.0	heldout
+API Rust	junk		10	0	None	train
+AI ChatGPT	junk		10	1	1.0	heldout
+Mono Repo	tech		10	7	1.0	train
+Design Pattern	tech		10	16	1.0	train
+粒度	word		10	30	0.667	train
+CLIP	name		9	8	1.0	heldout
+Gen	word		9	7	0.714	train
+Gateway	tech		9	6	0.833	heldout
+IR	tech		9	9	0.889	train
+ring	word		9	5	0.6	train
+NOA	tech		9	8	0.625	train
+README	word		9	6	1.0	train
+MySQL	name		9	5	1.0	train
+QQ	name		9	8	1.0	train
+Sora	name		9	9	0.889	heldout
+Omni	name		9	7	0.857	train
+REST	tech		9	8	0.75	heldout
+China	name		9	9	1.0	train
+verify	word		9	9	0.889	train
+Mastodon	name		9	5	0.8	heldout
+Kafka	name		9	6	0.833	train
+POC	tech		9	8	0.875	heldout
+QA	tech		9	6	0.833	heldout
+IMU	tech		9	9	0.444	train
+CV	tech		9	8	0.75	train
+tick	word		9	4	0.75	heldout
+PMF	tech		9	8	0.875	heldout
+GLTF	tech		9	5	1.0	heldout
+CMake	name		9	7	0.571	train
+WebKit	name		9	5	1.0	train
+AlphaGo	name		9	9	0.5	train
+Hadoop	name		9	6	0.667	train
+IDF	name		9	4	1.0	train
+HAL	tech		9	4	0.75	train
+layout	word		9	9	0.889	train
+ACE	name		9	8	0.375	train
+RFC	tech		9	8	1.0	train
+Observable	name		9	3	1.0	train
+Tokio	name		9	7	0.571	train
+programming	word		9	9	0.778	train
+Piper	name		9	8	0.75	train
+BigDL	name		9	7	1.0	train
+Spear	name		9	9	1.0	train
+ITSC	name		9	5	0.8	train
+Web AI	junk		9	1	1.0	train
+AI GitHub	junk		9	0	None	heldout
+Llama C	junk		9	11	0.545	train
+Agentic Web	junk		9	12	0.667	train
+React Flow	name		9	6	0.833	train
+OS Linux	junk		9	0	None	train
+Rust Linux	junk		9	0	None	train
+OpenXR XR	junk		9	0	None	train
+Rust C++	junk		9	0	None	train
+MCP Director	junk		9	9	0.778	train
+Sim Dora	typo	SimDora	9	1	0.0	train
+技术栈	tech		9	40	0.75	train
+云侧	tech		9	13	0.308	train
+train	tech		9	142	0.993	train
+fine-tuning	tech		9	2	0.0	train
+function	word		9	68	0.912	train
+training	tech		9	88	0.989	train
+ArkWeb	name		8	5	0.8	heldout
+Endpoint	tech		8	8	0.875	train
+middleware	tech		8	8	0.875	train
+ORM	tech		8	6	0.333	heldout
+softmax	tech		8	8	0.5	train
+A10	name		8	6	1.0	train
+NV	name		8	8	1.0	heldout
+Eval	tech		8	4	1.0	train
+GoCM	typo	GOSIM	8	6	1.0	train
+SLAM	tech		8	8	1.0	heldout
+Runner	word		8	8	1.0	train
+YOLO	name		8	8	0.375	train
+TensorRT	name		8	8	0.875	train
+GLM	name		8	6	0.167	heldout
+IBM	name		8	8	1.0	train
+wheel	word		8	6	0.667	heldout
+TOPS	tech		8	5	1.0	train
+GAN	tech		8	8	0.75	train
+FBX	tech		8	6	1.0	train
+Office	name		8	7	1.0	train
+CVPR	name		8	7	0.833	heldout
+linked	word		8	6	0.667	heldout
+power	word		8	8	0.875	train
+RoboOS	name		8	7	0.143	heldout
+IPFS	name		8	6	0.833	train
+ERP	tech		8	5	0.8	train
+AIoT	tech		8	4	1.0	train
+TB	word		8	7	0.857	train
+spanning	word		8	5	0.8	train
+survey	word		8	7	0.857	heldout
+RDF	tech		8	5	1.0	train
+PCIe	tech		8	7	0.857	train
+Board	word		8	8	0.875	train
+Document	word		8	5	1.0	heldout
+Mark	word		8	7	1.0	train
+TypeScript	name		8	6	1.0	train
+WasmEdge	name		8	7	0.143	train
+RS	typo	Rust	8	8	0.75	train
+KCC	junk		8	5	1.0	heldout
+Super	word		8	6	0.833	train
+JIT	tech		8	7	0.714	heldout
+Flutter	name		8	7	1.0	train
+BEV	tech		8	3	0.667	train
+byte	word		8	6	0.833	train
+WS	tech		8	4	1.0	train
+Alex	name		8	6	0.833	heldout
+HR	word		8	8	1.0	train
+management	word		8	8	0.875	heldout
+overflow	tech		8	6	0.833	train
+hold	word		8	7	0.857	heldout
+GitLab	name		8	7	1.0	train
+PG	name		8	8	1.0	train
+term	word		8	5	0.8	train
+MD	tech		8	5	1.0	train
+pool	word		8	7	0.857	heldout
+DP	tech		8	5	0.8	train
+ROS2	name		8	7	0.857	heldout
+Py	junk		8	7	0.571	train
+Dify.AI	name		8	5	0.0	train
+Fleet	word		8	6	1.0	train
+Emily	name		8	6	0.833	train
+Kotlin Swift	junk		8	0	None	train
+GitHub Copilot	name		8	4	1.0	train
+AI AGI	junk		8	0	None	train
+Color Leaderboard	junk		8	5	1.0	heldout
+Face Transformers	junk		8	1	1.0	train
+AI PC	tech		8	6	0.667	train
+B Function	junk		8	1	0.0	train
+Java C	junk		8	0	None	train
+AI C	junk		8	38	0.947	train
+Digital Twin	tech		8	12	1.0	train
+AR MR	junk		8	0	None	train
+Molly Kit	junk		8	5	1.0	heldout
+Draft Model	tech		8	13	0.923	heldout
+Server Web	junk		8	0	None	train
+RAG Agent	tech		8	0	None	train
+Agent MCP	junk		8	0	None	train
+VR MR	tech		8	0	None	train
+Sim Isaac	typo	Isaac Sim	8	0	None	train
+Batch Size	tech		8	30	0.933	train
+Flow AI	name		8	0	None	train
+Java JVM	junk		8	1	1.0	train
+Pod Group	tech		8	6	1.0	train
+Dora Isaac	junk		8	0	None	heldout
+API OpenXR	junk		8	0	None	train
+Seed	word		7	5	1.0	train
+Snap	name		7	5	1.0	train
+realistic	word		7	7	0.857	train
+MLA	tech		7	6	1.0	train
+TTFT	tech		7	7	0.857	train
+OPEA	name		7	4	1.0	train
+Istio	name		7	6	0.667	heldout
+GM	word		7	4	1.0	train
+StarCoder	name		7	6	1.0	train
+ACT	word		7	6	1.0	heldout
+best	word		7	6	0.667	train
+CNN	tech		7	7	1.0	train
+PhD	word		7	7	1.0	train
+Unicode	name		7	3	1.0	train
+Simple	word		7	6	1.0	train
+Banana	word		7	6	1.0	heldout
+AEB	tech		7	7	0.857	train
+Orin	name		7	6	0.667	train
+embodied	tech		7	7	0.857	train
+Stream	word		7	7	0.714	heldout
+PLG	word		7	3	0.667	train
+ZeroTier	name		7	3	0.667	train
+HTTPS	tech		7	7	0.429	train
+ISO	name		7	7	0.857	train
+stop	word		7	7	0.857	train
+M2	name		7	6	1.0	train
+Pub	word		7	6	0.833	heldout
+MPC	tech		7	4	1.0	train
+vCPU	tech		7	3	0.667	train
+Flink	name		7	4	1.0	train
+FP16	tech		7	4	1.0	train
+CC	tech		7	6	0.833	train
+GGML	name		7	5	1.0	train
+GoSing	typo	GOSIM	7	5	1.0	train
+install	word		7	7	0.714	train
+GDP	word		7	6	0.833	train
+OpenCL	name		7	6	0.833	train
+ArgTS	typo	ArgoTS	7	3	0.333	heldout
+Rose	name		7	4	0.75	train
+USB	tech		7	6	1.0	train
+ping	tech		7	4	0.5	heldout
+DB	tech		7	7	1.0	train
+vendor	word		7	7	0.714	train
+OmniX	name		7	7	0.571	heldout
+handler	tech		7	6	0.833	heldout
+ESP32	name		7	4	1.0	train
+VAD	tech		7	3	1.0	train
+backend	tech		7	5	0.8	heldout
+scene	word		7	6	0.667	train
+annotation	tech		7	6	0.833	train
+V2	word		7	4	1.0	train
+RVP	junk		7	7	0.857	train
+callback	tech		7	7	0.857	train
+ImageNet	name		7	5	0.2	train
+uni-app	name		7	6	0.0	train
+MIR	junk		7	5	1.0	train
+Discord	name		7	6	1.0	train
+networking	tech		7	5	0.8	heldout
+CodeX	name		7	6	1.0	train
+Vivian	name		7	6	1.0	train
+copyleft	tech		7	7	0.571	train
+Pip	name		7	6	0.667	train
+OMS	junk		7	7	0.857	train
+FP8	tech		7	2	1.0	train
+Weights	word		7	4	0.75	train
+Diffusers	name		7	4	0.75	train
+Mamba	name		7	2	1.0	train
+Gang	word		7	6	0.167	heldout
+LimSim	typo	GOSIM	7	5	0.4	train
+Ball	word		7	2	1.0	train
+Open API	tech		7	5	1.0	heldout
+C Java	junk		7	1	1.0	train
+DeepSeek AI	name		7	0	None	train
+AI Linux	junk		7	0	None	train
+AI MCP	junk		7	0	None	train
+Unreal Engine	name		7	6	1.0	train
+Tensor Core	tech		7	10	0.9	heldout
+WebAssembly Ray	junk		7	0	None	train
+Agent Web	junk		7	1	1.0	heldout
+SaaS AI	junk		7	0	None	train
+CPU ARM	junk		7	0	None	train
+ARM IP	tech		7	5	0.8	train
+Colossal AI	name		7	6	0.5	train
+AI OpenAI	junk		7	1	0.0	train
+Python Docker	junk		7	0	None	train
+AI Paris	junk		7	7	1.0	train
+RAG Flow	name		7	11	0.909	train
+GoSim AI	typo	GOSIM	7	3	0.0	train
+Rust Dora	junk		7	0	None	train
+App Store	name		7	7	1.0	train
+Dora Rust	junk		7	0	None	train
+MR AR	tech		7	0	None	train
+AI GPT	junk		7	0	None	train
+Core ML	name		7	4	1.0	train
+Eleven Labs	name		7	5	1.0	train
+Web User	word		7	9	1.0	heldout
+C API	tech		7	7	1.0	train
+LoRA QLoRA	junk		7	0	None	heldout
+AI GPU	junk		7	0	None	heldout
+Cache KV	tech		7	0	None	train
+URL MCP	junk		7	0	None	heldout
+BigDL-LLM Intel	name		7	0	None	train
+GPT AI	junk		7	0	None	train
+AI BOM	junk		7	6	0.833	train
+Class AI	junk		7	4	1.0	train
+GS	word		6	5	0.8	heldout
+MVC	tech		6	6	1.0	train
+scratch	word		6	3	0.667	heldout
+SM	tech		6	6	0.667	heldout
+Berkeley	name		6	6	0.833	train
+MVP	tech		6	6	1.0	train
+L4	tech		6	6	1.0	train
+end-to-end	tech		6	6	0.833	train
+bandwidth	tech		6	4	0.75	train
+Moonshot	name		6	4	0.75	train
+RDMA	tech		6	6	1.0	heldout
+gRPC	name		6	6	0.333	train
+CRD	tech		6	3	1.0	train
+GoLang	typo	Go	6	6	1.0	train
+FASM	name		6	2	1.0	train
+Air	name		6	6	1.0	train
+Wasmtime	name		6	2	0.0	train
+NN	tech		6	4	0.25	train
+V2X	tech		6	4	1.0	train
+Alice	name		6	5	1.0	train
+Unity	name		6	5	1.0	train
+MollyKit	typo	MoltenKit	6	5	0.0	heldout
+Nano	name		6	5	1.0	train
+AMP	tech		6	6	1.0	train
+Summit	name		6	6	0.667	train
+CPM	tech		6	6	0.833	train
+VPN	tech		6	5	1.0	heldout
+Siri	name		6	5	1.0	train
+Cortex	name		6	5	1.0	heldout
+MLIR	name		6	4	0.5	train
+OEM	tech		6	6	1.0	train
+TLS	tech		6	6	0.667	train
+Diaspora	name		6	4	1.0	train
+Tim	name		6	4	0.75	train
+Salesforce	name		6	6	0.833	train
+flops	tech		6	5	0.8	heldout
+NVMe	tech		6	5	0.8	heldout
+Elasticsearch	name		6	2	0.0	train
+Mojo	name		6	4	0.25	train
+Mozilla	name		6	6	1.0	train
+RViz	name		6	6	0.333	heldout
+Rayon	name		6	5	0.8	train
+Hinton	name		6	6	0.667	train
+HDR	tech		6	3	1.0	train
+ICT	name		6	6	0.833	train
+Kronos	name		6	5	0.2	heldout
+LSP	tech		6	4	1.0	heldout
+ability	word		6	5	0.8	train
+Minecraft	name		6	6	1.0	train
+OpenRA	name		6	4	0.5	train
+AIOS	name		6	4	1.0	train
+FOV	tech		6	6	0.167	train
+ArcUI	name		6	4	1.0	heldout
+MU	word		6	4	1.0	train
+Circle	word		6	4	0.75	train
+Microsoft	name		6	6	1.0	heldout
+radar	word		6	4	0.75	heldout
+ScanNet	name		6	5	0.6	train
+FFN	tech		6	4	1.0	train
+JPEG	tech		6	4	1.0	train
+A3	word		6	5	1.0	train
+IOC	name		6	3	0.667	train
+WebGPU	tech		6	5	0.6	train
+Blender	name		6	5	1.0	heldout
+ABI	tech		6	6	0.833	train
+Cyclone	name		6	3	0.667	train
+ST	word		6	4	0.5	heldout
+CCF	name		6	5	0.8	train
+NP-hard	tech		6	4	1.0	train
+Hamiltonian	tech		6	6	0.833	heldout
+Sync	word		6	6	0.5	train
+maintainer	word		6	6	0.833	train
+CubeCon	name		6	2	1.0	train
+anchor	word		6	6	0.833	heldout
+active	word		6	6	0.833	train
+Amazon	name		6	3	1.0	heldout
+Flex	word		6	5	1.0	train
+CFG	tech		6	5	1.0	train
+Wiki	name		6	5	1.0	train
+Rlib	tech		6	5	0.8	train
+rustc	name		6	4	0.0	train
+OpenRank	name		6	5	0.2	train
+NAPI	tech		6	5	0.8	train
+EGL	tech		6	5	0.8	train
+IntelliJ	name		6	6	0.333	train
+VMware	name		6	4	0.75	heldout
+Juno	name		6	3	1.0	train
+AutoSar	name		6	4	1.0	heldout
+R1	name		6	5	1.0	train
+Triple	tech		6	5	0.8	heldout
+InfoQ	name		6	5	1.0	heldout
+Ktor	name		6	5	0.2	train
+x1x2	junk		6	2	1.0	heldout
+Stefano	name		6	6	1.0	train
+GraphQL	name		6	3	1.0	train
+OpenMan	typo	OpenManus	6	6	0.833	heldout
+TensorRT-LLM	name		6	4	0.0	train
+Web HTTP	junk		6	1	1.0	train
+Source AI	junk		6	8	1.0	train
+Java Python	junk		6	0	None	train
+B DeepSeek	junk		6	0	None	heldout
+X YouTube	junk		6	1	1.0	train
+NPU AI	junk		6	0	None	train
+API OpenAI	junk		6	0	None	train
+LLM AI	junk		6	1	1.0	train
+AI G	junk		6	8	1.0	train
+PC AI	junk		6	0	None	heldout
+SFT RL	junk		6	0	None	train
+Ray Core	name		6	2	1.0	train
+TensorFlow PyTorch	junk		6	0	None	train
+Llama Mistral	junk		6	0	None	train
+ChatGPT API	name		6	1	1.0	train
+AI CPU	junk		6	0	None	heldout
+Compute Library	name		6	5	0.8	train
+Solid Web	junk		6	1	1.0	train
+Web Solid	name		6	0	None	train
+Solid Pod	name		6	4	0.75	train
+ROS Bridge	name		6	6	0.833	train
+GitHub CSDN	junk		6	0	None	train
+Rust OpenHarmony	junk		6	0	None	train
+Python API	junk		6	2	1.0	train
+CSDN AI	junk		6	0	None	train
+CI CD	tech		6	0	None	train
+Cargo Rust	junk		6	0	None	train
+C CPU	junk		6	0	None	heldout
+R Core	name		6	16	0.938	train
+Chris Io	typo	Chris Lattner	6	4	1.0	train
+GitCode AI	name		6	3	1.0	train
+MCP AI	junk		6	0	None	train
+Chat Law	typo	ChatLaw	6	5	1.0	train
+BigDL LLM	name		6	5	0.2	heldout
+PyTorch Llama	junk		6	0	None	train
+K Star	typo	KStar	6	0	None	heldout
+C Eval	junk		6	2	1.0	heldout
+AI YouTube	junk		6	0	None	heldout
+Leader Worker	tech		6	3	1.0	train
+Hybrid Automata	tech		6	8	1.0	train
+IDM Mobile	name		6	0	None	train
+Robo Brain	name		6	5	1.0	train
+Rust Solana	junk		6	1	1.0	train
+TEE	tech		5	3	0.333	train
+OpenAPI	name		5	3	0.0	train
+MOF	tech		5	4	0.5	train
+Stanford	name		5	4	1.0	train
+topology	tech		5	5	0.8	train
+SOP	tech		5	5	1.0	heldout
+Road	word		5	5	0.8	heldout
+Ask	word		5	4	1.0	train
+AVIF	tech		5	3	0.333	heldout
+HDC	name		5	4	0.75	heldout
+metrics	tech		5	5	0.8	train
+curl	tech		5	4	0.25	train
+GAI	tech		5	4	0.75	train
+Thank	word		5	3	1.0	heldout
+ILHF	typo	RLHF	5	3	1.0	train
+Word	word		5	3	1.0	train
+Photoshop	name		5	5	1.0	train
+Web3	tech		5	3	0.667	train
+Defy	word		5	5	1.0	heldout
+OpenScenario	name		5	5	0.4	train
+OSS	name		5	5	0.8	train
+Crytek	name		5	5	0.6	train
+OSD	tech		5	3	0.667	train
+PHP	name		5	5	1.0	train
+FSDP	tech		5	5	0.8	train
+Zenno	typo	Zenoh	5	3	1.0	train
+FPS	tech		5	5	1.0	train
+Zeno	typo	Zenoh	5	3	0.667	train
+RESTful	tech		5	5	1.0	train
+Jack	word		5	5	1.0	heldout
+GEMM	tech		5	3	0.0	train
+Moxin	typo	Moxin	5	4	0.75	train
+Pajama	name		5	3	0.667	heldout
+Slim	word		5	3	1.0	heldout
+InternLM	name		5	4	0.5	heldout
+Fair	word		5	3	0.333	train
+SDXL	name		5	2	1.0	train
+Turbo	word		5	4	1.0	train
+credentials	word		5	3	0.667	train
+POS	tech		5	5	1.0	train
+ORCA	name		5	3	1.0	train
+OpenStack	name		5	5	1.0	heldout
+Founder	word		5	5	1.0	train
+NUMA	tech		5	3	1.0	train
+HPC	tech		5	4	1.0	train
+Int8	tech		5	5	1.0	train
+Perf	tech		5	4	1.0	train
+BF	tech		5	4	0.75	train
+Josh	word		5	3	1.0	train
+Gitee	name		5	5	0.2	train
+Clang	name		5	5	0.2	train
+Learn	word		5	4	1.0	train
+GOCN	typo	GOSIM	5	3	0.333	train
+RSI	tech		5	4	0.75	train
+crates	tech		5	5	0.6	train
+MobileNet	name		5	4	0.25	train
+OpenSora	name		5	4	0.25	train
+Ascend	name		5	4	0.75	train
+Builder	word		5	5	1.0	train
+ES	name		5	5	0.8	train
+USD	word		5	3	1.0	heldout
+Ark	name		5	4	0.75	train
+Promise	tech		5	3	1.0	train
+TBC	word		5	4	1.0	train
+KB	tech		5	5	1.0	train
+Databricks	name		5	4	0.75	train
+dataflow	tech		5	4	0.75	train
+Taro	name		5	3	0.667	train
+Prometheus	name		5	3	0.667	train
+WebView	tech		5	4	0.5	train
+RGB	tech		5	4	0.75	train
+NDT	tech		5	3	1.0	train
+GoSem	typo	GOSIM	5	3	1.0	heldout
+ICP	tech		5	4	0.75	train
+RTK	tech		5	4	1.0	train
+NumPy	name		5	5	0.8	train
+GPT-4	name		5	4	0.25	train
+SD	tech		5	5	1.0	train
+comment	word		5	5	0.6	train
+Costco	name		5	1	1.0	heldout
+RAM	tech		5	4	1.0	train
+FlexScale	name		5	5	0.4	train
+Megatron-LM	name		5	5	0.8	heldout
+SpatialLM	name		5	5	0.4	train
+structured	word		5	5	0.6	heldout
+Reality	word		5	5	1.0	train
+Zebra	name		5	5	1.0	train
+PRD	tech		5	4	0.75	heldout
+Reddit	name		5	5	0.8	train
+Lava	name		5	5	1.0	train
+Executor	tech		5	3	0.667	train
+bean	tech		5	1	0.0	train
+swap	tech		5	5	0.6	train
+killer	word		5	4	0.5	train
+Rusting	word		5	3	1.0	heldout
+Special	word		5	4	1.0	train
+v1	word		5	5	1.0	heldout
+SGen	name		5	3	0.333	train
+Neo	name		5	5	1.0	train
+RustSBI	name		5	4	0.25	train
+SFP	tech		5	5	1.0	train
+Quiz.io	name		5	1	1.0	train
+Bob	word		5	4	1.0	train
+NVLink	name		5	5	1.0	train
+H100	name		5	5	1.0	train
+Arena	name		5	4	1.0	heldout
+CMT	junk		5	2	1.0	train
+V9	junk		5	3	1.0	heldout
+Colo	word		5	2	1.0	train
+A8W8	tech		5	3	1.0	heldout
+A100	name		5	5	1.0	train
+Adam	tech		5	5	0.75	heldout
+Mosaic	name		5	2	1.0	train
+Eich	typo	Eich	5	4	0.25	train
+PaddlePaddle	name		5	5	0.4	train
+NCF	junk		5	5	1.0	train
+BASH	name		5	2	0.5	train
+OpenRAIL	name		5	2	0.0	train
+OpenCompass	name		5	5	0.0	heldout
+ModelScope	name		5	3	1.0	train
+Angry	word		5	4	1.0	train
+TLB	tech		5	4	0.5	heldout
+Rustu	typo	Rust	5	1	1.0	train
+drone	word		5	2	0.0	train
+Web API	tech		5	1	1.0	train
+Markdown HTML	junk		5	0	None	train
+Linux Windows	junk		5	0	None	train
+Windows Mac	junk		5	1	1.0	train
+YouTube AI	junk		5	1	1.0	train
+CEO AI	junk		5	0	None	heldout
+Leaderboard Carla	junk		5	0	None	train
+Fine Tune	tech		5	28	0.929	train
+Red Hat	name		5	5	1.0	train
+Linux Container	junk		5	5	1.0	heldout
+Python JavaScript	junk		5	0	None	train
+Python Java	junk		5	0	None	train
+C Llama	junk		5	0	None	train
+Web WebAssembly	junk		5	3	1.0	train
+TensorFlow OpenVINO	junk		5	0	None	train
+Vision Pro	name		5	4	0.75	train
+AI Chat	junk		5	4	1.0	train
+AI Cursor	junk		5	0	None	train
+Michael Yuan	name		5	4	0.5	heldout
+Dora S	junk		5	3	1.0	train
+CSDN GoSim	junk		5	0	None	train
+Meta Llama	name		5	1	0.0	heldout
+AI Agents	tech		5	6	1.0	train
+Web Server	tech		5	5	0.8	heldout
+Mini App	tech		5	5	1.0	train
+CPU NPU	junk		5	0	None	train
+Android Studio	name		5	4	1.0	train
+Foundation Model	tech		5	9	0.889	train
+CSDN GitHub	junk		5	0	None	train
+CPP Llama	junk		5	0	None	train
+Rust MediaPipe	junk		5	0	None	heldout
+Rust Foundation	junk		5	3	1.0	heldout
+B AI	junk		5	1	1.0	train
+Windows Linux	junk		5	0	None	train
+Linux AI	junk		5	0	None	train
+NPU GPU	junk		5	0	None	train
+API Agent	junk		5	0	None	train
+OpenAI AI	junk		5	0	None	train
+Chromium Night	typo	Chromium Nightly	5	3	1.0	train
+Mini Electron	junk		5	3	1.0	heldout
+Electron Mini	junk		5	0	None	train
+TCP IP	tech		5	0	None	train
+Dora YAML	junk		5	0	None	train
+Data Flow	tech		5	21	1.0	train
+Forum CSN	junk		5	0	None	train
+ESP IDF	name		5	2	1.0	train
+DeepSeek V2	name		5	3	1.0	train
+Diffusion XL	name		5	5	1.0	train
+API OS	junk		5	0	None	heldout
+HarmonyOS Next	name		5	5	1.0	train
+API Open	junk		5	0	None	heldout
+Rust RPC	junk		5	4	1.0	train
+O CPU	junk		5	2	0.5	train
+Coding Web	junk		5	0	None	train
+User Research	word		5	7	0.857	train
+Git GitHub	junk		5	0	None	train
+Cargo Crates.io	junk		5	0	None	heldout
+MCP API	junk		5	0	None	train
+Language Modeling	tech		5	8	0.75	train
+Markdown AI	junk		5	0	None	heldout
+Intel CPU	name		5	1	1.0	heldout
+XR OpenXR	junk		5	0	None	train
+OpenXR CTS	name		5	0	None	train
+AI GC	junk		5	4	1.0	train
+Apache License	name		5	5	1.0	heldout
+ChatGPT GPT	junk		5	0	None	train
+DOM Tree	tech		5	2	0.0	train
+Intel XPU	name		5	3	1.0	train
+PyTorch API	name		5	2	1.0	train
+DeepSeek V3	name		5	4	1.0	train
+Rust UI	junk		5	4	1.0	train
+Robo OMS	junk		5	5	0.8	heldout
+Transformer AI	junk		5	0	None	train
+KubeEdge AI	junk		5	0	None	train
+OpenVINO AI	junk		5	0	None	train
+Assembly Web	junk		5	0	None	train
+KMP Kotlin	junk		5	0	None	train
+Compose Multiplatform	name		5	5	0.6	train
+Cut AI	junk		5	1	1.0	train
+Python XLang	junk		5	0	None	train
+X Lang	junk		5	6	1.0	train
+Pattern Design	tech		5	0	None	train
+CPS Control	junk		5	0	None	train
+MindSpore SGLang	junk		5	0	None	train
+Math Ball	junk		5	1	1.0	train

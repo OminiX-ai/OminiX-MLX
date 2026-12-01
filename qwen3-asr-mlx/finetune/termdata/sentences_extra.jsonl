@@ -1,0 +1,260 @@
+{"term": "RISC-V", "spoken": "RISC Five", "text": "我们这个 JIT 引擎是从 RISC-V 动态翻译到 ARM64 的，所以指令语义要对得非常细。", "cooccur": ["JIT", "ARM64"]}
+{"term": "RISC-V", "spoken": "RISC Five", "text": "呃，RISC-V 指令集有一个 J 扩展，专门就是给 JIT 这种场景用的。", "cooccur": ["JIT"]}
+{"term": "RISC-V", "spoken": "RISC Five", "text": "现在国内做 RISC-V 芯片的团队越来越多了，生态也在慢慢起来。", "cooccur": []}
+{"term": "RISC-V", "spoken": "RISC Five", "text": "你们的固件是跑在 RISC-V 还是 ARM 上？两边的内存模型不太一样。", "cooccur": ["ARM"]}
+{"term": "RISC-V", "spoken": "RISC Five", "text": "我之前写过一个 RISC-V 的模拟器，用 Rust 写的，性能大概是 QEMU 的一半吧。", "cooccur": ["Rust", "QEMU"]}
+{"term": "RISC-V", "spoken": "RISC Five", "text": "就是说 RISC-V 它的 PMP 扩展可以做物理内存保护，这个在嵌入式里挺有用的。", "cooccur": ["PMP"]}
+{"term": "RISC-V", "spoken": "RISC Five", "text": "把 Linux 内核移植到 RISC-V 这件事，其实社区已经做得差不多了。", "cooccur": ["Linux"]}
+{"term": "RISC-V", "spoken": "RISC Five", "text": "对，RISC-V 是开放指令集，不用交授权费，这是它最大的吸引力。", "cooccur": []}
+{"term": "RISC-V", "spoken": "RISC Five", "text": "我们在 RISC-V 开发板上跑了一下 rustc，编译速度比想象中慢不少。", "cooccur": ["rustc"]}
+{"term": "RISC-V", "spoken": "RISC Five", "text": "嗯，二进制翻译的时候，RISC-V 到 X86 的寄存器映射是个麻烦事。", "cooccur": ["X86"]}
+{"term": "eBPF", "spoken": "e B P F", "text": "Linux 内核里的 eBPF 其实也用了 JIT，把字节码直接编译成机器码。", "cooccur": ["Linux", "JIT"]}
+{"term": "eBPF", "spoken": "e B P F", "text": "我们用 eBPF 做网络监控，不用改内核，直接挂个探针就行。", "cooccur": []}
+{"term": "eBPF", "spoken": "e B P F", "text": "呃，eBPF 程序在加载之前会被验证器检查，所以不会把内核搞挂。", "cooccur": []}
+{"term": "eBPF", "spoken": "e B P F", "text": "你如果要做可观测性，eBPF 现在基本是标配了。", "cooccur": []}
+{"term": "eBPF", "spoken": "e B P F", "text": "用 Rust 写 eBPF 程序有个叫 Aya 的框架，不需要 C 工具链。", "cooccur": ["Rust", "Aya"]}
+{"term": "eBPF", "spoken": "e B P F", "text": "eBPF 的 JIT 里面曾经发现过 Spectre 相关的漏洞，后来才加了缓解措施。", "cooccur": ["JIT", "Spectre"]}
+{"term": "eBPF", "spoken": "e B P F", "text": "就是说 eBPF 这么小的一个语言，居然也有这么多人在盯着它的安全性。", "cooccur": []}
+{"term": "eBPF", "spoken": "e B P F", "text": "Cilium 就是基于 eBPF 做的，Kubernetes 的网络插件里它性能最好。", "cooccur": ["Cilium", "Kubernetes"]}
+{"term": "Cranelift", "text": "Wasmtime 默认用的编译后端是 Cranelift，编译速度快，生成的代码也还行。", "cooccur": ["Wasmtime"]}
+{"term": "Cranelift", "text": "Cranelift 是 Mozilla 那边起的项目，后来归到 Bytecode Alliance 下面了。", "cooccur": ["Mozilla", "Bytecode Alliance"]}
+{"term": "Cranelift", "text": "呃，我们对比过 Cranelift 和 LLVM，LLVM 优化更狠，但是编译时间长十倍。", "cooccur": ["LLVM"]}
+{"term": "Cranelift", "text": "Cranelift 的寄存器分配器重写过一次，新的叫 regalloc2。", "cooccur": ["regalloc2"]}
+{"term": "Cranelift", "text": "如果你想给 Rust 编译器换一个后端，Cranelift 是目前唯一能跑通的。", "cooccur": ["Rust"]}
+{"term": "Cranelift", "text": "就是 Cranelift 它支持 ARM，也支持 X86，RISC-V 的后端也有人在做。", "cooccur": ["ARM", "X86", "RISC-V"]}
+{"term": "Cranelift", "text": "我之前给 Cranelift 提过一个 PR，改的是它的内联缓存。", "cooccur": ["PR"]}
+{"term": "Cranelift", "text": "用 Cranelift 做 JIT 的话，你拿到的是一个可以直接执行的内存块。", "cooccur": ["JIT"]}
+{"term": "dynasm", "text": "Rust 里要处理汇编的话，有个叫 dynasm 的 crate 可以在运行时拼指令。", "cooccur": ["Rust", "crate"]}
+{"term": "dynasm", "text": "dynasm 是从 LuaJIT 那个 DynASM 移植过来的思路，用宏生成机器码。", "cooccur": ["LuaJIT"]}
+{"term": "dynasm", "text": "呃，我们的 JIT 原型就是用 dynasm 写的，后来才换成了 Cranelift。", "cooccur": ["JIT", "Cranelift"]}
+{"term": "dynasm", "text": "用 dynasm 的时候你得自己管理寄存器，没有编译器帮你分配。", "cooccur": []}
+{"term": "dynasm", "text": "dynasm 支持 X86 和 ARM64，RISC-V 目前还不支持。", "cooccur": ["X86", "ARM64", "RISC-V"]}
+{"term": "dynasm", "text": "就是说如果只是做个小的 JIT，dynasm 比引入 LLVM 轻量太多了。", "cooccur": ["JIT", "LLVM"]}
+{"term": "dynasm", "text": "我记得 dynasm 的作者也是 Rust 社区里比较早做 JIT 的人。", "cooccur": ["Rust", "JIT"]}
+{"term": "BTB", "spoken": "B T B", "text": "间接跳转会走 BTB 预测，Spectre v2 就是利用了这个分支目标缓存。", "cooccur": ["Spectre"]}
+{"term": "BTB", "spoken": "B T B", "text": "我们用 retpoline 把间接调用改掉，让它不经过 BTB。", "cooccur": ["retpoline"]}
+{"term": "BTB", "spoken": "B T B", "text": "呃，BTB 的容量是有限的，JIT 生成太多跳转的话预测率会掉。", "cooccur": ["JIT"]}
+{"term": "BTB", "spoken": "B T B", "text": "分支预测器和 BTB 是两个东西，一个猜方向，一个猜目标地址。", "cooccur": []}
+{"term": "BTB", "spoken": "B T B", "text": "就是说你阻止了对 BTB 的训练，攻击者就没法注入错误的预测目标了。", "cooccur": []}
+{"term": "BTB", "spoken": "B T B", "text": "在 ARM 上 BTB 的行为和 X86 不太一样，缓解方案也得分开做。", "cooccur": ["ARM", "X86"]}
+{"term": "PMP", "spoken": "P M P", "text": "RISC-V 的 PMP 可以给每段物理内存配权限，M 态来管。", "cooccur": ["RISC-V"]}
+{"term": "PMP", "spoken": "P M P", "text": "嵌入式上没有 MMU，就靠 PMP 来做隔离。", "cooccur": ["MMU"]}
+{"term": "PMP", "spoken": "P M P", "text": "呃，PMP 的表项数量很少，一般就十六个，所以要省着用。", "cooccur": []}
+{"term": "PMP", "spoken": "P M P", "text": "我们在 PMP 上面又加了一层，让 JIT 生成的代码只能在指定区域执行。", "cooccur": ["JIT"]}
+{"term": "PMP", "spoken": "P M P", "text": "就是说硬件给 PMP 这种扩展之后，沙箱的开销能降很多。", "cooccur": []}
+{"term": "PMP", "spoken": "P M P", "text": "你可以把 PMP 理解成一个粗粒度的内存保护单元。", "cooccur": []}
+{"term": "retpoline", "text": "Spectre v2 出来之后，编译器加了 retpoline 这个机制来替代间接跳转。", "cooccur": ["Spectre"]}
+{"term": "retpoline", "text": "retpoline 本质上是用 return 指令骗过分支预测器。", "cooccur": []}
+{"term": "retpoline", "text": "呃，我们的 JIT 也实现了 retpoline，间接调用都走这个 thunk。", "cooccur": ["JIT"]}
+{"term": "retpoline", "text": "开了 retpoline 之后性能会掉一点，大概百分之几吧。", "cooccur": []}
+{"term": "retpoline", "text": "就是说 Linux 内核默认是开 retpoline 的，除非你的 CPU 有硬件缓解。", "cooccur": ["Linux", "CPU"]}
+{"term": "retpoline", "text": "Clang 和 GCC 都支持 retpoline，加一个编译选项就行。", "cooccur": ["Clang", "GCC"]}
+{"term": "Wasmer", "text": "我是 Wasmer 的主要开发者之一，给它写过编译器后端和运行时。", "cooccur": []}
+{"term": "Wasmer", "text": "Wasmer 和 Wasmtime 是两个最主流的 WebAssembly 运行时，设计思路不太一样。", "cooccur": ["Wasmtime", "WebAssembly"]}
+{"term": "Wasmer", "text": "呃，Wasmer 支持三个后端，Singlepass、Cranelift 和 LLVM，各有取舍。", "cooccur": ["Singlepass", "Cranelift", "LLVM"]}
+{"term": "Wasmer", "text": "Wasmer 的 Singlepass 后端是我写的，一遍过，编译特别快。", "cooccur": ["Singlepass"]}
+{"term": "Wasmer", "text": "我们用 Wasmer 把 WebAssembly 跑在服务端，做插件系统。", "cooccur": ["WebAssembly"]}
+{"term": "Wasmer", "text": "就是说 Wasmer 这边对 trap 的处理是走信号的，SIGSEGV 捕获之后再恢复。", "cooccur": ["trap", "SIGSEGV"]}
+{"term": "Wasmer", "text": "你看 Wasmer 的 benchmark，它的 LLVM 后端和原生代码差不多。", "cooccur": ["benchmark", "LLVM"]}
+{"term": "Wasmer", "text": "还有一个 Kernel-Wasmer，是把 Wasmer 塞进 Linux 内核里跑的实验项目。", "cooccur": ["Linux"]}
+{"term": "Wasmer", "text": "Wasmer 有一个包管理器叫 WAPM，可以直接装 Wasm 模块。", "cooccur": ["WAPM", "Wasm"]}
+{"term": "Wasmtime", "spoken": "Wasm time", "text": "Wasmtime 是 Bytecode Alliance 的官方运行时，Fastly 和 Mozilla 都在用。", "cooccur": ["Bytecode Alliance", "Fastly", "Mozilla"]}
+{"term": "Wasmtime", "spoken": "Wasm time", "text": "呃，Wasmtime 背后的编译器就是 Cranelift。", "cooccur": ["Cranelift"]}
+{"term": "Wasmtime", "spoken": "Wasm time", "text": "我们对比了 Wasmtime 和 Wasmer，启动时间上 Wasmer 的 Singlepass 更快。", "cooccur": ["Wasmer", "Singlepass"]}
+{"term": "Wasmtime", "spoken": "Wasm time", "text": "Wasmtime 对组件模型的支持是最完整的。", "cooccur": []}
+{"term": "Wasmtime", "spoken": "Wasm time", "text": "就是说 Wasmtime 它也能嵌到 Rust 程序里，API 挺干净的。", "cooccur": ["Rust", "API"]}
+{"term": "Wasmtime", "spoken": "Wasm time", "text": "Wasmtime 处理 trap 的方式和 Wasmer 差不多，也是靠信号。", "cooccur": ["trap", "Wasmer"]}
+{"term": "QEMU", "text": "我写的 RISC-V 模拟器大概能到 QEMU 一半的速度。", "cooccur": ["RISC-V"]}
+{"term": "QEMU", "text": "QEMU 的 TCG 本身就是一个二进制翻译的 JIT。", "cooccur": ["TCG", "JIT"]}
+{"term": "QEMU", "text": "呃，我们在 QEMU 里跑内核调试，比在真机上方便多了。", "cooccur": []}
+{"term": "QEMU", "text": "QEMU 加 KVM 的话就不是模拟了，是直接用硬件虚拟化。", "cooccur": ["KVM"]}
+{"term": "QEMU", "text": "就是说 QEMU 或者 KVM 这样的东西，它们处理特权指令的方式完全不同。", "cooccur": ["KVM"]}
+{"term": "QEMU", "text": "你可以用 QEMU 的用户态模式直接跑 ARM64 的二进制。", "cooccur": ["ARM64"]}
+{"term": "QEMU", "text": "QEMU 支持的架构特别多，X86、ARM、RISC-V、MIPS 都有。", "cooccur": ["X86", "ARM", "RISC-V", "MIPS"]}
+{"term": "KVM", "spoken": "K V M", "text": "KVM 是 Linux 内核里的虚拟化模块，云厂商基本都用它。", "cooccur": ["Linux"]}
+{"term": "KVM", "spoken": "K V M", "text": "呃，KVM 配合 QEMU 用，QEMU 负责设备模拟，KVM 负责 CPU。", "cooccur": ["QEMU", "CPU"]}
+{"term": "KVM", "spoken": "K V M", "text": "Firecracker 就是基于 KVM 做的轻量虚拟机，用 Rust 写的。", "cooccur": ["Firecracker", "Rust"]}
+{"term": "KVM", "spoken": "K V M", "text": "就是说有了 KVM 之后，虚拟机的性能损耗能降到百分之几。", "cooccur": []}
+{"term": "KVM", "spoken": "K V M", "text": "KVM 在 ARM 上也能用，不过早期支持没有 X86 完善。", "cooccur": ["ARM", "X86"]}
+{"term": "KVM", "spoken": "K V M", "text": "你要是做沙箱，KVM 这条路比 WebAssembly 重，但隔离更强。", "cooccur": ["WebAssembly"]}
+{"term": "unwrap", "text": "Rust 里你 unwrap 一个 None 的 Option，它就直接 panic 了。", "cooccur": ["Rust", "None", "Option", "panic"]}
+{"term": "unwrap", "text": "生产代码里别到处 unwrap，用问号把错误传上去。", "cooccur": []}
+{"term": "unwrap", "text": "呃，unwrap 和 expect 的区别就是 expect 可以带一句错误信息。", "cooccur": ["expect"]}
+{"term": "unwrap", "text": "clippy 有个 lint 会提醒你不要在库代码里用 unwrap。", "cooccur": ["clippy", "lint"]}
+{"term": "unwrap", "text": "就是说 unwrap 本质上是把一个可能失败的值强行拆开。", "cooccur": []}
+{"term": "unwrap", "text": "我们把 unwrap 的调用全部替换成了 unwrap_or_default，程序稳定多了。", "cooccur": []}
+{"term": "unwrap", "text": "Option 的 unwrap 和 Result 的 unwrap 行为是一样的，都是失败就 panic。", "cooccur": ["Option", "Result", "panic"]}
+{"term": "Option", "text": "Rust 没有空指针，用 Option 来表示可能没有值的情况。", "cooccur": ["Rust"]}
+{"term": "Option", "text": "Option 要么是 Some，要么是 None，编译器会逼你两种都处理。", "cooccur": ["Some", "None"]}
+{"term": "Option", "text": "呃，一个 Option 的 Box 和一个裸指针占的内存是一样大的，这是空指针优化。", "cooccur": ["Box"]}
+{"term": "Option", "text": "你返回 Option 还是返回 Result，取决于失败算不算错误。", "cooccur": ["Result"]}
+{"term": "Option", "text": "就是说 Option 上面有一堆组合子，map、and_then、unwrap_or 这些。", "cooccur": ["map", "and_then"]}
+{"term": "Option", "text": "Java 里的 null 问题，在 Rust 里被 Option 从类型层面解决了。", "cooccur": ["Java", "null", "Rust"]}
+{"term": "Option", "text": "我们的接口里所有可选字段都是 Option，序列化的时候 None 会被跳过。", "cooccur": ["None"]}
+{"term": "trap", "text": "WebAssembly 里除零或者越界访问会触发 trap，运行时要把它捕获住。", "cooccur": ["WebAssembly"]}
+{"term": "trap", "text": "我们的做法是让 trap 变成一个信号，然后在信号处理函数里恢复。", "cooccur": []}
+{"term": "trap", "text": "呃，trap 的开销其实挺大的，所以热路径上要尽量避免。", "cooccur": []}
+{"term": "trap", "text": "就是说你把边界检查做成 trap，比每次显式判断要快，因为正常路径没有分支。", "cooccur": []}
+{"term": "trap", "text": "Wasmer 和 Wasmtime 处理 trap 的方式差不多，都是用 SIGSEGV。", "cooccur": ["Wasmer", "Wasmtime", "SIGSEGV"]}
+{"term": "trap", "text": "RISC-V 上 trap 会进到 M 态或者 S 态，看你的委托配置。", "cooccur": ["RISC-V"]}
+{"term": "trap", "text": "你如果搞成 trap 的话，它是异常中断，是不是性能反而更好？", "cooccur": []}
+{"term": "X86", "spoken": "X八六", "text": "我们的 JIT 先做了 X86 后端，ARM64 是后来补的。", "cooccur": ["JIT", "ARM64"]}
+{"term": "X86", "spoken": "X八六", "text": "Apple M1 加了一个 X86 内存序的开关，所以 Rosetta 翻译才那么快。", "cooccur": ["Apple", "M1", "Rosetta"]}
+{"term": "X86", "spoken": "X八六", "text": "呃，X86 是变长指令，解码比 RISC-V 麻烦很多。", "cooccur": ["RISC-V"]}
+{"term": "X86", "spoken": "X八六", "text": "你这个 Wasmer 是怎么兼容 X86 和 ARM 的？是不是两套后端？", "cooccur": ["Wasmer", "ARM"]}
+{"term": "X86", "spoken": "X八六", "text": "就是说 X86 的内存模型是 TSO，比 ARM 的弱内存模型好对付。", "cooccur": ["TSO", "ARM"]}
+{"term": "X86", "spoken": "X八六", "text": "从 RISC-V 翻译到 X86 的时候，寄存器不够用，得往栈上溢出。", "cooccur": ["RISC-V"]}
+{"term": "X86", "spoken": "X八六", "text": "QEMU 跑 X86 客户机在 ARM 宿主上，速度大概慢十倍。", "cooccur": ["QEMU", "ARM"]}
+{"term": "ARM64", "spoken": "ARM六十四", "text": "我们的 JIT 引擎是从 RISC-V 翻译到 ARM64 的。", "cooccur": ["JIT", "RISC-V"]}
+{"term": "ARM64", "spoken": "ARM六十四", "text": "呃，ARM64 有三十一个通用寄存器，比 X86 宽裕多了。", "cooccur": ["X86"]}
+{"term": "ARM64", "spoken": "ARM六十四", "text": "Apple 的 M1 就是 ARM64 架构，所以很多工具链要重新适配。", "cooccur": ["Apple", "M1"]}
+{"term": "ARM64", "spoken": "ARM六十四", "text": "就是说 ARM64 的指令是定长四字节，JIT 生成代码的时候好算偏移。", "cooccur": ["JIT"]}
+{"term": "ARM64", "spoken": "ARM六十四", "text": "Cranelift 的 ARM64 后端是后来才成熟的，早期只有 X86。", "cooccur": ["Cranelift", "X86"]}
+{"term": "ARM64", "spoken": "ARM六十四", "text": "云厂商现在都在推 ARM64 实例，便宜，功耗也低。", "cooccur": []}
+{"term": "AArch64", "spoken": "A arch六十四", "text": "AArch64 和 ARM64 其实是一个东西，一个是官方叫法，一个是 Linux 的叫法。", "cooccur": ["ARM64", "Linux"]}
+{"term": "AArch64", "spoken": "A arch六十四", "text": "呃，Rust 的 AArch64 目标是一级支持，macOS 和 Linux 都有。", "cooccur": ["Rust", "macOS", "Linux"]}
+{"term": "AArch64", "spoken": "A arch六十四", "text": "就是说 AArch64 的 SVE 指令集，向量长度是可变的，编译器挺难处理。", "cooccur": ["SVE"]}
+{"term": "AArch64", "spoken": "A arch六十四", "text": "我们交叉编译到 AArch64 的时候，链接器得换成 lld。", "cooccur": ["lld"]}
+{"term": "AArch64", "spoken": "A arch六十四", "text": "LLVM 对 AArch64 的支持很完善，毕竟苹果在推。", "cooccur": ["LLVM"]}
+{"term": "Safari", "text": "JavaScriptCore 就是苹果 Safari 的 JavaScript 引擎，它的 JIT 分好几层。", "cooccur": ["JavaScriptCore", "JavaScript", "JIT"]}
+{"term": "Safari", "text": "呃，Safari 对 WebAssembly 的支持比 Chrome 晚了一点，但现在也齐了。", "cooccur": ["WebAssembly", "Chrome"]}
+{"term": "Safari", "text": "我们在 Safari 上测的时候发现，它的 Wasm 启动速度比 V8 慢一些。", "cooccur": ["Wasm", "V8"]}
+{"term": "Safari", "text": "就是说 Safari、Chrome、Firefox 三家的 JIT 引擎思路都不一样。", "cooccur": ["Chrome", "Firefox", "JIT"]}
+{"term": "Safari", "text": "苹果的 Safari 在 iOS 上是唯一的浏览器内核，别的浏览器也得用它。", "cooccur": ["iOS"]}
+{"term": "Safari", "text": "Safari 的 JIT 有个 FTL 层，后端用的是 B3，不是 LLVM 了。", "cooccur": ["JIT", "FTL", "B3", "LLVM"]}
+{"term": "Spectre", "text": "Spectre v2 是利用分支预测器做的攻击，JIT 引擎特别容易中招。", "cooccur": ["JIT"]}
+{"term": "Spectre", "text": "呃，针对 Spectre 的缓解，我们采用了 retpoline 机制。", "cooccur": ["retpoline"]}
+{"term": "Spectre", "text": "Spectre 出来之后，V8 把高精度的计时器给关了。", "cooccur": ["V8"]}
+{"term": "Spectre", "text": "就是说我们不仅消除了 Spectre v2 的可能性，而且性能也没掉多少。", "cooccur": []}
+{"term": "Spectre", "text": "Spectre 和 Meltdown 是同一年爆出来的，但是原理不一样。", "cooccur": ["Meltdown"]}
+{"term": "Spectre", "text": "Linux 内核的 eBPF JIT 里也发现过 Spectre 类型的问题。", "cooccur": ["Linux", "eBPF", "JIT"]}
+{"term": "Spectre", "text": "在 JIT 场景下防 Spectre，就是要保证间接跳转不经过共享的预测器。", "cooccur": ["JIT"]}
+{"term": "SeaORM", "spoken": "Sea O R M", "text": "社区里的 SeaORM 走的是 Active Record 加 Query Builder 的路线。", "cooccur": ["Active Record", "Query Builder"]}
+{"term": "SeaORM", "spoken": "Sea O R M", "text": "呃，SeaORM 和 Diesel 是 Rust 里两个最常用的 ORM。", "cooccur": ["Diesel", "Rust", "ORM"]}
+{"term": "SeaORM", "spoken": "Sea O R M", "text": "我们对比过 SeaORM，它实际上比我们的 Zino ORM 要复杂不少。", "cooccur": ["Zino", "ORM"]}
+{"term": "SeaORM", "spoken": "Sea O R M", "text": "就是说 SeaORM 是异步的，底层用的 sqlx，所以和 tokio 配合得很好。", "cooccur": ["sqlx", "tokio"]}
+{"term": "SeaORM", "spoken": "Sea O R M", "text": "SeaORM 的实体是用宏生成的，改表结构之后得重新生成。", "cooccur": []}
+{"term": "SeaORM", "spoken": "Sea O R M", "text": "你如果要迁移，SeaORM 自带一个 migration 工具。", "cooccur": ["migration"]}
+{"term": "Zino", "text": "我今天讲的是我们为 Zino 开发框架构建的高生产力 ORM。", "cooccur": ["ORM"]}
+{"term": "Zino", "text": "Zino 是一个规范驱动的强观点框架，很多东西是预置好的。", "cooccur": []}
+{"term": "Zino", "text": "呃，Zino 的 ORM 会自动帮你生成 OpenAPI 的规范文档。", "cooccur": ["ORM", "OpenAPI"]}
+{"term": "Zino", "text": "就是说 Zino 它的目标是让 Rust 写后端也能有脚本语言的开发效率。", "cooccur": ["Rust"]}
+{"term": "Zino", "text": "Zino 底层可以接 axum 也可以接 actix，看你喜欢哪个。", "cooccur": ["axum", "actix"]}
+{"term": "Zino", "text": "我们在 Zino 里引入了一个 Primary Key 的 trait 来处理主键。", "cooccur": ["Primary Key", "trait"]}
+{"term": "Zino", "text": "Zino 的 ORM 用 trait 做零成本抽象，不会有运行时的反射开销。", "cooccur": ["ORM", "trait"]}
+{"term": "crossbeam", "text": "我们做的无锁链表，性能和 crossbeam 是同一量级的，甚至更快。", "cooccur": []}
+{"term": "crossbeam", "text": "crossbeam 的 channel 比标准库的 mpsc 快，而且是多生产者多消费者。", "cooccur": ["channel", "mpsc"]}
+{"term": "crossbeam", "text": "呃，crossbeam 里的 epoch 机制是用来做内存回收的，和 RCU 思路类似。", "cooccur": ["epoch", "RCU"]}
+{"term": "crossbeam", "text": "就是说 crossbeam 的 scoped thread 可以借用栈上的数据，这是标准库早期做不到的。", "cooccur": ["scoped thread"]}
+{"term": "crossbeam", "text": "你要是写并发数据结构，先看看 crossbeam 有没有现成的。", "cooccur": []}
+{"term": "crossbeam", "text": "crossbeam 的 deque 是工作窃取用的，tokio 的调度器里也借鉴了。", "cooccur": ["deque", "tokio"]}
+{"term": "RcuCell", "spoken": "R C U Cell", "text": "我今天介绍的第一个东西是 RcuCell，它解决的是并发访问的可变性和内存回收。", "cooccur": []}
+{"term": "RcuCell", "spoken": "R C U Cell", "text": "RcuCell 内部维护了 strong count 和 weak count，和 Arc 的概念类似。", "cooccur": ["Arc"]}
+{"term": "RcuCell", "spoken": "R C U Cell", "text": "呃，RcuCell 的好处就是读的时候完全不用加锁。", "cooccur": []}
+{"term": "RcuCell", "spoken": "R C U Cell", "text": "就是说有 Arc 就有 Arc Weak，那 RcuCell 对应的就是 RcuWeak。", "cooccur": ["Arc", "RcuWeak"]}
+{"term": "RcuCell", "spoken": "R C U Cell", "text": "我们的链表节点里，next 指针就是一个 RcuCell。", "cooccur": ["next"]}
+{"term": "RcuCell", "spoken": "R C U Cell", "text": "RcuCell 比较成熟了，已经在生产环境里用了一段时间。", "cooccur": []}
+{"term": "RcuCell", "spoken": "R C U Cell", "text": "GitHub 上有 RcuCell 和 RcuList 两个仓库，都是我维护的。", "cooccur": ["GitHub", "RcuList"]}
+{"term": "TechEmpower", "spoken": "Tech Empower", "text": "如果大家关心 TechEmpower 那个 benchmark，第一名有个 May 框架是我做的。", "cooccur": ["benchmark", "May"]}
+{"term": "TechEmpower", "spoken": "Tech Empower", "text": "呃，TechEmpower 的排名每一轮都会变，但是 Rust 框架一直在前面。", "cooccur": ["Rust"]}
+{"term": "TechEmpower", "spoken": "Tech Empower", "text": "就是说 TechEmpower 测的是 Web 框架的吞吐，JSON、数据库查询这几项。", "cooccur": ["Web", "JSON"]}
+{"term": "TechEmpower", "spoken": "Tech Empower", "text": "我们的框架在 TechEmpower 上拿过第一，主要靠的是有栈协程。", "cooccur": []}
+{"term": "TechEmpower", "spoken": "Tech Empower", "text": "TechEmpower 的测试环境是固定的硬件，所以结果有可比性。", "cooccur": []}
+{"term": "MongoDB", "spoken": "Mongo D B", "text": "我们的 ORM 设计借鉴了 MongoDB 和 GraphQL 的思路，引入了 Query Builder。", "cooccur": ["ORM", "GraphQL", "Query Builder"]}
+{"term": "MongoDB", "spoken": "Mongo D B", "text": "呃，MongoDB 是文档数据库，schema 比较灵活。", "cooccur": ["schema"]}
+{"term": "MongoDB", "spoken": "Mongo D B", "text": "Rust 的 MongoDB 驱动是官方维护的，异步的，用起来还行。", "cooccur": ["Rust"]}
+{"term": "MongoDB", "spoken": "Mongo D B", "text": "就是说 MongoDB 的聚合管道，和 SQL 的思路完全不一样。", "cooccur": ["SQL"]}
+{"term": "MongoDB", "spoken": "Mongo D B", "text": "我们把日志存在 MongoDB 里，业务数据还是 PostgreSQL。", "cooccur": ["PostgreSQL"]}
+{"term": "MongoDB", "spoken": "Mongo D B", "text": "MongoDB 的查询语法是 JSON 风格的，Mutation 也是。", "cooccur": ["JSON", "Mutation"]}
+{"term": "May-rs", "spoken": "May R S", "text": "TechEmpower 第一名有一个 May-rs，那个就是我做的。", "cooccur": ["TechEmpower"]}
+{"term": "May-rs", "spoken": "May R S", "text": "呃，May-rs 是 Rust 的有栈协程库，和 tokio 的无栈协程是两条路。", "cooccur": ["Rust", "tokio"]}
+{"term": "May-rs", "spoken": "May R S", "text": "就是说 May-rs 里面你写同步代码，底层自动切换协程。", "cooccur": []}
+{"term": "May-rs", "spoken": "May R S", "text": "May-rs 的调度器是工作窃取的，每个线程一个队列。", "cooccur": []}
+{"term": "May-rs", "spoken": "May R S", "text": "我是 May-rs 的作者，也是 Rust 有栈协程这块比较早做的人。", "cooccur": ["Rust"]}
+{"term": "async", "text": "Rust 的 async 是无栈协程，编译器把状态机给你生成好。", "cooccur": ["Rust"]}
+{"term": "async", "text": "呃，async 函数返回的是一个 Future，你不 await 它是不会跑的。", "cooccur": ["Future", "await"]}
+{"term": "async", "text": "就是说 async 和 await 这套语法，背后得有一个运行时比如 tokio。", "cooccur": ["await", "tokio"]}
+{"term": "async", "text": "我们把整个服务改成 async 之后，并发连接数上去了，内存反而下来了。", "cooccur": []}
+{"term": "async", "text": "async trait 以前得用宏，现在编译器原生支持了。", "cooccur": ["trait"]}
+{"term": "async", "text": "有栈协程和 async 各有优劣，May-rs 走的是有栈那条路。", "cooccur": ["May-rs"]}
+{"term": "trait", "text": "Rust 的 trait 有点像接口，但是可以给已有类型实现。", "cooccur": ["Rust"]}
+{"term": "trait", "text": "我们引入了一个 Primary Key 的 trait，但复合主键在零成本抽象下还是有困难。", "cooccur": ["Primary Key"]}
+{"term": "trait", "text": "呃，一个 trait 上可能有几十个方法，所以我们推荐优先加方法而不是加 trait。", "cooccur": []}
+{"term": "trait", "text": "就是说 trait 对象是动态分发，泛型是静态分发，性能差别在这。", "cooccur": []}
+{"term": "trait", "text": "trait 的默认方法可以减少很多重复代码。", "cooccur": []}
+{"term": "trait", "text": "每个 trait 上我们都写了文档，不然用户不知道该实现哪个。", "cooccur": []}
+{"term": "trait", "text": "标准库里的迭代器就是一个 trait，上面挂了上百个方法。", "cooccur": []}
+{"term": "clippy", "text": "clippy 是 Rust 的 lint 工具，能查出很多不地道的写法。", "cooccur": ["Rust", "lint"]}
+{"term": "clippy", "text": "呃，我们 CI 里开了 clippy，有警告就不让合并。", "cooccur": ["CI"]}
+{"term": "clippy", "text": "就是说 clippy 的某些 lint 比较激进，可以单独关掉。", "cooccur": ["lint"]}
+{"term": "clippy", "text": "clippy 会提醒你不要在库里随便 unwrap。", "cooccur": ["unwrap"]}
+{"term": "clippy", "text": "你跑一下 cargo clippy，它会给你一堆建议。", "cooccur": ["cargo"]}
+{"term": "no_std", "spoken": "no std", "text": "嵌入式上我们用 no_std，不依赖标准库，只用 core。", "cooccur": ["core"]}
+{"term": "no_std", "spoken": "no std", "text": "呃，no_std 环境下没有堆分配，除非你自己接一个 allocator。", "cooccur": ["allocator"]}
+{"term": "no_std", "spoken": "no std", "text": "就是说一个库要支持 no_std，它的依赖也得都支持才行。", "cooccur": []}
+{"term": "no_std", "spoken": "no std", "text": "我写的那个微内核是 no_std 的，参考了 seL4 的设计。", "cooccur": ["seL4"]}
+{"term": "no_std", "spoken": "no std", "text": "no_std 加 alloc 这个组合，是写内核和固件最常见的配置。", "cooccur": ["alloc"]}
+{"term": "borrow checker", "text": "Rust 的 borrow checker 是编译器里检查引用生命周期的那部分。", "cooccur": ["Rust"]}
+{"term": "borrow checker", "text": "呃，新手一开始都在和 borrow checker 打架，过一阵就习惯了。", "cooccur": []}
+{"term": "borrow checker", "text": "就是说 borrow checker 保证了同一时间要么一个可变引用，要么多个不可变引用。", "cooccur": []}
+{"term": "borrow checker", "text": "链表这种结构在 borrow checker 面前特别难写，所以才有那么多教程。", "cooccur": []}
+{"term": "borrow checker", "text": "Polonius 是下一代的 borrow checker，能接受更多合法的程序。", "cooccur": ["Polonius"]}
+{"term": "lifetime", "text": "Rust 里的 lifetime 标注就是告诉编译器这个引用能活多久。", "cooccur": ["Rust"]}
+{"term": "lifetime", "text": "呃，大部分情况下 lifetime 是可以省略的，编译器能推出来。", "cooccur": []}
+{"term": "lifetime", "text": "就是说 static 这个 lifetime 表示整个程序运行期间都有效。", "cooccur": ["static"]}
+{"term": "lifetime", "text": "结构体里放引用就得写 lifetime 参数，这是新手最容易卡住的地方。", "cooccur": []}
+{"term": "lifetime", "text": "lifetime 不会影响生成的机器码，纯粹是编译期的检查。", "cooccur": []}
+{"term": "unsafe", "text": "写并发数据结构基本躲不开 unsafe，关键是把不安全的部分包好。", "cooccur": []}
+{"term": "unsafe", "text": "呃，unsafe 块里编译器不帮你检查裸指针，所以要自己保证正确。", "cooccur": []}
+{"term": "unsafe", "text": "就是说一个库里 unsafe 越少越好，审计起来也容易。", "cooccur": []}
+{"term": "unsafe", "text": "我们的 RcuCell 内部有 unsafe，但是对外的接口是安全的。", "cooccur": ["RcuCell"]}
+{"term": "unsafe", "text": "和 C 交互的 FFI 都是 unsafe 的，这个没办法。", "cooccur": ["FFI"]}
+{"term": "unsafe", "text": "Miri 可以检查 unsafe 代码里的未定义行为。", "cooccur": ["Miri"]}
+{"term": "V8", "spoken": "V八", "text": "V8 就是 Google 的 JavaScript 引擎，Chrome 和 Node 都在用。", "cooccur": ["Google", "JavaScript", "Chrome", "Node"]}
+{"term": "V8", "spoken": "V八", "text": "呃，V8 的 JIT 有好几层，Ignition、Sparkplug、TurboFan。", "cooccur": ["JIT", "TurboFan"]}
+{"term": "V8", "spoken": "V八", "text": "就是说 V8 的内联缓存是 JIT 引擎里最经典的设计之一。", "cooccur": ["JIT"]}
+{"term": "V8", "spoken": "V八", "text": "Spectre 出来之后 V8 做了很多缓解，性能掉了一些。", "cooccur": ["Spectre"]}
+{"term": "V8", "spoken": "V八", "text": "V8 对 WebAssembly 的支持是最早的，Liftoff 是它的一遍编译器。", "cooccur": ["WebAssembly", "Liftoff"]}
+{"term": "V8", "spoken": "V八", "text": "JavaScriptCore 和 V8 的思路不一样，一个用 B3，一个用 TurboFan。", "cooccur": ["JavaScriptCore", "B3", "TurboFan"]}
+{"term": "M1", "spoken": "M一", "text": "Apple M1 加入了 X86 内存序的硬件开关，Rosetta 靠这个提速。", "cooccur": ["Apple", "X86", "Rosetta"]}
+{"term": "M1", "spoken": "M一", "text": "呃，M1 是 ARM64 架构，所以 Rust 工具链要装 aarch64 的版本。", "cooccur": ["ARM64", "Rust"]}
+{"term": "M1", "spoken": "M一", "text": "就是说 M1 的统一内存让 GPU 和 CPU 共享数据不用拷贝。", "cooccur": ["GPU", "CPU"]}
+{"term": "M1", "spoken": "M一", "text": "我们在 M1 上跑 JIT 要注意 W 异或 X 的限制，代码页不能同时可写可执行。", "cooccur": ["JIT"]}
+{"term": "M1", "spoken": "M一", "text": "M1 之后苹果又出了 M2、M3，架构大同小异。", "cooccur": ["M2", "M3"]}
+{"term": "rustc", "spoken": "rust C", "text": "rustc 是 Rust 的编译器，cargo 只是在它外面包了一层。", "cooccur": ["Rust", "cargo"]}
+{"term": "rustc", "spoken": "rust C", "text": "呃，rustc 的后端默认是 LLVM，Cranelift 后端还在实验阶段。", "cooccur": ["LLVM", "Cranelift"]}
+{"term": "rustc", "spoken": "rust C", "text": "就是说 rustc 的错误提示比其他语言的编译器清晰很多。", "cooccur": []}
+{"term": "rustc", "spoken": "rust C", "text": "我们给 rustc 提过一个 PR，改的是 MIR 那一层的优化。", "cooccur": ["PR", "MIR"]}
+{"term": "rustc", "spoken": "rust C", "text": "rustc 编译大项目确实慢，增量编译能缓解一点。", "cooccur": []}
+{"term": "rustc", "spoken": "rust C", "text": "你可以用 rustc 的 nightly 版本试新特性。", "cooccur": ["nightly"]}
+{"term": "JavaScriptCore", "text": "JavaScriptCore 是苹果 Safari 的引擎，它的 JIT 分四层。", "cooccur": ["Safari", "JIT"]}
+{"term": "JavaScriptCore", "text": "呃，JavaScriptCore 的最高层叫 FTL，后端是 B3。", "cooccur": ["FTL", "B3"]}
+{"term": "JavaScriptCore", "text": "就是说 JavaScriptCore 和 V8 都是分层 JIT，先解释，热了再编译。", "cooccur": ["V8", "JIT"]}
+{"term": "JavaScriptCore", "text": "Bun 这个运行时用的就是 JavaScriptCore，不是 V8。", "cooccur": ["Bun", "V8"]}
+{"term": "LuaJIT", "text": "LuaJIT 是 JIT 引擎里的经典，一个人写的，性能到现在都很能打。", "cooccur": ["JIT"]}
+{"term": "LuaJIT", "text": "呃，LuaJIT 用的是 trace JIT，和 V8 的方法 JIT 不一样。", "cooccur": ["JIT", "V8"]}
+{"term": "LuaJIT", "text": "就是说 dynasm 的思路就是从 LuaJIT 那边借过来的。", "cooccur": ["dynasm"]}
+{"term": "LuaJIT", "text": "OpenResty 底层跑的就是 LuaJIT，所以 Nginx 里能写 Lua。", "cooccur": ["OpenResty", "Nginx", "Lua"]}
+{"term": "Singlepass", "text": "Wasmer 的 Singlepass 后端一遍过，编译速度最快，适合需要快速启动的场景。", "cooccur": ["Wasmer"]}
+{"term": "Singlepass", "text": "呃，Singlepass 生成的代码质量不如 Cranelift，但是编译时间短很多。", "cooccur": ["Cranelift"]}
+{"term": "Singlepass", "text": "就是说 Singlepass 是我写的，当时的目标就是区块链那种要确定性的场景。", "cooccur": []}
+{"term": "Singlepass", "text": "Singlepass、Cranelift、LLVM，Wasmer 这三个后端你可以按需选。", "cooccur": ["Cranelift", "LLVM", "Wasmer"]}
+{"term": "Bytecode Alliance", "text": "Bytecode Alliance 是推 WebAssembly 标准的组织，Wasmtime 和 Cranelift 都在它下面。", "cooccur": ["WebAssembly", "Wasmtime", "Cranelift"]}
+{"term": "Bytecode Alliance", "text": "呃，Mozilla、Fastly、Intel 都是 Bytecode Alliance 的成员。", "cooccur": ["Mozilla", "Fastly", "Intel"]}
+{"term": "Bytecode Alliance", "text": "就是说 WASI 这个标准也是 Bytecode Alliance 在推。", "cooccur": ["WASI"]}
+{"term": "Rosetta", "text": "Rosetta 是苹果的二进制翻译器，把 X86 的程序翻译到 ARM64 上跑。", "cooccur": ["X86", "ARM64"]}
+{"term": "Rosetta", "text": "呃，Rosetta 之所以快，是因为 M1 硬件上加了 X86 的内存序模式。", "cooccur": ["M1", "X86"]}
+{"term": "Rosetta", "text": "就是说 Rosetta 本质上也是一种 JIT，只不过是提前翻译加缓存。", "cooccur": ["JIT"]}
+{"term": "Rosetta", "text": "我们的软件在 Rosetta 下跑没问题，但原生 ARM64 版本快百分之三十。", "cooccur": ["ARM64"]}
+{"term": "Firecracker", "text": "Firecracker 是 AWS 开源的微虚拟机，用 Rust 写的，基于 KVM。", "cooccur": ["AWS", "Rust", "KVM"]}
+{"term": "Firecracker", "text": "呃，Firecracker 的启动时间在一百毫秒左右，比传统虚拟机快太多。", "cooccur": []}
+{"term": "Firecracker", "text": "就是说 Lambda 底下跑的就是 Firecracker。", "cooccur": ["Lambda"]}
+{"term": "Firecracker", "text": "Firecracker 只模拟很少几个设备，所以攻击面很小。", "cooccur": []}
+{"term": "Diesel", "text": "Diesel 是 Rust 里最老牌的 ORM，同步的，类型检查做得很严。", "cooccur": ["Rust", "ORM"]}
+{"term": "Diesel", "text": "呃，Diesel 和 SeaORM 的区别主要是同步和异步。", "cooccur": ["SeaORM"]}
+{"term": "Diesel", "text": "就是说 Diesel 的查询是在编译期检查的，写错了编译不过。", "cooccur": []}
+{"term": "Diesel", "text": "我们从 Diesel 迁到了 sqlx，主要是想要异步。", "cooccur": ["sqlx"]}
+{"term": "sqlx", "text": "sqlx 不是 ORM，它是一个异步的 SQL 库，SQL 你自己写。", "cooccur": ["ORM", "SQL"]}
+{"term": "sqlx", "text": "呃，sqlx 可以在编译期连数据库检查你的 SQL 对不对。", "cooccur": ["SQL"]}
+{"term": "sqlx", "text": "就是说 SeaORM 底层用的就是 sqlx。", "cooccur": ["SeaORM"]}
+{"term": "sqlx", "text": "sqlx 支持 PostgreSQL、MySQL 和 SQLite，接口是统一的。", "cooccur": ["PostgreSQL", "MySQL", "SQLite"]}
