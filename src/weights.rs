@@ -165,10 +165,13 @@ impl Checkpoint {
         };
         let head_rows = if head16.is_some() { Some(crate::fastk::MetalKernel::new("dsv41_head_rows", &["x", "w"], &["logits"], include_str!("kernels/head_rows.metal"), "")?) } else { None };
         let head_nax = if head16.is_some() { Some(crate::ends::head_nax_kernel()?) } else { None };
+        let head_nax_sk = if head16.is_some() { Some(crate::ends::head_nax_sk_kernel()?) } else { None };
         Ok(crate::ends::Ends {
             head16,
             head_rows,
             head_nax,
+            head_nax_sk,
+            head_fp8: std::sync::OnceLock::new(),
             vocab_lo: 0,
             vocab_shards: 1,
             embed: self.tensor("language_model.embed.weight")?,

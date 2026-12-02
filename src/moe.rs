@@ -100,7 +100,12 @@ impl Packed {
     }
 
     fn project_dec_nax(&self, x: &Array) -> Result<Array, Exception> {
-        use mlx_rs::{ops::indexing::IndexOp, Dtype};
+        self.project_dec_nax_dtype(x, mlx_rs::Dtype::Bfloat16)
+    }
+
+    /// Split-K RM-bucketed MXFP8 NAX projection (`dec_wo_b_nax.metal`) with configurable output dtype (`Bfloat16` or `Float32`).
+    pub fn project_dec_nax_dtype(&self, x: &Array, out_dt: mlx_rs::Dtype) -> Result<Array, Exception> {
+        use mlx_rs::ops::indexing::IndexOp;
         let rows = x.shape()[0];
         if rows > 16 {
             let tiles = (rows + 15) / 16;
@@ -108,7 +113,7 @@ impl Packed {
             let mut lo = 0;
             for t in 0..tiles {
                 let nr = rows / tiles + i32::from(t < rows % tiles);
-                parts.push(self.project_dec_nax(&x.index((lo..lo + nr, ..)))?);
+                parts.push(self.project_dec_nax_dtype(&x.index((lo..lo + nr, ..)), out_dt)?);
                 lo += nr;
             }
             return mlx_rs::ops::concatenate_axis(&parts, 0);
@@ -116,7 +121,15 @@ impl Packed {
         let x_c = x.contiguous()?;
         let n = self.weight.shape()[0];
         let k = x_c.shape()[1];
-        let sk = if k % 256 == 0 { 4 } else if k % 128 == 0 { 2 } else { 1 };
+        let sk = if k % 256 == 0 {
+            4
+        } else if k % 192 == 0 {
+            3
+        } else if k % 128 == 0 {
+            2
+        } else {
+            1
+        };
         let tiles = n / 32;
         WO_B_NAX_KERNEL.with(|cell| {
             let kern = cell.get_or_init(|| {
@@ -131,18 +144,18 @@ impl Packed {
             });
             match kern {
                 Ok(kernel) => {
-                        let rm = if rows <= 8 { 8 } else { 16 };
-                        let out = kernel.apply(
-                            &[&x_c, &self.weight, &self.scales],
-                            &crate::fastk::Launch {
-                                outputs: &[(&[rows, n], Dtype::Bfloat16)],
-                                grid: [tiles * sk * 32, 1, 1],
-                                threadgroup: [sk * 32, 1, 1],
-                                ints: &[("RM", rm), ("K", k), ("N", n), ("SK", sk)],
-                                dtypes: &[],
-                                bools: &[],
-                            },
-                        )?;
+                    let rm = if rows <= 8 { 8 } else { 16 };
+                    let out = kernel.apply(
+                        &[&x_c, &self.weight, &self.scales],
+                        &crate::fastk::Launch {
+                            outputs: &[(&[rows, n], out_dt)],
+                            grid: [tiles * sk * 32, 1, 1],
+                            threadgroup: [sk * 32, 1, 1],
+                            ints: &[("RM", rm), ("K", k), ("N", n), ("SK", sk)],
+                            dtypes: &[("OT", out_dt)],
+                            bools: &[],
+                        },
+                    )?;
                     Ok(out[0].clone())
                 }
                 Err(e) => Err(Exception::custom(e.clone())),

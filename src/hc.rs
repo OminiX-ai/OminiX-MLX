@@ -98,6 +98,23 @@ impl HyperConnection {
 /// `hc_split`, MIT, `src/kernels/hc_split.metal`) instead of about ninety stock ops: the projection of the stream is
 /// computed as in [`HyperConnection::mixes`], the launch does the rest. The same arithmetic in the same order, with
 /// Metal's `exp` where MLX's sigmoid and softmax are: the weights agree to float32 rounding.
+/// Single-pass FFN `hc_stage_v2` (`hc_stage_v2` switch, `DSV41_HC_STAGE_V2=0|1`, default 0):
+/// expands (x, y) ONCE per row and reads `fn_rows` (1.97 MB) ONCE across all R <= 16 rows via Split-K SK=8.
+pub static HC_STAGE_V2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn hc_stage_v2() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match HC_STAGE_V2.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_HC_STAGE_V2").map(|v| v != "0").unwrap_or(false);
+            HC_STAGE_V2.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
 pub struct FusedMixes {
     kernel: crate::fastk::MetalKernel,
     /// mlx-serve's wide prompt stages (`prompt/hc_fuse.zig`, kernels copied unchanged): `hc_mix_norm.metal` (the mixes
@@ -111,6 +128,8 @@ pub struct FusedMixes {
     /// `hc_stage_load_expand.metal`, `hc_stage_tail.metal`, copied unchanged and joined as the server joins them): the
     /// sublayer output written back into the stream, the next sublayer's collapse rms-normed and its mixes, one launch.
     stage_x: crate::fastk::MetalKernel,
+    stage_expand_rms: crate::fastk::MetalKernel,
+    stage_fn_sk: crate::fastk::MetalKernel,
     /// `hc_in.metal` and `hc_split2.metal`: the whole input stage of a sublayer in two launches around MLX's
     /// projection of the stream (`input_stage`).
     input: crate::fastk::MetalKernel,
@@ -144,6 +163,20 @@ impl FusedMixes {
                 &["x", "y", "spost", "scomb", "cpre", "w", "fn", "scale", "base", "eps"],
                 &["h_out", "z", "x1"],
                 concat!(include_str!("kernels/hc_stage_head.metal"), include_str!("kernels/hc_stage_load_expand.metal"), include_str!("kernels/hc_stage_tail.metal")),
+                "",
+            )?,
+            stage_expand_rms: crate::fastk::MetalKernel::new(
+                "dsv41_hc_expand_rms",
+                &["x", "y", "spost", "scomb", "cpre", "w", "eps"],
+                &["h_out", "x1", "inv_rms_x"],
+                include_str!("kernels/hc_expand_rms.metal"),
+                "",
+            )?,
+            stage_fn_sk: crate::fastk::MetalKernel::new(
+                "dsv41_hc_fn_sk",
+                &["x1", "inv_rms_x", "fn", "scale", "base"],
+                &["z"],
+                include_str!("kernels/hc_fn_sk.metal"),
                 "",
             )?,
             wide_mix_norm: crate::fastk::MetalKernel::new("dsv41_hc_mix_norm", &["x", "fn", "scale", "base", "eps", "cpre", "w", "w2"], &["z", "h_out", "h2"], include_str!("kernels/hc_mix_norm.metal"), "")?,
@@ -241,6 +274,42 @@ impl FusedMixes {
         let (rows, n, dim) = (shape[0], shape[1], shape[2]);
         let mix = (2 + n) * n;
         let tg = WIDE_TG;
+        if hc_stage_v2() && (2..=16).contains(&rows) && x.dtype() == Dtype::Bfloat16 && (n * dim) % (8 * 256) == 0 {
+            let yt = y.as_dtype(x.dtype())?;
+            let cpre32 = cpre.as_dtype(Dtype::Float32)?;
+            let mut st = self.stage_expand_rms.apply(
+                &[x, &yt, post, comb, &cpre32, weight, &self.eps],
+                &crate::fastk::Launch {
+                    outputs: &[(&[rows, dim], x.dtype()), (&[rows, n, dim], x.dtype()), (&[rows], Dtype::Float32)],
+                    grid: [tg, rows, 1],
+                    threadgroup: [tg, 1, 1],
+                    ints: &[("TG", tg), ("HC", n), ("ND", (dim + tg - 1) / tg)],
+                    dtypes: &[("T", x.dtype())],
+                    bools: &[],
+                },
+            )?;
+            let inv_rms_x = st.pop().expect("inv_rms_x");
+            let x1 = st.pop().expect("x1");
+            let h = st.pop().expect("h_out");
+            let rm = if rows <= 8 { 8 } else { 16 };
+            let sk = 8;
+            let z = self.stage_fn_sk.apply(
+                &[&x1, &inv_rms_x, &self.fn_rows, &self.scale, &self.base],
+                &crate::fastk::Launch {
+                    outputs: &[(&[rows, mix], Dtype::Float32)],
+                    grid: [mix * sk * 32, 1, 1],
+                    threadgroup: [sk * 32, 1, 1],
+                    ints: &[("HC", n), ("RM", rm), ("SK", sk)],
+                    dtypes: &[],
+                    bools: &[],
+                },
+            )?;
+            if crate::moe::ablate2("split") {
+                let ones = |sh: &[i32]| -> Result<Array, Exception> { Ok(Array::ones::<f32>(sh)?.multiply(Array::from_f32(0.25))?) };
+                return Ok((x1, h, Mixes { pre: ones(&[rows, n])?, post: ones(&[rows, n])?, comb: ones(&[rows, n, n])? }));
+            }
+            return Ok((x1, h, self.split_only(&z[0])?));
+        }
         let mut out = self.stage_x.apply(
             &[x, &y.as_dtype(x.dtype())?, post, comb, &cpre.as_dtype(Dtype::Float32)?, weight, &self.fn_rows, &self.scale, &self.base, &self.eps],
             &crate::fastk::Launch {
@@ -595,4 +664,60 @@ pub fn hc_post_ops(y: &Array, residual: &Array, post: &Array, comb: &Array) -> R
     let written = post.expand_dims(-1)?.multiply(y.expand_dims(-2)?)?;
     let remixed = comb.swap_axes(-1, -2)?.matmul(residual.as_dtype(Dtype::Float32)?)?;
     written.add(remixed)?.as_dtype(y.dtype())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hc_stage_v2_matches_baseline() {
+        let (n, dim) = (4i32, 512i32);
+        let mix = (2 + n) * n;
+        let mut s = 0x1122_3344_5566_7788u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let rf = |len: usize, next: &mut dyn FnMut() -> u64| -> Vec<f32> {
+            (0..len).map(|_| ((next() % 2001) as f32 / 1000.0) - 1.0).collect()
+        };
+        let hc = HyperConnection {
+            n,
+            fn_t: Array::from_slice(&rf((n * dim * mix) as usize, &mut next), &[n * dim, mix]).as_dtype(Dtype::Bfloat16).unwrap(),
+            scale: Array::from_slice(&[0.01f32, 0.01, 0.01], &[3]),
+            base: Array::from_slice(&rf(mix as usize, &mut next), &[mix]),
+            norm_eps: 1e-6,
+            hc_eps: 1e-6,
+            sinkhorn_iters: 20,
+        };
+        let fm = FusedMixes::new(&hc).unwrap();
+        let w = Array::from_slice(&vec![1.0f32; dim as usize], &[dim]).as_dtype(Dtype::Bfloat16).unwrap();
+        for rows in [2i32, 4, 8, 9, 16] {
+            let x = Array::from_slice(&rf((rows * n * dim) as usize, &mut next), &[rows, n, dim]).as_dtype(Dtype::Bfloat16).unwrap();
+            let y = Array::from_slice(&rf((rows * dim) as usize, &mut next), &[rows, dim]).as_dtype(Dtype::Bfloat16).unwrap();
+            let post = Array::from_slice(&rf((rows * n) as usize, &mut next), &[rows, n]);
+            let comb = Array::from_slice(&rf((rows * n * n) as usize, &mut next), &[rows, n, n]);
+            let cpre = Array::from_slice(&rf((rows * n) as usize, &mut next), &[rows, n]);
+
+            HC_STAGE_V2.store(0, std::sync::atomic::Ordering::Relaxed);
+            let (x0, h0, m0) = fm.stage_x(&y, &x, &post, &comb, &cpre, &w).unwrap();
+            HC_STAGE_V2.store(1, std::sync::atomic::Ordering::Relaxed);
+            let (x1, h1, m1) = fm.stage_x(&y, &x, &post, &comb, &cpre, &w).unwrap();
+            HC_STAGE_V2.store(0, std::sync::atomic::Ordering::Relaxed);
+
+            let chk = |name: &str, a: &Array, b: &Array, tol: f32| {
+                let d = a.as_dtype(Dtype::Float32).unwrap().subtract(&b.as_dtype(Dtype::Float32).unwrap()).unwrap().abs().unwrap().max(None).unwrap();
+                d.eval().unwrap();
+                assert!(d.item::<f32>() <= tol, "hc_stage_v2 rows={rows} {name} max_err={}", d.item::<f32>());
+            };
+            chk("x1", &x0, &x1, 0.0);
+            chk("h_out", &h0, &h1, 1e-4);
+            chk("pre", &m0.pre, &m1.pre, 1e-5);
+            chk("post", &m0.post, &m1.post, 1e-5);
+            chk("comb", &m0.comb, &m1.comb, 1e-5);
+        }
+    }
 }

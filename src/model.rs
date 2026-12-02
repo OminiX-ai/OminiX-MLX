@@ -1065,6 +1065,46 @@ pub struct Batch {
     pub stage_rings: Vec<Array>,
 }
 
+/// Use Split-K NAX (`dec_wo_b_nax`) for DSpark `main_proj` (81.1 MB) and stage `wkv` (`main_proj_nax` switch,
+/// `DSV41_MAIN_PROJ_NAX=0|1`, default 0).
+pub static MAIN_PROJ_NAX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn main_proj_nax() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match MAIN_PROJ_NAX.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_MAIN_PROJ_NAX").map(|v| v != "0").unwrap_or(false);
+            MAIN_PROJ_NAX.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
+/// Minimum rows per prompt group for GPU/TB5 `all_sum` overlap (`prompt_groups_min` switch,
+/// `DSV41_PROMPT_GROUPS_MIN`, default 2048; setting 512 enables 2-group overlap on 1K-4K cached turns).
+pub static PROMPT_GROUPS_MIN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub fn prompt_groups_min() -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    match PROMPT_GROUPS_MIN.load(Relaxed) {
+        0 => {
+            let v = std::env::var("DSV41_PROMPT_GROUPS_MIN").ok().and_then(|s| s.parse::<i32>().ok()).unwrap_or(2048).clamp(256, 8192);
+            PROMPT_GROUPS_MIN.store(v, Relaxed);
+            v as usize
+        }
+        v => v.clamp(256, 8192) as usize,
+    }
+}
+
+/// `Batch::commit_main_many` & `commit_main` & `commit_prepare_at` helper:
+/// runs `ds.main_proj` once (using NAX `project_dec` when `main_proj_nax()` is on) + `main_norm`.
+fn dspark_main_hidden(ds: &Dspark, rows: &Array) -> Result<Array, Exception> {
+    let proj = if main_proj_nax() { ds.main_proj.project_dec(rows)? } else { ds.main_proj.project(rows)? };
+    crate::hc::rms_norm(&proj, &ds.main_norm, 1e-20)
+}
+
 impl Batch {
     pub fn new(model: &RankModel, slots: i32) -> Result<Self, Exception> {
         let mut layers = Vec::with_capacity(model.blocks.len());
@@ -1105,25 +1145,52 @@ impl Batch {
     pub fn commit_main_many(&mut self, model: &RankModel, items: &[(i32, i32, Array)]) -> Result<(), Exception> {
         use mlx_rs::ops::indexing::IndexOp;
         let Some(ds) = &model.dspark else { return Ok(()) };
-        if items.is_empty() {
+        if items.is_empty() || ds.stages.is_empty() {
             return Ok(());
         }
+        // Hoist `ds.main_proj` (81.1 MB) out of the 3-stage loop: compute once for the widest stage window.
+        let max_win = ds.stages.iter().map(|st| st.attn.window).max().unwrap_or(0);
+        let mut all_rows = Vec::with_capacity(items.len());
+        let mut item_spans: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(items.len()); // (slot, first_pos, off, keep)
+        let mut off = 0i32;
+        for (slot, pos0, mh) in items {
+            let n = mh.shape()[0];
+            let keep = n.min(max_win);
+            let (r, first) = if keep < n { (mh.index((n - keep.., ..)), pos0 + n - keep) } else { (mh.clone(), *pos0) };
+            all_rows.push(r);
+            item_spans.push((*slot, first, off, keep));
+            off += keep;
+        }
+        let joined = if all_rows.len() == 1 { all_rows.pop().expect("one") } else { mlx_rs::ops::concatenate_axis(&all_rows, 0)? };
+        let x_all = dspark_main_hidden(ds, &joined)?;
+        let same_win = ds.stages.iter().all(|st| st.attn.window == max_win);
         for (si, st) in ds.stages.iter().enumerate() {
             let cap = st.attn.window + 16;
-            let (mut rows, mut positions, mut at) = (Vec::new(), Vec::new(), Vec::new());
-            for (slot, pos0, mh) in items {
-                let n = mh.shape()[0];
-                let keep = n.min(st.attn.window);
-                let (r, first) = if keep < n { (mh.index((n - keep.., ..)), pos0 + n - keep) } else { (mh.clone(), *pos0) };
-                rows.push(r);
-                for p in first..first + keep {
-                    positions.push(p);
-                    at.push(slot * cap + p % cap);
+            let (x_st, positions, at) = if same_win {
+                let mut positions = Vec::with_capacity(off as usize);
+                let mut at = Vec::with_capacity(off as usize);
+                for &(slot, first, _, keep) in &item_spans {
+                    for p in first..first + keep {
+                        positions.push(p);
+                        at.push(slot * cap + p % cap);
+                    }
                 }
-            }
-            let rows = if rows.len() == 1 { rows.pop().expect("one") } else { mlx_rs::ops::concatenate_axis(&rows, 0)? };
-            let x = crate::hc::rms_norm(&ds.main_proj.project(&rows)?, &ds.main_norm, 1e-20)?;
-            let kv = st.attn.kv_rows(&x, &positions)?;
+                (x_all.clone(), positions, at)
+            } else {
+                let (mut parts, mut positions, mut at) = (Vec::new(), Vec::new(), Vec::new());
+                for &(slot, first, base, keep) in &item_spans {
+                    let k = keep.min(st.attn.window);
+                    let f = first + (keep - k);
+                    parts.push(x_all.index((base + (keep - k)..base + keep, ..)));
+                    for p in f..f + k {
+                        positions.push(p);
+                        at.push(slot * cap + p % cap);
+                    }
+                }
+                let xs = if parts.len() == 1 { parts.pop().expect("one") } else { mlx_rs::ops::concatenate_axis(&parts, 0)? };
+                (xs, positions, at)
+            };
+            let kv = st.attn.kv_rows(&x_st, &positions)?;
             self.stage_rings[si] = crate::ffi::scatter_rows(&self.stage_rings[si], &at, &kv.as_dtype(mlx_rs::Dtype::Bfloat16)?)?;
         }
         Ok(())
@@ -1141,7 +1208,7 @@ impl Batch {
     /// `commit_prepare` for rows at their own positions (a group round's flat rows, slot after slot).
     pub fn commit_prepare_at(&self, model: &RankModel, positions: &[i32], mh: &Array) -> Result<Vec<Array>, Exception> {
         let Some(ds) = &model.dspark else { return Ok(Vec::new()) };
-        let x = crate::hc::rms_norm(&ds.main_proj.project(mh)?, &ds.main_norm, 1e-20)?;
+        let x = dspark_main_hidden(ds, mh)?;
         ds.stages.iter().map(|st| st.attn.kv_rows(&x, positions)?.as_dtype(mlx_rs::Dtype::Bfloat16)).collect()
     }
 
@@ -1186,12 +1253,22 @@ impl Batch {
     pub fn commit_main(&mut self, model: &RankModel, slot: i32, pos0: i32, mh: &Array) -> Result<(), Exception> {
         use mlx_rs::ops::indexing::IndexOp;
         let Some(ds) = &model.dspark else { return Ok(()) };
+        if ds.stages.is_empty() {
+            return Ok(());
+        }
         let n = mh.shape()[0];
+        let max_win = ds.stages.iter().map(|st| st.attn.window).max().unwrap_or(0);
+        let keep_all = n.min(max_win);
+        let (rows_all, first_all) = if keep_all < n { (mh.index((n - keep_all.., ..)), pos0 + n - keep_all) } else { (mh.clone(), pos0) };
+        let x_all = dspark_main_hidden(ds, &rows_all)?;
         for (si, st) in ds.stages.iter().enumerate() {
             let cap = st.attn.window + 16;
-            let keep = n.min(st.attn.window);
-            let (rows, first) = if keep < n { (mh.index((n - keep.., ..)), pos0 + n - keep) } else { (mh.clone(), pos0) };
-            let x = crate::hc::rms_norm(&ds.main_proj.project(&rows)?, &ds.main_norm, 1e-20)?;
+            let keep = keep_all.min(st.attn.window);
+            let (x, first) = if keep < keep_all {
+                (x_all.index((keep_all - keep.., ..)), first_all + (keep_all - keep))
+            } else {
+                (x_all.clone(), first_all)
+            };
             let positions: Vec<i32> = (first..first + keep).collect();
             let kv = st.attn.kv_rows(&x, &positions)?;
             let at: Vec<i32> = positions.iter().map(|&p| slot * cap + p % cap).collect();
@@ -1455,7 +1532,8 @@ fn prompt_groups(rows: usize, in_group: bool) -> usize {
         }
         None => 1,
     };
-    n.clamp(1, 4).min(rows / 2048).max(1)
+    let min_g = prompt_groups_min();
+    n.clamp(1, 4).min(rows / min_g).max(1)
 }
 
 fn split_groups(h: &Array, pre: &Array, shared: &Shared, n: usize) -> Result<Vec<PromptGroup>, Exception> {
@@ -1866,15 +1944,18 @@ impl RankModel {
         let ids: Vec<i32> = lasts.iter().flat_map(|&t| std::iter::once(t).chain(std::iter::repeat(ds.noise).take((b - 1) as usize))).collect();
         let (h0, pre0) = self.ends.begin(&ids)?;
         crate::quant::set_fast(true);
+        crate::in_proj::set_group_scope(true);
         let run = || -> Result<(Array, Array), Exception> {
             let (mut h, mut pre) = (h0.clone(), pre0.clone());
             for (si, st) in ds.stages.iter().enumerate() {
                 let cap = st.attn.window + 16;
                 (h, pre) = st.forward_drafts(&ds.fused[si], &h, &pre, &batch.stage_rings[si], slots, cap, pos, group)?;
+                mlx_rs::transforms::async_eval([&h, &pre])?;
             }
             Ok((h, pre))
         };
         let step = run();
+        crate::in_proj::set_group_scope(false);
         crate::quant::set_fast(false);
         let (h, pre) = step?;
         let hout = crate::hc::hc_pre(&h, &pre)?;
@@ -1883,10 +1964,16 @@ impl RankModel {
         let per = (16 / b).max(1);
         let mut parts = Vec::new();
         let mut k0 = 0;
+        let use_fp8_draft = spec_ratio() && crate::ends::draft_head_fp8();
         while k0 < n {
             let k1 = (k0 + per).min(n);
             let (r0, r1) = (k0 * b, k1 * b);
-            parts.push(self.ends.logits_from_collapsed(&hout.index((r0..r1, ..)), &ds.norm)?);
+            let sub = hout.index((r0..r1, ..));
+            parts.push(if use_fp8_draft {
+                self.ends.logits_from_collapsed_draft(&sub, &ds.norm)?
+            } else {
+                self.ends.logits_from_collapsed(&sub, &ds.norm)?
+            });
             k0 = k1;
         }
         let mut logits = if parts.len() == 1 { parts.pop().expect("one") } else { mlx_rs::ops::concatenate_axis(&parts, 0)? };
@@ -3472,6 +3559,7 @@ impl RankModel {
                 }
                 let f = &self.fused[layer];
                 crate::quant::set_fast(true);
+                crate::in_proj::set_group_scope(n_s >= 2);
                 let tracing = BATCH_TRACE.with(|t| t.borrow().is_some());
                 TRACE_SUB.with(|s| s.set(tracing && layer == 0));
                 if tracing && layer == 0 {
@@ -3485,6 +3573,7 @@ impl RankModel {
                         b.forward_stacked_rows(f, &h, &pre, &pos_rows, &sess, &mut batch.layers[layer], &mut sts, &mut shared, group)
                     }
                 };
+                crate::in_proj::set_group_scope(false);
                 crate::quant::set_fast(false);
                 TRACE_SUB.with(|s| s.set(false));
                 (h, pre) = step?;

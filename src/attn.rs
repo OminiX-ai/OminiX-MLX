@@ -1640,7 +1640,8 @@ impl WindowAttention {
     pub fn kv_rows(&self, x: &Array, positions: &[i32]) -> Result<Array, Exception> {
         let (n, d) = (x.shape()[0], self.head_dim);
         let (cos, sin) = self.rope.table(positions.iter().copied());
-        let kv = rms_norm(&self.wkv.project(x)?, &self.kv_norm, self.norm_eps)?.reshape(&[n, 1, d])?;
+        let kv_p = if crate::model::main_proj_nax() { self.wkv.project_dec(x)? } else { self.wkv.project(x)? };
+        let kv = rms_norm(&kv_p, &self.kv_norm, self.norm_eps)?.reshape(&[n, 1, d])?;
         quantize_activation(&self.rope.apply(&kv, &cos, &sin, false)?.reshape(&[n, d])?)
     }
 

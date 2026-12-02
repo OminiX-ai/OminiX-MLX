@@ -23,12 +23,56 @@ pub fn head_nax_mode() -> u8 {
     }
 }
 
+/// Split-K (SK=4, NSG=1, RM=8|16) NAX `lm_head` (`head_sk` switch, `DSV41_HEAD_SK=0|1`, default 0):
+/// launches E/32 = 1,010 TGs x 4 SGs (no 253%80 wave tail, skips xp1 for RM<=8, zero per-R PSO compiles).
+pub static HEAD_SK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn head_sk() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match HEAD_SK.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_HEAD_SK").map(|v| v != "0").unwrap_or(false);
+            HEAD_SK.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
+/// Draft-only MXFP8 quantized `lm_head` (`draft_head_fp8` switch, `DSV41_DRAFT_HEAD_FP8=0|1`, default 0):
+/// halves draft head DRAM reads (331 MB -> 171 MB/rank) via Split-K NAX with 0% target distribution impact under spec_ratio=1.
+pub static DRAFT_HEAD_FP8: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn draft_head_fp8() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match DRAFT_HEAD_FP8.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_DRAFT_HEAD_FP8").map(|v| v != "0").unwrap_or(false);
+            DRAFT_HEAD_FP8.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
 pub fn head_nax_kernel() -> Result<crate::fastk::MetalKernel, Exception> {
     crate::fastk::MetalKernel::new(
         "dsv41_head_rows_nax",
         &["x", "w"],
         &["logits"],
         include_str!("kernels/head_rows_nax.metal"),
+        include_str!("kernels/mpp_tensor_ops.metal"),
+    )
+}
+
+pub fn head_nax_sk_kernel() -> Result<crate::fastk::MetalKernel, Exception> {
+    crate::fastk::MetalKernel::new(
+        "dsv41_head_rows_nax_sk",
+        &["x", "w"],
+        &["logits"],
+        include_str!("kernels/head_rows_nax_sk.metal"),
         include_str!("kernels/mpp_tensor_ops.metal"),
     )
 }
@@ -48,6 +92,10 @@ pub struct Ends {
     pub head_rows: Option<crate::fastk::MetalKernel>,
     /// Single-pass NAX launch for 2 to 16 rows (`kernels/head_rows_nax.metal`): no 2-pass tiling above 10 rows.
     pub head_nax: Option<crate::fastk::MetalKernel>,
+    /// Split-K RM-bucketed NAX launch (`kernels/head_rows_nax_sk.metal`).
+    pub head_nax_sk: Option<crate::fastk::MetalKernel>,
+    /// Lazily quantized draft-only MXFP8 copy of `head16` (171 MB/rank; created on first `draft_head_fp8=1` call).
+    pub head_fp8: std::sync::OnceLock<Option<crate::moe::Packed>>,
     /// Where `head16` holds a share of the vocabulary (`shard_head`): its first row and the ranks that share it
     /// (1: the whole head). Decode-width logits are then this share's columns only.
     pub vocab_lo: i32,
@@ -119,7 +167,28 @@ impl Ends {
 
     /// Single-pass NAX multi-row head launch over normed bf16 rows `hidden` [2..=16, D] and `w` [E, D] bf16 -> [R, E] f32.
     pub fn logits_with_nax(&self, hidden: &Array, w: &Array) -> Result<Array, Exception> {
-        let (rows, vocab, nsg) = (hidden.shape()[0], w.shape()[0], 4);
+        let (rows, vocab, dim) = (hidden.shape()[0], w.shape()[0], w.shape()[1]);
+        if head_sk() && dim % 256 == 0 {
+            if let Some(ksk) = &self.head_nax_sk {
+                let sk = 4;
+                let rm = if rows <= 8 { 8 } else { 16 };
+                let tiles = vocab / 32;
+                let hc = hidden.contiguous()?;
+                let out = ksk.apply(
+                    &[&hc, w],
+                    &crate::fastk::Launch {
+                        outputs: &[(&[rows, vocab], Dtype::Float32)],
+                        grid: [tiles * sk * 32, 1, 1],
+                        threadgroup: [sk * 32, 1, 1],
+                        ints: &[("RM", rm), ("SK", sk)],
+                        dtypes: &[],
+                        bools: &[],
+                    },
+                )?;
+                return Ok(out[0].clone());
+            }
+        }
+        let nsg = 4;
         let kn = self.head_nax.as_ref().ok_or_else(|| Exception::custom("no NAX head launch"))?;
         let tiles = (vocab + nsg * 32 - 1) / (nsg * 32);
         let out = kn.apply(
@@ -134,6 +203,32 @@ impl Ends {
             },
         )?;
         Ok(out[0].clone())
+    }
+
+    /// Draft-only head projection: uses lazily quantized MXFP8 `head_fp8` via Split-K NAX when `draft_head_fp8=1`
+    /// and `rows >= 4` (halving 331 -> 171 MB read; 0% target distribution error under `spec_ratio=1`), else bf16.
+    pub fn logits_from_collapsed_draft(&self, collapsed: &Array, norm: &Array) -> Result<Array, Exception> {
+        if draft_head_fp8() && collapsed.shape()[0] >= 4 && collapsed.shape()[0] <= 16 {
+            if let Some((_, w)) = &self.head16 {
+                let vocab = w.shape()[0];
+                let dim = w.shape()[1];
+                if vocab % 32 == 0 && dim % 256 == 0 {
+                    let packed = self.head_fp8.get_or_init(|| {
+                        crate::ffi::quantize_mxfp8(w).ok().and_then(|(qw, qs)| {
+                            let _ = mlx_rs::transforms::eval([&qw, &qs]);
+                            Some(crate::moe::Packed { weight: qw, scales: qs, group_size: 32, bits: 8, mode: "mxfp8" })
+                        })
+                    });
+                    if let Some(p) = packed {
+                        let hidden = rms_norm(collapsed, norm, self.norm_eps)?;
+                        if hidden.dtype() == Dtype::Bfloat16 {
+                            return p.project_dec_nax_dtype(&hidden, Dtype::Float32);
+                        }
+                    }
+                }
+            }
+        }
+        self.logits_from_collapsed(collapsed, norm)
     }
 
     pub fn logits_with(&self, h: &Array, pre: &Array, norm: &Array) -> Result<Array, Exception> {
@@ -226,6 +321,8 @@ mod tests {
             head16: None,
             head_rows: Some(k_rows),
             head_nax: Some(k_nax),
+            head_nax_sk: Some(head_nax_sk_kernel().unwrap()),
+            head_fp8: std::sync::OnceLock::new(),
             vocab_lo: 0,
             vocab_shards: 1,
             norm_eps: 1e-6,
@@ -236,14 +333,20 @@ mod tests {
             let x = Array::from_slice(&x_f32, &[rows, dim]).as_dtype(Dtype::Bfloat16).unwrap();
             x.eval().unwrap();
             let r_scalar = ends.logits_with_rows(&x, &w).unwrap();
+            HEAD_SK.store(0, std::sync::atomic::Ordering::Relaxed);
             let r_nax = ends.logits_with_nax(&x, &w).unwrap();
-            r_scalar.eval().unwrap();
-            r_nax.eval().unwrap();
+            HEAD_SK.store(1, std::sync::atomic::Ordering::Relaxed);
+            let r_sk = ends.logits_with_nax(&x, &w).unwrap();
+            HEAD_SK.store(0, std::sync::atomic::Ordering::Relaxed);
+            mlx_rs::transforms::eval([&r_scalar, &r_nax, &r_sk]).unwrap();
             let a = r_scalar.as_slice::<f32>();
             let b = r_nax.as_slice::<f32>();
+            let c = r_sk.as_slice::<f32>();
             let max_err = a.iter().zip(b).map(|(u, v)| (u - v).abs()).fold(0.0f32, f32::max);
+            let max_err_sk = a.iter().zip(c).map(|(u, v)| (u - v).abs()).fold(0.0f32, f32::max);
             let max_mag = a.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
             assert!(max_err / max_mag < 1e-5, "head_rows_nax rows={rows}: rel err {:.3e} (max {max_err:.3e})", max_err / max_mag);
+            assert!(max_err_sk / max_mag < 1e-5, "head_rows_nax_sk rows={rows}: rel err {:.3e} (max {max_err_sk:.3e})", max_err_sk / max_mag);
         }
     }
 }

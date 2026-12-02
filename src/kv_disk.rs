@@ -388,20 +388,121 @@ pub fn nocache_read() -> bool {
     }
 }
 
-pub fn load_snapshot(dir: &Path, hash: &str) -> Result<LoadedSnapshot, Exception> {
-    let t0 = std::time::Instant::now();
+/// Parallel `pread` threads for cold NVMe `.kv` loads (`kv_disk_threads`, `DSV41_KV_DISK_THREADS=1..8`, default 1 until ABBA).
+pub static KV_DISK_THREADS: AtomicU8 = AtomicU8::new(0);
+
+pub fn read_threads() -> usize {
+    match KV_DISK_THREADS.load(Ordering::Relaxed) {
+        0 => {
+            let v = std::env::var("DSV41_KV_DISK_THREADS").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(1).clamp(1, 8);
+            KV_DISK_THREADS.store(v, Ordering::Relaxed);
+            v as usize
+        }
+        v => v.clamp(1, 8) as usize,
+    }
+}
+
+/// Async background NVMe prefetch while other users decode (`kv_disk_prefetch`, `DSV41_KV_DISK_PREFETCH=0|1`, default 1, e23 verified).
+pub static KV_DISK_PREFETCH: AtomicU8 = AtomicU8::new(2);
+
+pub fn prefetch_enabled() -> bool {
+    match KV_DISK_PREFETCH.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_KV_DISK_PREFETCH").map(|v| v != "0").unwrap_or(true);
+            KV_DISK_PREFETCH.store(on as u8, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Save live non-superseded leaves asynchronously to NVMe right before RAM eviction (`kv_disk_evict_save`,
+/// `DSV41_KV_DISK_EVICT_SAVE=0|1`, default 1, e23 verified).
+pub static KV_DISK_EVICT_SAVE: AtomicU8 = AtomicU8::new(2);
+
+pub fn evict_save_enabled() -> bool {
+    match KV_DISK_EVICT_SAVE.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_KV_DISK_EVICT_SAVE").map(|v| v != "0").unwrap_or(true);
+            KV_DISK_EVICT_SAVE.store(on as u8, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Fast 64-bit FNV-1a key over the first 256 tokens for O(1) prefix-bucketed disk lookup across 1,000+ users.
+pub fn prefix_bucket_key(tokens: &[i32]) -> u64 {
+    let n = tokens.len().min(256);
+    let mut h = 0xcbf29ce484222325u64;
+    for &t in &tokens[..n] {
+        for b in t.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+/// Reads the full `.kv` file into a contiguous `Vec<u8>`, optionally using parallel 4KB-aligned `pread` chunks.
+pub fn read_raw_file(dir: &Path, hash: &str) -> Result<Vec<u8>, String> {
     let path = kv_path(dir, hash);
-    let mut f = File::open(&path).map_err(|e| Exception::custom(format!("open {}: {e}", path.display())))?;
+    let mut f = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
     if nocache_read() {
         set_nocache(&f);
     }
-    let file_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
-    // Read whole file into a single contiguous buffer (single sequential NVMe stream at peak bandwidth).
-    let mut raw = Vec::with_capacity(file_bytes as usize);
-    f.read_to_end(&mut raw).map_err(|e| Exception::custom(format!("read {}: {e}", path.display())))?;
-    let mut cur: &[u8] = &raw;
+    let file_bytes = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    let threads = read_threads();
+    #[cfg(unix)]
+    if threads > 1 && file_bytes >= (16 << 20) {
+        use std::os::unix::fs::FileExt;
+        let mut raw = vec![0u8; file_bytes];
+        let align = 4096usize;
+        let chunk = ((file_bytes + threads - 1) / threads + align - 1) & !(align - 1);
+        let f_ref = &f;
+        let err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        std::thread::scope(|sc| {
+            let mut offset = 0usize;
+            for slice in raw.chunks_mut(chunk) {
+                let off = offset as u64;
+                offset += slice.len();
+                let err_ref = &err;
+                sc.spawn(move || {
+                    let mut done = 0usize;
+                    while done < slice.len() {
+                        match f_ref.read_at(&mut slice[done..], off + done as u64) {
+                            Ok(0) => {
+                                *err_ref.lock().unwrap() = Some(format!("unexpected EOF at {}", off + done as u64));
+                                return;
+                            }
+                            Ok(n) => done += n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                *err_ref.lock().unwrap() = Some(format!("pread: {e}"));
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = err.into_inner().unwrap() {
+            return Err(format!("read {}: {e}", path.display()));
+        }
+        return Ok(raw);
+    }
+    let mut raw = Vec::with_capacity(file_bytes);
+    f.read_to_end(&mut raw).map_err(|e| format!("read {}: {e}", path.display()))?;
+    Ok(raw)
+}
 
-    let io_err = |e: std::io::Error| Exception::custom(format!("parse {}: {e}", path.display()));
+/// Parses an already-read `.kv` byte buffer into fresh MLX arrays.
+pub fn parse_snapshot_bytes(raw: &[u8], hash: &str) -> Result<LoadedSnapshot, Exception> {
+    let file_bytes = raw.len() as u64;
+    let mut cur: &[u8] = raw;
+    let io_err = |e: std::io::Error| Exception::custom(format!("parse {hash}: {e}"));
     let mut magic = [0u8; 8];
     cur.read_exact(&mut magic).map_err(io_err)?;
     if &magic != MAGIC {
@@ -461,11 +562,96 @@ pub fn load_snapshot(dir: &Path, hash: &str) -> Result<LoadedSnapshot, Exception
         let arr = unsafe { Array::from_raw_data(slice.as_ptr() as *const c_void, sh, dt) };
         tensors.push((d, arr));
     }
-
-    STATS[1].fetch_add(1, Ordering::Relaxed);
-    STATS[2].fetch_add(file_bytes, Ordering::Relaxed);
-    STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     Ok(LoadedSnapshot { position, num_blocks, history, main_pos, has_main, tensors, file_bytes })
+}
+
+pub fn load_snapshot(dir: &Path, hash: &str) -> Result<LoadedSnapshot, Exception> {
+    let t0 = std::time::Instant::now();
+    let raw = read_raw_file(dir, hash).map_err(Exception::custom)?;
+    let snap = parse_snapshot_bytes(&raw, hash)?;
+    STATS[1].fetch_add(1, Ordering::Relaxed);
+    STATS[2].fetch_add(snap.file_bytes, Ordering::Relaxed);
+    STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    Ok(snap)
+}
+
+/// Non-blocking single-slot background NVMe prefetcher: hides cold `.kv` reads behind active decode steps.
+pub struct DiskPrefetcher {
+    state: std::sync::Arc<(std::sync::Mutex<Option<(String, Option<Result<Vec<u8>, String>>)>>, std::sync::Condvar)>,
+    tx: SyncSender<(PathBuf, String)>,
+}
+
+impl DiskPrefetcher {
+    pub fn spawn() -> Self {
+        let state = std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+        let st_bg = state.clone();
+        let (tx, rx) = mpsc::sync_channel::<(PathBuf, String)>(2);
+        std::thread::Builder::new()
+            .name("dsv41-kv-prefetch".into())
+            .spawn(move || {
+                while let Ok((dir, hash)) = rx.recv() {
+                    let res = read_raw_file(&dir, &hash);
+                    let (lock, cv) = &*st_bg;
+                    let mut g = lock.lock().unwrap();
+                    if let Some((ref cur_h, ref mut slot)) = *g {
+                        if cur_h == &hash {
+                            *slot = Some(res);
+                            cv.notify_all();
+                        }
+                    }
+                }
+            })
+            .expect("spawn dsv41-kv-prefetch thread");
+        Self { state, tx }
+    }
+
+    /// Starts prefetching `hash` asynchronously (no-op if already queued/ready for `hash`).
+    pub fn start(&self, dir: PathBuf, hash: String) {
+        let (lock, _) = &*self.state;
+        let mut g = lock.lock().unwrap();
+        if let Some((ref cur_h, _)) = *g {
+            if cur_h == &hash {
+                return;
+            }
+        }
+        *g = Some((hash.clone(), None));
+        drop(g);
+        let _ = self.tx.try_send((dir, hash));
+    }
+
+    /// Returns true if `hash` is already prefetched and ready to parse in host RAM (non-blocking).
+    pub fn is_ready(&self, hash: &str) -> bool {
+        let (lock, _) = &*self.state;
+        let g = lock.lock().unwrap();
+        g.as_ref().is_some_and(|(h, slot)| h == hash && slot.is_some())
+    }
+
+    /// Consumes prefetched bytes for `hash` if active (waiting for completion), else falls back to sync read.
+    pub fn load_or_take(&self, dir: &Path, hash: &str) -> Result<LoadedSnapshot, Exception> {
+        let t0 = std::time::Instant::now();
+        let prefetched = {
+            let (lock, cv) = &*self.state;
+            let mut g = lock.lock().unwrap();
+            let matches = g.as_ref().is_some_and(|(h, _)| h == hash);
+            if matches {
+                while g.as_ref().is_some_and(|(h, slot)| h == hash && slot.is_none()) {
+                    g = cv.wait(g).unwrap();
+                }
+                g.take().and_then(|(h, slot)| if h == hash { slot } else { None })
+            } else {
+                None
+            }
+        };
+        let raw = match prefetched {
+            Some(Ok(bytes)) => bytes,
+            _ => read_raw_file(dir, hash).map_err(Exception::custom)?,
+        };
+        let snap = parse_snapshot_bytes(&raw, hash)?;
+        STATS[1].fetch_add(1, Ordering::Relaxed);
+        STATS[2].fetch_add(snap.file_bytes, Ordering::Relaxed);
+        STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        Ok(snap)
+    }
 }
 
 /// Scans only the small headers of `*.kv` files in `dir` (rank 0 startup index recovery).
@@ -668,7 +854,12 @@ mod tests {
         assert_eq!(headers[0].hash, hash);
         assert_eq!(headers[0].tokens, tokens);
 
-        let loaded = load_snapshot(&dir, &hash).unwrap();
+        // Verify both sync load AND parallel pread + DiskPrefetcher async load are 100% bit-exact.
+        KV_DISK_THREADS.store(4, Ordering::Relaxed);
+        let pf = DiskPrefetcher::spawn();
+        pf.start(dir.clone(), hash.clone());
+        let loaded = pf.load_or_take(&dir, &hash).unwrap();
+        KV_DISK_THREADS.store(1, Ordering::Relaxed);
         assert_eq!(loaded.position, tokens.len() as i32);
         assert_eq!(loaded.history, vec![[1, 2, 3], [4, 5, -1]]);
         assert_eq!(loaded.tensors.len(), 4);

@@ -63,6 +63,8 @@ pub enum Op {
     SaveDisk { entry: u64, hash: String },
     /// Load local NVMe snapshot `hash` into RAM cache slot `entry` iff every rank holds the valid file.
     LoadDisk { entry: u64, hash: String },
+    /// Begin non-blocking background NVMe read of snapshot `hash` into host RAM while active sessions decode.
+    PrefetchDisk { hash: String },
     /// The shapes a server meets compiled before it serves (prompt widths with and without row groups, the drafter's
     /// verify widths, batched steps of every width).
     Warm,
@@ -95,6 +97,7 @@ impl Op {
             Op::Evict { entry } => json!({"op": "evict", "entry": entry}),
             Op::SaveDisk { entry, hash } => json!({"op": "save_disk", "entry": entry, "hash": hash}),
             Op::LoadDisk { entry, hash } => json!({"op": "load_disk", "entry": entry, "hash": hash}),
+            Op::PrefetchDisk { hash } => json!({"op": "prefetch_disk", "hash": hash}),
             Op::Warm => json!({"op": "warm"}),
             Op::Set { name, value } => json!({"op": "set", "name": name, "value": value}),
             Op::Quit => json!({"op": "quit"}),
@@ -159,6 +162,9 @@ impl Op {
                 entry: v["entry"].as_u64().ok_or("entry")?,
                 hash: v["hash"].as_str().ok_or("hash")?.to_string(),
             },
+            "prefetch_disk" => Op::PrefetchDisk {
+                hash: v["hash"].as_str().ok_or("hash")?.to_string(),
+            },
             "warm" => Op::Warm,
             "set" => Op::Set { name: v["name"].as_str().ok_or("name")?.to_string(), value: v["value"].as_i64().ok_or("value")? },
             "quit" => Op::Quit,
@@ -203,6 +209,8 @@ pub struct Engine<'m> {
     pub last_verified: Vec<usize>,
     /// Lazy background L2 NVMe KV writer (`kv_disk.rs`).
     disk_writer: Option<crate::kv_disk::DiskWriter>,
+    /// Lazy background L2 NVMe KV prefetcher (`kv_disk.rs`) for zero-stall async restores.
+    disk_prefetcher: Option<crate::kv_disk::DiskPrefetcher>,
 }
 
 /// Whether several sessions decoding together take DSpark group rounds (`RankModel::dspark_group_round`: one stage
@@ -280,11 +288,23 @@ pub fn set_switch(name: &str, value: i64) -> bool {
         "ratio_fused" => crate::model::RATIO_FUSED.store(value.clamp(0, 2) as u8, Relaxed),
         "markov_fused" => crate::model::MARKOV_FUSED.store((value != 0) as u8, Relaxed),
         "wq_b_nax" => crate::wq_b::WQ_B_NAX.store(value.clamp(0, 2) as u8, Relaxed),
-        "in_proj_nax" => crate::in_proj::IN_PROJ_NAX.store(value.clamp(0, 2) as u8, Relaxed),
+        "wq_b_sk" => crate::wq_b::WQ_B_SK.store(value.clamp(0, 16) as u8, Relaxed),
+        "in_proj_nax" => crate::in_proj::IN_PROJ_NAX.store(value.clamp(0, 3) as u8, Relaxed),
         "ced_extra" => crate::model::CED_EXTRA.store(value.clamp(16, 1024) as i32, Relaxed),
         "skip_stable_logits" => crate::model::SKIP_STABLE_LOGITS.store((value != 0) as u8, Relaxed),
         "group_len_4" => crate::model::GROUP_LEN_4.store(value.clamp(0, 5) as i32, Relaxed),
         "kv_disk" => crate::kv_disk::KV_DISK.store((value != 0) as u8, Relaxed),
+        "kv_disk_threads" => crate::kv_disk::KV_DISK_THREADS.store(value.clamp(1, 8) as u8, Relaxed),
+        "kv_disk_prefetch" => crate::kv_disk::KV_DISK_PREFETCH.store((value != 0) as u8, Relaxed),
+        "kv_disk_evict_save" => crate::kv_disk::KV_DISK_EVICT_SAVE.store((value != 0) as u8, Relaxed),
+        "engram_wkv_nax" => crate::engram::ENGRAM_WKV_NAX.store((value != 0) as u8, Relaxed),
+        "main_proj_nax" => crate::model::MAIN_PROJ_NAX.store((value != 0) as u8, Relaxed),
+        "prompt_groups_min" => crate::model::PROMPT_GROUPS_MIN.store(value.clamp(256, 8192) as i32, Relaxed),
+        "shared_nax" => crate::moe_fused::SHARED_NAX.store(value.clamp(0, 16) as u8, Relaxed),
+        "idx_shared" => crate::idx_score::IDX_SHARED.store((value != 0) as u8, Relaxed),
+        "hc_stage_v2" => crate::hc::HC_STAGE_V2.store((value != 0) as u8, Relaxed),
+        "head_sk" => crate::ends::HEAD_SK.store((value != 0) as u8, Relaxed),
+        "draft_head_fp8" => crate::ends::DRAFT_HEAD_FP8.store((value != 0) as u8, Relaxed),
         _ => return false,
     }
     true
@@ -337,7 +357,13 @@ impl<'m> Engine<'m> {
             gpol: RoundPolicy::default(),
             last_verified: Vec::new(),
             disk_writer: None,
+            disk_prefetcher: None,
         })
+    }
+
+    /// True when `hash` is already prefetched into host RAM on this rank.
+    pub fn is_disk_prefetched(&self, hash: &str) -> bool {
+        self.disk_prefetcher.as_ref().is_some_and(|p| p.is_ready(hash))
     }
 
     /// Snapshots cached `entry` on the calling thread and hands it to the background NVMe writer.
@@ -520,6 +546,14 @@ impl<'m> Engine<'m> {
                 let _ = self.save_disk_local(*entry, hash.clone(), Vec::new())?;
                 Ok(Vec::new())
             }
+            Op::PrefetchDisk { hash } => {
+                let dir = crate::kv_disk::disk_dir();
+                if crate::kv_disk::has_valid_file(&dir, hash) {
+                    let pf = self.disk_prefetcher.get_or_insert_with(crate::kv_disk::DiskPrefetcher::spawn);
+                    pf.start(dir, hash.clone());
+                }
+                Ok(Vec::new())
+            }
             Op::LoadDisk { entry, hash } => {
                 let dir = crate::kv_disk::disk_dir();
                 let local_ok = i32::from(crate::kv_disk::has_valid_file(&dir, hash));
@@ -535,7 +569,11 @@ impl<'m> Engine<'m> {
                     return Ok(vec![(0, vec![0])]);
                 }
                 let t0 = std::time::Instant::now();
-                let loaded = crate::kv_disk::load_snapshot(&dir, hash).and_then(Session::from_disk_snapshot);
+                let loaded_raw = match &self.disk_prefetcher {
+                    Some(pf) => pf.load_or_take(&dir, hash),
+                    None => crate::kv_disk::load_snapshot(&dir, hash),
+                };
+                let loaded = loaded_raw.and_then(Session::from_disk_snapshot);
                 let ok_load = i32::from(loaded.is_ok());
                 let all_loaded = match group {
                     Some(g) if g.size() > 1 => {

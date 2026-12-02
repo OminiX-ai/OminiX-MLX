@@ -226,6 +226,23 @@ impl Source<'_> {
     }
 }
 
+/// Use Split-K NAX (`dec_wo_b_nax`) for decode `engram.wkv` projection (`engram_wkv_nax` switch,
+/// `DSV41_ENGRAM_WKV_NAX=0|1`, default 1, ABBA-verified e23): speeds up 324.4 MB/step of unsharded MXFP8 Engram reads.
+pub static ENGRAM_WKV_NAX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn engram_wkv_nax() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match ENGRAM_WKV_NAX.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_ENGRAM_WKV_NAX").map(|v| v != "0").unwrap_or(true);
+            ENGRAM_WKV_NAX.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
 impl Engram {
     pub fn source(&self) -> Source<'_> {
         Source { reader: self.reader.as_ref(), table: &self.table, weight_key: &self.weight_key, scale_key: &self.scale_key }
@@ -420,7 +437,7 @@ impl Engram {
         let kv = if server {
             // mlx-serve's decode flavour: the table rows as they are (they are FP8 values already) and one product
             // for all of a step's rows, the weight read once (`DSV41_ENGRAM_ROWWISE=1` keeps the row-at-a-time rule)
-            let kv = self.wkv.project(&rows)?;
+            let kv = if engram_wkv_nax() { self.wkv.project_dec(&rows)? } else { self.wkv.project(&rows)? };
             if std::env::var("DSV41_ENGRAM_CHECK").is_ok() && t > 1 {
                 let mut parts = Vec::with_capacity(t as usize);
                 for r in 0..t {

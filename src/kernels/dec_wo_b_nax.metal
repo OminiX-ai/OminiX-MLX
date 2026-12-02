@@ -39,13 +39,13 @@ if constexpr (RM > 8) {
 if constexpr (SK == 1) {
   const int col = int(row0) + int(f4) * 4;
   if (live0) {
-    device bfloat16_t* o = out + size_t(fm) * N + col;
-    for (int i = 0; i < 4; ++i) { o[i] = bfloat16_t(acc[i]); o[16 + i] = bfloat16_t(acc[8 + i]); }
+    device OT* o = out + size_t(fm) * N + col;
+    for (int i = 0; i < 4; ++i) { o[i] = OT(acc[i]); o[16 + i] = OT(acc[8 + i]); }
   }
   if constexpr (RM > 8) {
     if (live1) {
-      device bfloat16_t* o = out + size_t(int(fm) + 8) * N + col;
-      for (int i = 0; i < 4; ++i) { o[i] = bfloat16_t(acc[4 + i]); o[16 + i] = bfloat16_t(acc[12 + i]); }
+      device OT* o = out + size_t(int(fm) + 8) * N + col;
+      for (int i = 0; i < 4; ++i) { o[i] = OT(acc[4 + i]); o[16 + i] = OT(acc[12 + i]); }
     }
   }
 } else {
@@ -74,6 +74,6 @@ if constexpr (SK == 1) {
     const int c = it & 31;
     float s = 0.0f;
     for (int k = 0; k < SK; ++k) s += part[(k * HROWS + r) * 32 + c];
-    out[size_t(r) * N + row0 + uint(c)] = bfloat16_t(s);
+    out[size_t(r) * N + row0 + uint(c)] = OT(s);
   }
 }

@@ -23,16 +23,25 @@ const NAX_OUTS: [&str; 5] = ["qa", "kv", "iw", "comp", "z"];
 /// Output rows a threadgroup, and the most rows a launch takes (the kernels stage rows in threadgroup memory).
 const RT: i32 = 4;
 
-/// Single-pass 16-row Split-K NAX `in_proj` (`in_proj_nax` switch, `DSV41_IN_PROJ_NAX=0|1|2`, default 1, ABBA-verified e22):
-/// 0 = tiled scalar `dec_in_proj.metal`, 1 = NAX for R >= 7 (eliminates 2-3x weight re-reads), 2 = NAX for R >= 4.
-pub static IN_PROJ_NAX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+/// Single-pass 16-row Split-K NAX `in_proj` (`in_proj_nax` switch, `DSV41_IN_PROJ_NAX=0|1|2|3`, default 3, ABBA-verified e23):
+/// 0 = tiled scalar `dec_in_proj.metal`, 1 = NAX for R >= 7, 2 = NAX for R >= 4 everywhere,
+/// 3 = NAX for R >= 4 in group/draft batches and R >= 7 in lone 1-stream sparse decode.
+pub static IN_PROJ_NAX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(4);
+
+thread_local! {
+    static GROUP_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_group_scope(on: bool) {
+    GROUP_SCOPE.with(|c| c.set(on));
+}
 
 pub fn nax_mode() -> u8 {
     use std::sync::atomic::Ordering::Relaxed;
     match IN_PROJ_NAX.load(Relaxed) {
-        v @ 0..=2 => v,
+        v @ 0..=3 => v,
         _ => {
-            let v = std::env::var("DSV41_IN_PROJ_NAX").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(1).min(2);
+            let v = std::env::var("DSV41_IN_PROJ_NAX").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(3).min(3);
             IN_PROJ_NAX.store(v, Relaxed);
             v
         }
@@ -43,6 +52,7 @@ pub fn use_nax(rows: i32) -> bool {
     let min_r = match nax_mode() {
         1 => 7,
         2 => 4,
+        3 => if GROUP_SCOPE.with(|c| c.get()) { 4 } else { 7 },
         _ => i32::MAX,
     };
     rows >= min_r

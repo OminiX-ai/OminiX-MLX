@@ -33,8 +33,26 @@ pub fn max_rows() -> i32 {
     }
 }
 
+/// Multi-row TG-shared NAX indexer scoring (`idx_shared` switch, `DSV41_IDX_SHARED=0|1`, default 0):
+/// groups 2-4 rows of the same session per TG sharing a 4 KB tile of index_keys (3-4x less key DRAM traffic, bit-exact).
+pub static IDX_SHARED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn idx_shared() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match IDX_SHARED.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_IDX_SHARED").map(|v| v != "0").unwrap_or(false);
+            IDX_SHARED.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
 pub struct IdxScore {
     kernel: MetalKernel,
+    shared: MetalKernel,
     gather: MetalKernel,
 }
 
@@ -42,6 +60,7 @@ impl IdxScore {
     pub fn new() -> Result<Self, Exception> {
         Ok(Self {
             kernel: MetalKernel::new("dsv41_dec_idx_score", &["q", "keys", "w", "meta", "wsc"], &["scores"], include_str!("kernels/dec_idx_score.metal"), HEADER)?,
+            shared: MetalKernel::new("dsv41_dec_idx_score_shared", &["q", "keys", "w", "meta", "wsc"], &["scores"], include_str!("kernels/dec_idx_score_shared.metal"), include_str!("kernels/mpp_tensor_ops.metal"))?,
             gather: MetalKernel::new("dsv41_dec_idx_gather", &["q", "keys", "w", "meta", "wsc", "cand"], &["scores"], include_str!("kernels/dec_idx_score.metal"), GATHER_HEADER)?,
         })
     }
@@ -105,6 +124,31 @@ impl IdxScore {
         let ranges = cap.min((tiles + SG_PER_TG - 1) / SG_PER_TG);
         let meta = Array::from_slice(&[p0, ratio], &[2]);
         let wsc = Array::from_slice(&[(1.0 / (CHANNELS as f64).sqrt() / (HEADS as f64).sqrt()) as f32], &[1]);
+        if cand.is_none() && idx_shared() && rows >= 2 {
+            let g = if rows % 4 == 0 {
+                4
+            } else if rows % 3 == 0 {
+                3
+            } else if rows >= 4 {
+                4
+            } else {
+                rows
+            };
+            let ng = (rows + g - 1) / g;
+            let ranges = (320 / ng.max(1)).max(80).min(tiles.max(1));
+            let out = self.shared.apply(
+                &[q, &keys, w, &meta, &wsc],
+                &Launch {
+                    outputs: &[(&[rows, n], Dtype::Float32)],
+                    grid: [ranges * ng * g * 32, 1, 1],
+                    threadgroup: [g * 32, 1, 1],
+                    ints: &[("G", g)],
+                    dtypes: &[("QT", q.dtype())],
+                    bools: &[],
+                },
+            )?;
+            return Ok(Some(out[0].clone()));
+        }
         let ins: Vec<&Array> = match cand {
             Some(c) => vec![q, &keys, w, &meta, &wsc, c],
             None => vec![q, &keys, w, &meta, &wsc],
@@ -121,5 +165,47 @@ impl IdxScore {
             },
         )?;
         Ok(Some(out[0].clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idx_shared_matches_baseline_exact() {
+        let idx = IdxScore::new().unwrap();
+        let nkeys = 1024i32;
+        let mut s = 0xDEAD_BEEF_4242_1337u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let kv: Vec<f32> = (0..(nkeys * CHANNELS) as usize).map(|_| ((next() % 2001) as f32 / 1000.0) - 1.0).collect();
+        let keys = Array::from_slice(&kv, &[nkeys, CHANNELS]).as_dtype(Dtype::Bfloat16).unwrap();
+        keys.eval().unwrap();
+        for rows in [2i32, 3, 4, 5, 6, 9] {
+            let qv: Vec<f32> = (0..(rows * HEADS * CHANNELS) as usize).map(|_| ((next() % 2001) as f32 / 1000.0) - 1.0).collect();
+            let wv: Vec<f32> = (0..(rows * HEADS) as usize).map(|_| (next() % 1001) as f32 / 1000.0).collect();
+            let q = Array::from_slice(&qv, &[rows, HEADS, CHANNELS]);
+            let w = Array::from_slice(&wv, &[rows, HEADS]).as_dtype(Dtype::Bfloat16).unwrap();
+            IDX_SHARED.store(0, std::sync::atomic::Ordering::Relaxed);
+            let s0 = idx.scores(&q, &w, &keys, 900, 1).unwrap().unwrap();
+            IDX_SHARED.store(1, std::sync::atomic::Ordering::Relaxed);
+            let s1 = idx.scores(&q, &w, &keys, 900, 1).unwrap().unwrap();
+            IDX_SHARED.store(0, std::sync::atomic::Ordering::Relaxed);
+            mlx_rs::transforms::eval([&s0, &s1]).unwrap();
+            let (a, b) = (s0.as_slice::<f32>(), s1.as_slice::<f32>());
+            assert_eq!(a.len(), b.len());
+            for (i, (&u, &v)) in a.iter().zip(b).enumerate() {
+                if u.is_infinite() {
+                    assert!(v.is_infinite() && u.is_sign_negative() == v.is_sign_negative(), "rows={rows} i={i}: {u} vs {v}");
+                } else {
+                    assert!((u - v).abs() < 1e-6, "rows={rows} i={i}: {u} vs {v}");
+                }
+            }
+        }
     }
 }

@@ -413,6 +413,8 @@ struct Scheduler {
     entries: HashMap<u64, Entry>,
     /// L2 NVMe disk index on rank 0: content hash -> full prefix tokens (rebuilt from `.kv` headers on startup).
     disk_entries: HashMap<String, Vec<i32>>,
+    /// O(1) prefix-bucket index over `disk_entries` (keyed by FNV-1a of first 256 tokens) for 1,000+ user scaling.
+    disk_buckets: HashMap<u64, Vec<String>>,
     next_entry: u64,
     clock: u64,
     /// The cache's budget in tokens summed over its entries.
@@ -431,10 +433,37 @@ impl Scheduler {
         self.entries.iter().filter(|(_, e)| e.tokens.len() <= stable && prompt[..e.tokens.len()] == e.tokens[..]).max_by_key(|(_, e)| e.tokens.len()).map(|(&id, e)| (id, e.tokens.len()))
     }
 
-    /// Longest matching prefix held on local NVMe (`kv_disk`).
+    fn insert_disk_entry(&mut self, hash: String, tokens: Vec<i32>) {
+        let bk = deepseek_v41_mlx::kv_disk::prefix_bucket_key(&tokens);
+        self.disk_entries.insert(hash.clone(), tokens);
+        let list = self.disk_buckets.entry(bk).or_default();
+        if !list.iter().any(|h| h == &hash) {
+            list.push(hash);
+        }
+    }
+
+    fn remove_disk_entry(&mut self, hash: &str) {
+        if let Some(toks) = self.disk_entries.remove(hash) {
+            let bk = deepseek_v41_mlx::kv_disk::prefix_bucket_key(&toks);
+            if let Some(list) = self.disk_buckets.get_mut(&bk) {
+                list.retain(|h| h != hash);
+                if list.is_empty() {
+                    self.disk_buckets.remove(&bk);
+                }
+            }
+        }
+    }
+
+    /// Longest matching prefix held on local NVMe (`kv_disk`) via O(1) prefix-bucket lookup.
     fn best_disk(&self, prompt: &[i32], stable: usize) -> Option<(String, usize)> {
-        self.disk_entries
+        if self.disk_entries.is_empty() || stable == 0 {
+            return None;
+        }
+        let bk = deepseek_v41_mlx::kv_disk::prefix_bucket_key(&prompt[..stable]);
+        let hashes = self.disk_buckets.get(&bk)?;
+        hashes
             .iter()
+            .filter_map(|h| self.disk_entries.get(h).map(|toks| (h, toks)))
             .filter(|(_, toks)| toks.len() <= stable && prompt[..toks.len()] == toks[..])
             .max_by_key(|(_, toks)| toks.len())
             .map(|(h, toks)| (h.clone(), toks.len()))
@@ -442,6 +471,8 @@ impl Scheduler {
 
     /// Rebuilds rank 0's disk prefix index by reading only the small headers of `*.kv` files.
     fn load_disk_index(&mut self, num_blocks: u32) {
+        self.disk_entries.clear();
+        self.disk_buckets.clear();
         let dir = deepseek_v41_mlx::kv_disk::disk_dir();
         let headers = deepseek_v41_mlx::kv_disk::scan_headers(&dir, num_blocks);
         let mut toks_sum = 0usize;
@@ -449,7 +480,7 @@ impl Scheduler {
         for h in headers {
             toks_sum += h.tokens.len();
             bytes_sum += h.file_bytes;
-            self.disk_entries.insert(h.hash, h.tokens);
+            self.insert_disk_entry(h.hash, h.tokens);
         }
         if !self.disk_entries.is_empty() {
             log(&format!(
@@ -490,7 +521,13 @@ impl Scheduler {
     /// Room for a new entry of `incoming` tokens: the entries to drop (least recently used first — or superseded
     /// linear ancestors first when `prune` is enabled — never `pinned`, the entry the request reads from), already
     /// removed here; `None` when it cannot fit within the token budget and the entry limit.
+    #[cfg(test)]
     fn make_room(&mut self, incoming: usize, pinned: Option<u64>) -> Option<Vec<u64>> {
+        self.make_room_with_entries(incoming, pinned).map(|v| v.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// Like `make_room`, returning `(id, Entry)` for evicted entries so live leaves can be persisted to NVMe first.
+    fn make_room_with_entries(&mut self, incoming: usize, pinned: Option<u64>) -> Option<Vec<(u64, Entry)>> {
         if self.max_entries == 0 || incoming > self.budget {
             return None;
         }
@@ -513,7 +550,7 @@ impl Scheduler {
         } else {
             0
         };
-        let mut out = Vec::new();
+        let mut ids = Vec::new();
         for (is_leaf, _, id, n) in order {
             let need_space = total + incoming > self.budget || count >= self.max_entries;
             let trim_sup = prune && !is_leaf && sup_total > SUPERSEDED_CAP;
@@ -525,13 +562,16 @@ impl Scheduler {
             if !is_leaf {
                 sup_total = sup_total.saturating_sub(n);
             }
-            out.push(id);
+            ids.push(id);
         }
         if total + incoming > self.budget || count >= self.max_entries {
             return None;
         }
-        for id in &out {
-            self.entries.remove(id);
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(entry) = self.entries.remove(&id) {
+                out.push((id, entry));
+            }
         }
         Some(out)
     }
@@ -618,6 +658,27 @@ fn plan_read(sch: &mut Scheduler, job: &Job) -> (usize, Option<u64>, usize) {
     (stable, from, start)
 }
 
+/// Evicts RAM entries, asynchronously saving live non-superseded leaves to NVMe first when `kv_disk_evict_save=1`.
+fn evict_entries(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, sch: &mut Scheduler, evicted: Vec<(u64, Entry)>) -> Result<(), Exception> {
+    let save_on_evict = deepseek_v41_mlx::kv_disk::enabled() && deepseek_v41_mlx::kv_disk::evict_save_enabled();
+    let min_toks = deepseek_v41_mlx::kv_disk::min_tokens();
+    for (id, entry) in evicted {
+        if save_on_evict && !entry.superseded && entry.tokens.len() >= min_toks {
+            let hash = deepseek_v41_mlx::kv_disk::kv_hash(eng.num_blocks(), &entry.tokens);
+            if !sch.disk_entries.contains_key(&hash) {
+                workers
+                    .send(&Op::SaveDisk { entry: id, hash: hash.clone() })
+                    .map_err(|e| Exception::custom(format!("the control channel: {e}")))?;
+                if eng.save_disk_local(id, hash.clone(), entry.tokens.clone())? {
+                    sch.insert_disk_entry(hash, entry.tokens);
+                }
+            }
+        }
+        run(eng, workers, &Op::Evict { entry: id }, group)?;
+    }
+    Ok(())
+}
+
 /// `plan_read` plus L2 local NVMe restore (`kv_disk=1`): if disk holds a meaningfully longer prefix than RAM
 /// (>256 extra tokens), restores it into RAM in lockstep across all ranks before admission.
 fn plan_read_with_disk(
@@ -637,12 +698,10 @@ fn plan_read_with_disk(
     if disk_len <= ram_start + 256 {
         return Ok((stable, ram_from, ram_start));
     }
-    let Some(evicted) = sch.make_room(disk_len, None) else {
+    let Some(evicted) = sch.make_room_with_entries(disk_len, None) else {
         return Ok((stable, ram_from, ram_start));
     };
-    for e in evicted {
-        run(eng, workers, &Op::Evict { entry: e }, group)?;
-    }
+    evict_entries(eng, workers, group, sch, evicted)?;
     let id = sch.next_entry;
     sch.next_entry += 1;
     let t0 = Instant::now();
@@ -654,7 +713,7 @@ fn plan_read_with_disk(
         log(&format!("kv-disk hit: restored {} tokens ({hash}) into entry {id} in {:.1} ms", disk_len, t0.elapsed().as_secs_f64() * 1e3));
         Ok((stable, Some(id), disk_len))
     } else {
-        sch.disk_entries.remove(&hash);
+        sch.remove_disk_entry(&hash);
         Ok((stable, ram_from, ram_start))
     }
 }
@@ -678,7 +737,7 @@ fn maybe_save_disk(eng: &mut Engine, workers: &mut Workers, sch: &mut Scheduler,
         .send(&Op::SaveDisk { entry: id, hash: hash.clone() })
         .map_err(|e| Exception::custom(format!("the control channel: {e}")))?;
     if eng.save_disk_local(id, hash.clone(), prefix.to_vec())? {
-        sch.disk_entries.insert(hash, prefix.to_vec());
+        sch.insert_disk_entry(hash, prefix.to_vec());
     }
     Ok(())
 }
@@ -721,10 +780,8 @@ fn keep_entry(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, sc
     if stable < start + 256 {
         return Ok(None);
     }
-    let Some(evicted) = sch.make_room(stable, from) else { return Ok(None) };
-    for e in evicted {
-        run(eng, workers, &Op::Evict { entry: e }, group)?;
-    }
+    let Some(evicted) = sch.make_room_with_entries(stable, from) else { return Ok(None) };
+    evict_entries(eng, workers, group, sch, evicted)?;
     if let Some(p) = from {
         if let Some(pe) = sch.entries.get_mut(&p) {
             pe.superseded = true;
@@ -861,6 +918,7 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
     let mut sch = Scheduler {
         entries: HashMap::new(),
         disk_entries: HashMap::new(),
+        disk_buckets: HashMap::new(),
         next_entry: 1,
         clock: 0,
         // a cache entry costs ~3.7 KB a token on each rank (measured 2026-11-29: 213 MB for 57K tokens, 409 MB for
@@ -891,6 +949,7 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
     let (mut b_wait_seen, mut b_reads_seen) = (engram_seen, reads_seen);
     let mut g_seen: (Vec<u64>, Vec<u64>, Vec<u64>) = (vec![0; 3], vec![0; 3], vec![0; 4]);
     let mut waiting: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
+    let mut disk_prefetch_wait: Option<(String, u8)> = None;
     // boundary admission (`DSV41_BOUNDARY=1` or the `boundary` switch at 1: on): a stable part of more than `long_read`
     // tokens to read (`DSV41_LONG_READ`, default 20,480) is read one call a part; between parts up to `bmax`
     // (`DSV41_BOUNDARY_MAX_COUNT`, 4) waiting jobs with at most `btail` (`DSV41_BOUNDARY_MAX_TAIL`, 4,096) tokens to read
@@ -1024,6 +1083,32 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
                     break;
                 }
                 let pick = if short_first { pick_next(&sch, &mut waiting, short_max, short_bypass) } else { 0 };
+                // Zero-stall async NVMe prefetch: when active users are decoding and the next waiting job hits NVMe,
+                // start background parallel pread on all ranks and let active users run 1-2 decode steps (~0 ms pause).
+                if !live.is_empty() && deepseek_v41_mlx::kv_disk::enabled() && deepseek_v41_mlx::kv_disk::prefetch_enabled() {
+                    if let Some(peek) = waiting.get(pick) {
+                        if !peek.one_call {
+                            let stable_p = peek.stable.min(peek.prompt.len().saturating_sub(1));
+                            let ram_len = sch.best(&peek.prompt, stable_p).map_or(0, |(_, n)| n);
+                            if let Some((hash, disk_len)) = sch.best_disk(&peek.prompt, stable_p) {
+                                if disk_len > ram_len + 256 && !eng.is_disk_prefetched(&hash) {
+                                    let waits = match &mut disk_prefetch_wait {
+                                        Some((h, c)) if h == &hash => { *c += 1; *c }
+                                        slot => {
+                                            let _ = run(eng, workers, &Op::PrefetchDisk { hash: hash.clone() }, group);
+                                            *slot = Some((hash.clone(), 1));
+                                            1
+                                        }
+                                    };
+                                    if waits <= 3 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                disk_prefetch_wait = None;
                 let Some(job) = waiting.remove(pick) else { break };
                 if pick > 0 {
                     let first = waiting.front().and_then(|j| j.need).map_or(0, |(_, n)| n);
@@ -1335,7 +1420,10 @@ fn is_known_switch(name: &str) -> bool {
         "wq_b_nax", "in_proj_nax", "ced_extra",
         "skip_stable_logits", "group_len_4", "copy_v2", "cache_prune",
         "kv_disk", "kv_disk_flush", "kv_disk_nocache_read", "cache_budget",
+        "kv_disk_threads", "kv_disk_prefetch", "kv_disk_evict_save",
         "wo_b_nax", "moe_no_post", "moe_dedup", "topk_whole_bpt",
+        "engram_wkv_nax", "main_proj_nax", "prompt_groups_min",
+        "shared_nax", "idx_shared", "hc_stage_v2", "wq_b_sk", "head_sk", "draft_head_fp8",
     ].contains(&name)
 }
 
@@ -1627,7 +1715,7 @@ mod tests {
         for &(id, n, used) in entries {
             e.insert(id, Entry { tokens: vec![0; n], used, superseded: false });
         }
-        Scheduler { entries: e, disk_entries: HashMap::new(), next_entry: 100, clock: 10, budget, max_entries, prune: false }
+        Scheduler { entries: e, disk_entries: HashMap::new(), disk_buckets: HashMap::new(), next_entry: 100, clock: 10, budget, max_entries, prune: false }
     }
 
     fn total(s: &Scheduler) -> usize {

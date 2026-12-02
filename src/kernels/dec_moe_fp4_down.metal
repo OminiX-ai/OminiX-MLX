@@ -6,35 +6,52 @@
 // halves (dec_fp4_down_rows); simdgroups TOPK and TOPK + 1 the shared expert (twice the bytes a unit), a half each. The
 // slot sums are added in that order and rounded to T where `hcExpand` reads y.
 const uint t = threadgroup_position_in_grid.x;
-const uint r = t % uint(R);
-const uint d0 = t / uint(R) * (2 * NC);
+const uint n_rows = uint(x_shape[0]);
+const uint r = t % n_rows;
+const uint d0 = t / n_rows * (2 * NC);
 const uint sgi = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint c = lane % NC;
-threadgroup float part[2 * NC * (TOPK + 1)];
-if (sgi >= uint(TOPK)) {
-  const uint hf = sgi - TOPK;
-  float a = dec_fp4_down_shared<K, T>(sw, sscales, d0 + hf * NC + c, x + size_t(r * (TOPK + 1) + TOPK) * K, lane / NC, 32 / NC);
+constexpr int PSTRIDE = DO_SHARED ? (TOPK + 1) : TOPK;
+constexpr int NSGS = DO_SHARED ? (TOPK + 2) : TOPK;
+threadgroup float part[2 * NC * PSTRIDE];
+if constexpr (DO_SHARED) {
+  if (sgi >= uint(TOPK)) {
+    const uint hf = sgi - TOPK;
+    float a = dec_fp4_down_shared<K, T>(sw, sscales, d0 + hf * NC + c, x + size_t(r * (TOPK + 1) + TOPK) * K, lane / NC, 32 / NC);
 #pragma unroll
-  for (uint o = 16; o >= uint(NC); o >>= 1) a += simd_shuffle_xor(a, o);
-  if (lane < uint(NC)) part[(hf * NC + lane) * (TOPK + 1) + TOPK] = a;
+    for (uint o = 16; o >= uint(NC); o >>= 1) a += simd_shuffle_xor(a, o);
+    if (lane < uint(NC)) part[(hf * NC + lane) * PSTRIDE + TOPK] = a;
+  } else {
+    float acc[2];
+    dec_fp4_down_rows<K, 2, T>(w, scales, size_t(inds[r * TOPK + sgi]) * N + d0 + c, NC, x + size_t(r * (TOPK + 1) + sgi) * K, lane / NC, 32 / NC, acc);
+#pragma unroll
+    for (int hf = 0; hf < 2; ++hf) {
+#pragma unroll
+      for (uint o = 16; o >= uint(NC); o >>= 1) acc[hf] += simd_shuffle_xor(acc[hf], o);
+      if (lane < uint(NC)) part[(hf * NC + lane) * PSTRIDE + sgi] = acc[hf];
+    }
+  }
 } else {
   float acc[2];
-  dec_fp4_down_rows<K, 2, T>(w, scales, size_t(inds[r * TOPK + sgi]) * N + d0 + c, NC, x + size_t(r * (TOPK + 1) + sgi) * K, lane / NC, 32 / NC, acc);
+  dec_fp4_down_rows<K, 2, T>(w, scales, size_t(inds[r * TOPK + sgi]) * N + d0 + c, NC, x + size_t(r * TOPK + sgi) * K, lane / NC, 32 / NC, acc);
 #pragma unroll
   for (int hf = 0; hf < 2; ++hf) {
 #pragma unroll
     for (uint o = 16; o >= uint(NC); o >>= 1) acc[hf] += simd_shuffle_xor(acc[hf], o);
-    if (lane < uint(NC)) part[(hf * NC + lane) * (TOPK + 1) + sgi] = acc[hf];
+    if (lane < uint(NC)) part[(hf * NC + lane) * PSTRIDE + sgi] = acc[hf];
   }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-for (uint i = sgi * 32 + lane; i < uint(2 * NC * HC); i += 32 * (TOPK + 2)) {
+for (uint i = sgi * 32 + lane; i < uint(2 * NC * HC); i += 32 * NSGS) {
   const uint cc = i / HC;
   const uint h = i % HC;
   const uint d = d0 + cc;
   float s = 0.0f;
-  for (int j = 0; j <= TOPK; ++j) s += part[cc * (TOPK + 1) + j];
+  for (int j = 0; j < PSTRIDE; ++j) s += part[cc * PSTRIDE + j];
+  if constexpr (!DO_SHARED) {
+    s += float(((const device T*)sw)[size_t(r) * size_t(N) + d]);
+  }
   const float y = float(T(s));
   if constexpr (DO_POST) {
     float a = 0.0f;

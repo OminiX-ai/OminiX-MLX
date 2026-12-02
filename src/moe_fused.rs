@@ -81,10 +81,40 @@ pub fn moe_dedup() -> bool {
     }
 }
 
+/// Extract shared expert MXFP8 (`shared_gu` 6.08 MB + `s2` 3.04 MB) out of routed `dec_moe_fp4_{up,down}` into
+/// Split-K NAX launches (`shared_nax` switch, `DSV41_SHARED_NAX=0|1|2..16`, default 5, ABBA-verified e23):
+/// 0 = off, 1 = on for R >= 2, N (2..=16) = on for R >= N.
+/// Eliminates R-times `s2` re-reads (1.37-2.09 GB -> 130.8 MB/step), removes `acc[R][2]` register bloat from
+/// routed SGs, fuses `act_quant` into `shared_swiglu`, and eliminates per-R PSO specialization on routed MoE kernels.
+pub static SHARED_NAX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
+
+pub fn shared_nax_min_rows() -> i32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let v = match SHARED_NAX.load(Relaxed) {
+        v @ 0..=16 => v,
+        _ => {
+            let v = std::env::var("DSV41_SHARED_NAX").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(5).min(16);
+            SHARED_NAX.store(v, Relaxed);
+            v
+        }
+    };
+    match v {
+        0 => i32::MAX,
+        1 => 2,
+        n => n as i32,
+    }
+}
+
+pub fn shared_nax() -> bool {
+    shared_nax_min_rows() <= 16
+}
+
 pub struct FusedMoe {
     up: MetalKernel,
     up_dedup: MetalKernel,
     route_dedup: MetalKernel,
+    shared_up_sk: MetalKernel,
+    shared_swiglu: MetalKernel,
     down: MetalKernel,
     gate: MetalKernel,
     gate_multi: MetalKernel,
@@ -155,6 +185,20 @@ impl FusedMoe {
             include_str!("kernels/route_dedup.metal"),
             "",
         )?;
+        let shared_up_sk = MetalKernel::new(
+            "dsv41_dec_shared_up_sk",
+            &["x", "w", "scales"],
+            &["out"],
+            include_str!("kernels/dec_shared_up_sk.metal"),
+            include_str!("kernels/dec_nax_header.metal"),
+        )?;
+        let shared_swiglu = MetalKernel::new(
+            "dsv41_dec_shared_swiglu",
+            &["parts", "lim"],
+            &["out"],
+            include_str!("kernels/dec_shared_swiglu.metal"),
+            QUANT_HEADER,
+        )?;
         let down = MetalKernel::new(
             "dsv41_dec_moe_fp4_down",
             &["x", "w", "scales", "sw", "sscales", "inds", "res", "post", "comb"],
@@ -184,6 +228,8 @@ impl FusedMoe {
             up,
             up_dedup,
             route_dedup,
+            shared_up_sk,
+            shared_swiglu,
             down,
             gate,
             gate_multi,
@@ -412,6 +458,101 @@ impl FusedMoe {
         static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let one = if *ONE.get_or_init(|| std::env::var("DSV41_UP_ONE_EXPERT").is_ok()) { Some(Array::zeros::<u32>(idx.shape())?) } else { None };
         let idx_up = one.as_ref().unwrap_or(idx);
+        let [_, _, w2] = &layer.routed;
+        let [_, _, s2] = &layer.shared;
+        let use_shared_nax = rows >= shared_nax_min_rows()
+            && !moe_dedup()
+            && (2..=16).contains(&rows)
+            && self.dim % 256 == 0
+            && self.n % 64 == 0
+            && s2.mode == "mxfp8"
+            && s2.bits == 8
+            && s2.group_size == 32;
+        if use_shared_nax {
+            // 1. Shared expert Split-K NAX gate+up -> fused SwiGLU+act_quant -> Split-K NAX down (reads shared_gu & s2 ONCE!)
+            let n2 = 2 * self.n;
+            let nch = self.dim / 64;
+            let (sk_out, sk_in) = if nch % 8 == 0 {
+                (4, 2)
+            } else if nch % 4 == 0 {
+                (4, 1)
+            } else if nch % 2 == 0 {
+                (2, 1)
+            } else {
+                (1, 1)
+            };
+            let rm = if rows <= 8 { 8 } else { 16 };
+            let xq_c = xq.contiguous()?;
+            let parts = self.shared_up_sk.apply(
+                &[&xq_c, &self.shared_gu.0, &self.shared_gu.1],
+                &Launch {
+                    outputs: &[(&[sk_out, rows, n2], Dtype::Float32)],
+                    grid: [(n2 / 32) * sk_in * 32, sk_out, 1],
+                    threadgroup: [sk_in * 32, 1, 1],
+                    ints: &[("RM", rm), ("K", self.dim), ("N2", n2), ("SK_IN", sk_in), ("SK_OUT", sk_out)],
+                    dtypes: &[],
+                    bools: &[],
+                },
+            )?;
+            let do_quant = !self.skip_quant && !self.stock_glue;
+            let s_act = self.shared_swiglu.apply(
+                &[&parts[0], &self.lim],
+                &Launch {
+                    outputs: &[(&[rows, self.n], Dtype::Bfloat16)],
+                    grid: [(self.n + 63) / 64 * 64, rows, 1],
+                    threadgroup: [64, 1, 1],
+                    ints: &[("SK_OUT", sk_out)],
+                    dtypes: &[("T", Dtype::Bfloat16)],
+                    bools: &[("DO_QUANT", do_quant)],
+                },
+            )?;
+            let s_actq = if self.skip_quant || do_quant {
+                s_act[0].clone()
+            } else {
+                quantize_activation(&s_act[0])?
+            };
+            let shared_y = s2.project_dec_nax_dtype(&s_actq, Dtype::Bfloat16)?;
+
+            // 2. Routed-only up & down (DO_SHARED=false: zero acc[R][2] bloat, R=1 single PSO!)
+            let act = self.up.apply(
+                &[&xq, &self.gu.0, &self.gu.1, &self.shared_gu.0, &self.shared_gu.1, idx_up, wts, &self.lim],
+                &Launch {
+                    outputs: &[(&[rows, k, self.n], Dtype::Bfloat16)],
+                    grid: [32 * self.n * (k * rows), 1, 1],
+                    threadgroup: [64, 1, 1],
+                    ints: &[("R", 1), ("K", self.dim), ("N", self.n), ("TOPK", k)],
+                    dtypes: &[("T", Dtype::Bfloat16)],
+                    bools: &[("DO_SHARED", false)],
+                },
+            )?;
+            let actq = if self.skip_quant {
+                act[0].clone()
+            } else if self.stock_glue {
+                quantize_activation(&act[0])?
+            } else {
+                self.act_quant(&act[0])?
+            };
+            let units = self.n / 32;
+            let nc = [1, 2, 4, 8].into_iter().find(|c| units % (32 / c) == 0).unwrap_or(8);
+            if self.dim % (2 * nc) != 0 || nc * copies > 32 {
+                return Err(Exception::custom("fused MoE: the down launch does not tile this width"));
+            }
+            let tg = 32 * k;
+            let post_f32 = if do_post { post.as_dtype(Dtype::Float32)? } else { self.post.clone() };
+            let comb_f32 = if do_post { comb.as_dtype(Dtype::Float32)? } else { self.comb.clone() };
+            let y = self.down.apply(
+                &[&actq, &w2.weight, &w2.scales, &shared_y, &s2.scales, idx, res, &post_f32, &comb_f32],
+                &Launch {
+                    outputs: &[(&[rows, copies, self.dim], Dtype::Bfloat16)],
+                    grid: [self.dim / (2 * nc) * rows * tg, 1, 1],
+                    threadgroup: [tg, 1, 1],
+                    ints: &[("K", self.n), ("N", self.dim), ("TOPK", k), ("HC", copies), ("NC", nc)],
+                    dtypes: &[("T", Dtype::Bfloat16)],
+                    bools: &[("DO_POST", do_post), ("DO_SHARED", false)],
+                },
+            )?;
+            return Ok(y[0].clone());
+        }
         let act = if moe_dedup() && rows >= 2 && rows <= 16 && k <= 16 {
             let total = rows * k;
             let dd = self.route_dedup.apply(
@@ -450,7 +591,7 @@ impl FusedMoe {
                     threadgroup: [64, 1, 1],
                     ints: &[("R", rows), ("K", self.dim), ("N", self.n), ("TOPK", k)],
                     dtypes: &[("T", Dtype::Bfloat16)],
-                    bools: &[],
+                    bools: &[("DO_SHARED", true)],
                 },
             )?
         };
@@ -462,8 +603,6 @@ impl FusedMoe {
         } else {
             self.act_quant(&act[0])?
         };
-        let [_, _, w2] = &layer.routed;
-        let [_, _, s2] = &layer.shared;
         // Output columns a down threadgroup takes: the fewest whose lanes split a row's units evenly, else 8.
         let units = self.n / 32;
         let nc = [1, 2, 4, 8].into_iter().find(|c| units % (32 / c) == 0).unwrap_or(8);
@@ -479,9 +618,9 @@ impl FusedMoe {
                 outputs: &[(&[rows, copies, self.dim], Dtype::Bfloat16)],
                 grid: [self.dim / (2 * nc) * rows * tg, 1, 1],
                 threadgroup: [tg, 1, 1],
-                ints: &[("K", self.n), ("N", self.dim), ("TOPK", k), ("HC", copies), ("NC", nc), ("R", rows)],
+                ints: &[("K", self.n), ("N", self.dim), ("TOPK", k), ("HC", copies), ("NC", nc)],
                 dtypes: &[("T", Dtype::Bfloat16)],
-                bools: &[("DO_POST", do_post)],
+                bools: &[("DO_POST", do_post), ("DO_SHARED", true)],
             },
         )?;
         Ok(y[0].clone())
@@ -601,6 +740,18 @@ mod tests {
             let diff = y_ref.as_dtype(Dtype::Float32).unwrap().subtract(&y_new.as_dtype(Dtype::Float32).unwrap()).unwrap().abs().unwrap().max(None).unwrap();
             diff.eval().unwrap();
             assert_eq!(diff.item::<f32>(), 0.0, "moe_dedup + moe_no_post must be bit-exact at R={rows}");
+
+            // 3. Test shared_nax=1 (Split-K NAX shared_up_sk + swiglu + s2 project_dec_nax + routed-only up/down)
+            SHARED_NAX.store(1, std::sync::atomic::Ordering::Relaxed);
+            let y_sh = fm.forward_routed(&layer, &x, &idx_a, &wts_a).unwrap();
+            SHARED_NAX.store(0, std::sync::atomic::Ordering::Relaxed);
+            y_sh.eval().unwrap();
+            let a_ref = y_ref.as_dtype(Dtype::Float32).unwrap();
+            let a_sh = y_sh.as_dtype(Dtype::Float32).unwrap();
+            mlx_rs::transforms::eval([&a_ref, &a_sh]).unwrap();
+            let max_err = a_ref.as_slice::<f32>().iter().zip(a_sh.as_slice::<f32>()).map(|(u, v)| (u - v).abs()).fold(0.0f32, f32::max);
+            let max_mag = a_ref.as_slice::<f32>().iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+            assert!(max_err / max_mag < 3e-2, "shared_nax rows={rows}: rel err {:.3e} (max {max_err:.3e})", max_err / max_mag);
         }
     }
 }

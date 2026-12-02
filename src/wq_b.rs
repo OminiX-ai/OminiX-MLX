@@ -48,10 +48,37 @@ pub fn use_nax(rows: i32) -> bool {
     rows >= min_r
 }
 
+/// Split-K (SK=4, NSG=1, RM=8|16) NAX `wq_b` (`wq_b_sk` switch, `DSV41_WQ_B_SK=0|1|2..16`, default 1, ABBA-verified e23):
+/// 0 = off, 1 = on for all NAX rows, N (2..=16) = on for R >= N.
+/// Raises TG count from 64 -> 256 (35 non-index) / 96 -> 384 (8 index) across 80 GPU cores and removes 26 per-R PSOs.
+pub static WQ_B_SK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
+
+pub fn wq_b_sk_min_rows() -> i32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let v = match WQ_B_SK.load(Relaxed) {
+        v @ 0..=16 => v,
+        _ => {
+            let v = std::env::var("DSV41_WQ_B_SK").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(1).min(16);
+            WQ_B_SK.store(v, Relaxed);
+            v
+        }
+    };
+    match v {
+        0 => i32::MAX,
+        1 => 1,
+        n => n as i32,
+    }
+}
+
+pub fn wq_b_sk() -> bool {
+    wq_b_sk_min_rows() <= 16
+}
+
 pub struct WqB {
     kernel: MetalKernel,
     prep: MetalKernel,
     nax: MetalKernel,
+    nax_sk: MetalKernel,
     q_norm: Array,
     kv_norm: Array,
     w_q: Array,
@@ -89,6 +116,7 @@ impl WqB {
             kernel: MetalKernel::new("dsv41_dec_wq_b", &INS, &OUTS, include_str!("kernels/dec_wq_b.metal"), HEADER)?,
             prep: MetalKernel::new("dsv41_dec_wq_b_prep", &PREP_INS, &PREP_OUTS, include_str!("kernels/dec_wq_b_prep.metal"), include_str!("kernels/fp8_header.metal"))?,
             nax: MetalKernel::new("dsv41_dec_wq_b_nax", &NAX_INS, &NAX_OUTS, include_str!("kernels/dec_wq_b_nax.metal"), NAX_HEADER)?,
+            nax_sk: MetalKernel::new("dsv41_dec_wq_b_nax_sk", &NAX_INS, &NAX_OUTS, include_str!("kernels/dec_wq_b_nax_sk.metal"), NAX_HEADER)?,
             q_norm: q_norm.clone(),
             kv_norm: kv_norm.clone(),
             w_q: wq_b.weight.clone(),
@@ -165,20 +193,37 @@ impl WqB {
         )?;
         let (w_i, s_i) = self.idx.as_ref().map(|i| (&i.0, &i.1)).unwrap_or((&self.w_q, &self.s_q));
         let idx_shape: Vec<i32> = if ni > 0 { vec![rows, ih, id] } else { vec![1] };
-        let nsg = 4;
-        let total_rows = nq + ni;
-        let tiles = (total_rows + nsg * 32 - 1) / (nsg * 32);
-        let nax_out = self.nax.apply(
-            &[&prep_out[0], &self.w_q, &self.s_q, w_i, s_i, &self.periods, &self.periods_i, &pos_arr],
-            &Launch {
-                outputs: &[(&[rows, self.heads, self.head_dim], qa.dtype()), (&idx_shape, Dtype::Float32)],
-                grid: [tiles * nsg * 32, 1, 1],
-                threadgroup: [nsg * 32, 1, 1],
-                ints: &[("R", rows), ("NSG", nsg), ("NQ", nq), ("NI", ni), ("RD", self.rope_dim)],
-                dtypes: &[("T", qa.dtype())],
-                bools: &[],
-            },
-        )?;
+        let nax_out = if rows >= wq_b_sk_min_rows() {
+            let sk = 4;
+            let rm = if rows <= 8 { 8 } else { 16 };
+            let tiles = (nq + ni) / 32;
+            self.nax_sk.apply(
+                &[&prep_out[0], &self.w_q, &self.s_q, w_i, s_i, &self.periods, &self.periods_i, &pos_arr],
+                &Launch {
+                    outputs: &[(&[rows, self.heads, self.head_dim], qa.dtype()), (&idx_shape, Dtype::Float32)],
+                    grid: [tiles * sk * 32, 1, 1],
+                    threadgroup: [sk * 32, 1, 1],
+                    ints: &[("RM", rm), ("SK", sk), ("NQ", nq), ("NI", ni), ("RD", self.rope_dim)],
+                    dtypes: &[("T", qa.dtype())],
+                    bools: &[],
+                },
+            )?
+        } else {
+            let nsg = 4;
+            let total_rows = nq + ni;
+            let tiles = (total_rows + nsg * 32 - 1) / (nsg * 32);
+            self.nax.apply(
+                &[&prep_out[0], &self.w_q, &self.s_q, w_i, s_i, &self.periods, &self.periods_i, &pos_arr],
+                &Launch {
+                    outputs: &[(&[rows, self.heads, self.head_dim], qa.dtype()), (&idx_shape, Dtype::Float32)],
+                    grid: [tiles * nsg * 32, 1, 1],
+                    threadgroup: [nsg * 32, 1, 1],
+                    ints: &[("R", rows), ("NSG", nsg), ("NQ", nq), ("NI", ni), ("RD", self.rope_dim)],
+                    dtypes: &[("T", qa.dtype())],
+                    bools: &[],
+                },
+            )?
+        };
         Ok(Out {
             q: nax_out[0].clone(),
             q_idx: (ni > 0).then(|| nax_out[1].clone()),
@@ -272,7 +317,11 @@ mod tests {
 
             WQ_B_NAX.store(0, std::sync::atomic::Ordering::Relaxed);
             let r_ref = wqb.run_any(&qa, &kv, &z, &pos).unwrap();
+            WQ_B_SK.store(0, std::sync::atomic::Ordering::Relaxed);
             let r_nax = wqb.run_nax(&qa, &kv, &z, &pos).unwrap();
+            WQ_B_SK.store(1, std::sync::atomic::Ordering::Relaxed);
+            let r_sk = wqb.run_nax(&qa, &kv, &z, &pos).unwrap();
+            WQ_B_SK.store(0, std::sync::atomic::Ordering::Relaxed);
             let chk = |name: &str, a: &Array, b: &Array, tol: f32| {
                 let af = a.as_dtype(Dtype::Float32).unwrap();
                 let bf = b.as_dtype(Dtype::Float32).unwrap();
@@ -284,6 +333,7 @@ mod tests {
                 assert!(err / mag < tol, "wq_b_nax rows={rows} {name}: rel err {:.3e} (max {err:.3e})", err / mag);
             };
             chk("q", &r_ref.q, &r_nax.q, 2e-2);
+            chk("q_sk", &r_nax.q, &r_sk.q, 2e-2);
             chk("kv_row", &r_ref.kv_row, &r_nax.kv_row, 1e-6);
             chk("pre", &r_ref.pre, &r_nax.pre, 1e-6);
             chk("post", &r_ref.post, &r_nax.post, 1e-6);
@@ -291,11 +341,13 @@ mod tests {
             // q_idx is FP4-quantized so check exact agreement rate > 99% (bf16 rounding near FP4 midpoint can flip 1 bin)
             let qi_a = r_ref.q_idx.unwrap();
             let qi_b = r_nax.q_idx.unwrap();
-            qi_a.eval().unwrap();
-            qi_b.eval().unwrap();
-            let (as_, bs_) = (qi_a.as_slice::<f32>(), qi_b.as_slice::<f32>());
+            let qi_sk = r_sk.q_idx.unwrap();
+            mlx_rs::transforms::eval([&qi_a, &qi_b, &qi_sk]).unwrap();
+            let (as_, bs_, sks_) = (qi_a.as_slice::<f32>(), qi_b.as_slice::<f32>(), qi_sk.as_slice::<f32>());
             let exact = as_.iter().zip(bs_).filter(|(x, y)| (*x - *y).abs() < 1e-5).count();
             assert!(exact * 100 >= as_.len() * 99, "wq_b_nax rows={rows} q_idx exact {exact}/{}", as_.len());
+            let exact_sk = bs_.iter().zip(sks_).filter(|(x, y)| (*x - *y).abs() < 1e-5).count();
+            assert!(exact_sk * 100 >= bs_.len() * 99, "wq_b_sk rows={rows} q_idx exact {exact_sk}/{}", bs_.len());
         }
         WQ_B_NAX.store(prev, std::sync::atomic::Ordering::Relaxed);
     }
