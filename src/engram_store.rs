@@ -28,9 +28,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 
 use mlx_rs::error::Exception;
@@ -160,6 +160,21 @@ impl Store {
         self.map.insert(key, s);
         self.push_front(s);
     }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.map.shrink_to_fit();
+        self.keys.clear();
+        self.keys.shrink_to_fit();
+        self.data.clear();
+        self.data.shrink_to_fit();
+        self.prev.clear();
+        self.prev.shrink_to_fit();
+        self.next.clear();
+        self.next.shrink_to_fit();
+        self.head = NIL;
+        self.tail = NIL;
+    }
 }
 
 /// What a reader has done since it was opened.
@@ -184,8 +199,16 @@ pub struct Rows {
 #[repr(C, align(16384))]
 struct Aligned([u8; 16384]);
 
+struct RamShard {
+    share: Share,
+    lo: u64,
+    hi: u64,
+    data: Vec<u8>,
+}
+
 /// One table of one layer, read by row.
 pub struct RowReader {
+    path: PathBuf,
     codes: File,
     codes_at: u64,
     width: usize,
@@ -193,6 +216,7 @@ pub struct RowReader {
     scales: Vec<u8>,
     groups: usize,
     store: Mutex<Store>,
+    ram: RwLock<Option<RamShard>>,
     opts: ReaderOptions,
     pub stats: Stats,
 }
@@ -242,7 +266,94 @@ impl RowReader {
                 return Err(err("F_NOCACHE was refused for the table"));
             }
         }
-        Ok(Self { codes, codes_at, width, rows, scales, groups, store: Mutex::new(Store::new(opts.store_mb << 20, width)), opts, stats: Stats::default() })
+        Ok(Self {
+            path: path.as_ref().to_path_buf(),
+            codes,
+            codes_at,
+            width,
+            rows,
+            scales,
+            groups,
+            store: Mutex::new(Store::new(opts.store_mb << 20, width)),
+            ram: RwLock::new(None),
+            opts,
+            stats: Stats::default(),
+        })
+    }
+
+    /// Loads this rank's contiguous quarter `[lo, hi)` of the table codes into RAM once (sequentially, past the page
+    /// cache), spot-checking random rows against the file. With 4 ranks each Mac holds ~1/4 of each table (~22.8 GiB
+    /// a table) and `read_part` serves both prefill and decode from RAM with zero SSD reads, locks, or hash lookups.
+    pub fn load_ram_shard(&self, share: Share) -> Result<(usize, f64), Exception> {
+        if share.size == 0 || share.rank >= share.size {
+            return Err(err(format!("rank {} of {} is not a place in a group", share.rank, share.size)));
+        }
+        if let Ok(guard) = self.ram.read() {
+            if let Some(r) = guard.as_ref().filter(|r| r.share == share) {
+                return Ok((r.data.len(), 0.0));
+            }
+        }
+        let t0 = Instant::now();
+        let lo = self.rows * share.rank as u64 / share.size as u64;
+        let hi = self.rows * (share.rank as u64 + 1) / share.size as u64;
+        let count = (hi - lo) as usize;
+        let total = count * self.width;
+        let mut data = vec![0u8; total];
+        let base_off = self.codes_at + lo * self.width as u64;
+        let threads = if total >= (64 << 20) { 4 } else { 1 };
+        let chunk_bytes = total.div_ceil(threads);
+        let f = File::open(&self.path).map_err(|e| err(format!("cannot open {}: {e}", self.path.display())))?;
+        unsafe {
+            if self.opts.direct {
+                fcntl(f.as_raw_fd(), F_NOCACHE, 1);
+            }
+            fcntl(f.as_raw_fd(), F_RDAHEAD, 1);
+        }
+        std::thread::scope(|sc| -> Result<(), Exception> {
+            let mut handles = Vec::with_capacity(threads);
+            for (t, slice) in data.chunks_mut(chunk_bytes.max(1)).enumerate() {
+                let off0 = base_off + (t * chunk_bytes) as u64;
+                let f = &f;
+                handles.push(sc.spawn(move || -> Result<(), Exception> {
+                    let mut at = 0usize;
+                    while at < slice.len() {
+                        let n = (slice.len() - at).min(64 << 20);
+                        f.read_exact_at(&mut slice[at..at + n], off0 + at as u64)
+                            .map_err(|e| err(format!("preloading Engram shard at {}: {e}", off0 + at as u64)))?;
+                        at += n;
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().map_err(|_| err("an Engram RAM preload thread panicked"))??;
+            }
+            Ok(())
+        })?;
+        // Spot-check random rows in [lo, hi) against the file.
+        if count > 0 {
+            let mut x = 0x517C_C1B7_2722_0A95u64 ^ ((share.rank as u64) << 32);
+            let mut one = vec![0u8; self.width];
+            let mut buf = Box::new(Aligned([0u8; 16384]));
+            for _ in 0..4096.min(count) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let rel = (x as usize) % count;
+                let row = lo + rel as u64;
+                self.read_codes(row, &mut one, &mut buf)?;
+                if one[..] != data[rel * self.width..(rel + 1) * self.width] {
+                    return Err(err(format!("Engram RAM shard differs from file at row {row}")));
+                }
+            }
+        }
+        let elapsed = t0.elapsed().as_secs_f64();
+        let mut guard = self.ram.write().map_err(|_| err("the RAM shard lock is poisoned"))?;
+        *guard = Some(RamShard { share, lo, hi, data });
+        if let Ok(mut store) = self.store.lock() {
+            store.clear();
+        }
+        Ok((total, elapsed))
     }
 
     pub fn rows(&self) -> u64 {
@@ -336,7 +447,54 @@ impl RowReader {
         if share.size == 0 || share.rank >= share.size {
             return Err(err(format!("rank {} of {} is not a place in a group", share.rank, share.size)));
         }
+        if ram_on() {
+            let guard = self.ram.read().map_err(|_| err("the RAM shard lock is poisoned"))?;
+            if let Some(ram) = guard.as_ref().filter(|r| r.share == share) {
+                return self.read_from_ram(rows, ram);
+            }
+        }
         self.read_as(rows, Some(share))
+    }
+
+    fn read_from_ram(&self, rows: &[i64], ram: &RamShard) -> Result<Rows, Exception> {
+        let (w, g) = (self.width, self.groups);
+        for &r in rows {
+            if r < 0 || r as u64 >= self.rows {
+                return Err(err(format!("row {r} is outside the table")));
+            }
+        }
+        let mut codes = vec![0u8; rows.len() * w];
+        let mut scales = vec![0u8; rows.len() * g];
+        let (lo, hi, data, all_scales) = (ram.lo, ram.hi, ram.data.as_slice(), self.scales.as_slice());
+        if rows.len() >= 4096 {
+            let threads = 8usize;
+            let per = rows.len().div_ceil(threads);
+            std::thread::scope(|sc| {
+                for (r_chunk, (c_chunk, s_chunk)) in rows.chunks(per).zip(codes.chunks_mut(per * w).zip(scales.chunks_mut(per * g))) {
+                    sc.spawn(move || {
+                        for (i, &r) in r_chunk.iter().enumerate() {
+                            let id = r as u64;
+                            if id >= lo && id < hi {
+                                let off = (id - lo) as usize * w;
+                                c_chunk[i * w..(i + 1) * w].copy_from_slice(&data[off..off + w]);
+                            }
+                            s_chunk[i * g..(i + 1) * g].copy_from_slice(&all_scales[id as usize * g..][..g]);
+                        }
+                    });
+                }
+            });
+        } else {
+            for (i, &r) in rows.iter().enumerate() {
+                let id = r as u64;
+                if id >= lo && id < hi {
+                    let off = (id - lo) as usize * w;
+                    codes[i * w..(i + 1) * w].copy_from_slice(&data[off..off + w]);
+                }
+                scales[i * g..(i + 1) * g].copy_from_slice(&all_scales[id as usize * g..][..g]);
+            }
+        }
+        self.stats.distinct.fetch_add(rows.len() as u64, Ordering::Relaxed);
+        Ok(Rows { codes, width: w, scales, groups: g })
     }
 
     /// Keeps the rows the other ranks read in this rank's store: `codes` holds the rows of `rows` in order, as the
@@ -461,4 +619,25 @@ fn gcd_reads() -> bool {
 /// Drive misses on GCD's pool (true) or on threads made for the read (false), from now on.
 pub fn set_gcd(on: bool) {
     GCD.store(on as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `read_part` serves from preloaded contiguous RAM shards (`DSV41_ENGRAM_RAM=1` or the `engram_ram` switch).
+static RAM_ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn ram_on() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match RAM_ON.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            // Default on for >=4-rank clusters (RankModel::load only preloads when size >= 4; DSV41_ENGRAM_RAM=0 disables).
+            let on = std::env::var("DSV41_ENGRAM_RAM").map(|v| v != "0").unwrap_or(true);
+            RAM_ON.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
+pub fn set_ram(on: bool) {
+    RAM_ON.store(on as u8, std::sync::atomic::Ordering::Relaxed);
 }

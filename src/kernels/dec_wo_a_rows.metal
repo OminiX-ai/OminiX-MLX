@@ -14,10 +14,10 @@ constexpr int NT = NSG * NR, NTHR = NSG * 32, TILES = OL / NT, KW = HPG * D / 4,
 constexpr int PITCH = D + 8;
 const uint row0 = uint(g) * OL + uint(tile * NT) + sg * NR;
 
-threadgroup float4 xs[NAX ? R * PITCH / 8 : R * D4];
+threadgroup float4 xs[NAX == 2 ? R * PITCH / 4 : (NAX == 1 ? R * PITCH / 8 : R * D4)];
 threadgroup float coef[R * (S + 1)];
 
-if constexpr (NAX) {
+if constexpr (NAX > 0) {
   const short qid = short(lane >> 2);
   const short fm = (qid & 4) | short((lane >> 1) & 3);
   const short f4 = (qid & 2) | short(lane & 1);
@@ -44,6 +44,7 @@ if constexpr (NAX) {
   }
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
   threadgroup uint* xw = (threadgroup uint*)xs;
+  constexpr int HALF = R * (PITCH / 2);
   for (int it = tid; it < R * (D / 2); it += NTHR) {
     const int m = it / (D / 2), p = it % (D / 2);
     const uint base = (uint(m) * H + h) * S;
@@ -56,14 +57,29 @@ if constexpr (NAX) {
       const float c0 = metal::fast::cos(t0), n0 = metal::fast::sin(t0);
       o = float2(o.x * c0 - o.y * n0, o.x * n0 + o.y * c0);
     }
-    xw[m * (PITCH / 2) + p] = uint(as_type<ushort>(bfloat(o.x))) | (uint(as_type<ushort>(bfloat(o.y))) << 16);
+    if constexpr (NAX == 2) {
+      const bfloat hx = bfloat(o.x), hy = bfloat(o.y);
+      const bfloat lx = bfloat(o.x - float(hx)), ly = bfloat(o.y - float(hy));
+      xw[m * (PITCH / 2) + p] = uint(as_type<ushort>(hx)) | (uint(as_type<ushort>(hy)) << 16);
+      xw[HALF + m * (PITCH / 2) + p] = uint(as_type<ushort>(lx)) | (uint(as_type<ushort>(ly)) << 16);
+    } else {
+      xw[m * (PITCH / 2) + p] = uint(as_type<ushort>(bfloat(o.x))) | (uint(as_type<ushort>(bfloat(o.y))) << 16);
+    }
   }
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
   const bool live = int(fm) < R;
   float acc[16];
   for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
-  dsv41_nax_mxfp8<D / 64, 4, 2, 8>(acc, rows, first, (const threadgroup uint4*)(xw + (live ? int(fm) : 0) * (PITCH / 2)) + f4 * 2, live);
+  if constexpr (NAX == 2) {
+    dsv41_nax_mxfp8_hilo<D / 64, 4, 2, 8>(
+      acc, rows, first,
+      (const threadgroup uint4*)(xw + (live ? int(fm) : 0) * (PITCH / 2)) + f4 * 2,
+      (const threadgroup uint4*)(xw + HALF + (live ? int(fm) : 0) * (PITCH / 2)) + f4 * 2,
+      live);
+  } else {
+    dsv41_nax_mxfp8<D / 64, 4, 2, 8>(acc, rows, first, (const threadgroup uint4*)(xw + (live ? int(fm) : 0) * (PITCH / 2)) + f4 * 2, live);
+  }
   if (live) {
     const uint col = row0 + uint(f4) * 4u;
     for (int i = 0; i < 4; ++i) {

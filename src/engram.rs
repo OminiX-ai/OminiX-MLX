@@ -323,6 +323,59 @@ impl Engram {
         Ok(out)
     }
 
+    /// Fuses multiple tables' shared decode lookups into ONE cross-rank `all_sum` and ONE `dequantize_mxfp8` launch,
+    /// returning each table's `[tokens, ROWS * width]` bf16 array (bit-identical to calling `rows_summed` per table).
+    pub fn rows_summed_many(raws: Vec<RawRows>, group: Option<&crate::dist::Group>) -> Result<Vec<Array>, Exception> {
+        if raws.is_empty() {
+            return Ok(Vec::new());
+        }
+        if raws.len() == 1 {
+            return Ok(vec![Self::rows_summed(raws.into_iter().next().expect("one"), group)?]);
+        }
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let mode = *MODE.get_or_init(|| std::env::var("DSV41_ENGRAM_GPU_DECODE").ok().and_then(|v| v.parse().ok()).unwrap_or(1));
+        let (width, groups) = (raws[0].width, raws[0].groups);
+        let fits = mode == 1
+            && groups > 0
+            && width % groups == 0
+            && width / groups == 32
+            && width % 4 == 0
+            && raws.iter().all(|r| r.width == width && r.groups == groups);
+        if !fits {
+            return raws.into_iter().map(|r| Self::rows_summed(r, group)).collect();
+        }
+        let total_codes: usize = raws.iter().map(|r| r.codes.len()).sum();
+        let total_scales: usize = raws.iter().map(|r| r.scales.len()).sum();
+        let mut codes_buf = Vec::with_capacity(total_codes);
+        let mut scales_buf = Vec::with_capacity(total_scales);
+        let mut tok_counts = Vec::with_capacity(raws.len());
+        for raw in &raws {
+            if raw.scales.contains(&255) {
+                return Err(err("NaN scale in an Engram row"));
+            }
+            codes_buf.extend_from_slice(&raw.codes);
+            scales_buf.extend_from_slice(&raw.scales);
+            tok_counts.push(raw.tokens as i32);
+        }
+        let n = (codes_buf.len() / width) as i32;
+        let mut codes = Array::from_slice(&codes_buf, &[n, width as i32]);
+        if let Some(g) = group {
+            codes = g.all_sum(&codes)?;
+        }
+        let words = crate::ffi::view_as(&codes, Dtype::Uint32)?;
+        let scales = Array::from_slice(&scales_buf, &[n, groups as i32]);
+        let values = crate::ffi::dequantize_mxfp8(&words, &scales, Dtype::Float32)?;
+        let total_toks: i32 = tok_counts.iter().sum();
+        let all = values.reshape(&[total_toks, (ROWS * width) as i32])?.as_dtype(Dtype::Bfloat16)?;
+        let mut out = Vec::with_capacity(tok_counts.len());
+        let mut off = 0i32;
+        for t in tok_counts {
+            out.push(all.index((off..off + t, ..)));
+            off += t;
+        }
+        Ok(out)
+    }
+
     /// The stream `h` [tokens, copies, dim] with each token's value added under its gates.
     pub fn forward(&self, h: &Array, row_ids: &[i64]) -> Result<(Array, EngramTrace), Exception> {
         self.forward_rows(h, self.rows(row_ids)?)
@@ -410,5 +463,41 @@ impl Engram {
         let gate = r#where(&dot.eq(&zero)?, &sigmoid(Array::from_slice(&[0.001f32], &[1]))?, &sigmoid(&signed)?)?; // [tokens, copies]
         let out = x.add(gate.expand_dims(-1)?.multiply(value.expand_dims(-2)?)?)?.as_dtype(h.dtype())?;
         Ok((out, EngramTrace { rows, kv, gate }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_summed_many_matches_individual_rows_summed() {
+        let make = |seed: u64, tokens: usize| {
+            let mut x = seed;
+            let width = 256usize;
+            let groups = 8usize;
+            let nrows = tokens * ROWS;
+            let mut codes = vec![0u8; nrows * width];
+            for b in &mut codes {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // Valid e4m3 (exponent < 15)
+                *b = ((x & 0x80) | (((x >> 3) % 14) << 3) | (x & 7)) as u8;
+            }
+            let scales = vec![126u8; nrows * groups];
+            RawRows { codes, width, scales, groups, tokens }
+        };
+        let r0 = make(0x1111_2222_3333_4444, 5);
+        let r1 = make(0x5555_6666_7777_8888, 5);
+        let s0 = Engram::rows_summed(RawRows { codes: r0.codes.clone(), width: r0.width, scales: r0.scales.clone(), groups: r0.groups, tokens: r0.tokens }, None).unwrap();
+        let s1 = Engram::rows_summed(RawRows { codes: r1.codes.clone(), width: r1.width, scales: r1.scales.clone(), groups: r1.groups, tokens: r1.tokens }, None).unwrap();
+        let pair = Engram::rows_summed_many(vec![r0, r1], None).unwrap();
+        assert_eq!(pair.len(), 2);
+        for (a, b) in [(&s0, &pair[0]), (&s1, &pair[1])] {
+            let diff = a.as_dtype(Dtype::Float32).unwrap().subtract(&b.as_dtype(Dtype::Float32).unwrap()).unwrap().abs().unwrap().max(None).unwrap();
+            diff.eval().unwrap();
+            assert_eq!(diff.item::<f32>(), 0.0, "fused rows_summed_many must be bit-identical");
+        }
     }
 }

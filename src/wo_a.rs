@@ -34,11 +34,9 @@ pub fn max_rows() -> i32 {
     *R.get_or_init(|| std::env::var("DSV41_WO_A_TILE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(6).clamp(1, 8))
 }
 
-/// The matrix units' path at run time (the server's `wo_a_nax` switch; `DSV41_WO_A_NAX=0` turns it off for good):
-/// it rounds the merged heads to bf16 before the product, so from four rows a row's result depends on its launch's
-/// other rows (`--stacked-diff`: a session beside three others parted from itself alone at layer 0's `wo_a`, 6.5e-3;
-/// with the vector units every width is row-exact).
-pub static NAX_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// The matrix units' path at run time (the server's `wo_a_nax` switch: 0 = f32 vector units, 1 = single-bf16 NAX,
+/// 2 = hi/lo bf16 split NAX matching f32 precision at NAX speed; `DSV41_WO_A_NAX=0` turns NAX off for good).
+pub static NAX_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
 pub struct WoA {
     kernel: MetalKernel,
@@ -56,6 +54,11 @@ impl WoA {
         let counters: Vec<Array> = (0..16).map(|_| Array::from_slice(&[0u32; COUNTER_WORDS as usize], &[COUNTER_WORDS])).collect();
         for c in &counters {
             c.eval()?;
+        }
+        if let Ok(v) = std::env::var("DSV41_WO_A_NAX") {
+            if let Ok(m) = v.parse::<u8>() {
+                NAX_MODE.store(m.min(2), std::sync::atomic::Ordering::Relaxed);
+            }
         }
         Ok(Self {
             kernel: MetalKernel::new("dsv41_dec_wo_a", &INS, &OUTS, include_str!("kernels/dec_wo_a.metal"), HEADER)?,
@@ -97,8 +100,8 @@ impl WoA {
             return Ok(None);
         }
         let hpg = heads / groups;
-        let nax = self.nax && rows >= 4 && NAX_ON.load(std::sync::atomic::Ordering::Relaxed);
-        let (nsg, nr) = if nax { (4, 32) } else { (8, 8) };
+        let nax = if self.nax && rows >= 4 { NAX_MODE.load(std::sync::atomic::Ordering::Relaxed).min(2) } else { 0 };
+        let (nsg, nr) = if nax > 0 { (4, 32) } else { (8, 8) };
         let nt = nsg * nr;
         if ol < nt || ol % nt != 0 || groups * (ol / nt) > COUNTER_WORDS || ws[2] * 4 != hpg * d || sink.size() as i32 != heads || inv.size() as i32 != rd / 2 {
             return Ok(None);
@@ -118,5 +121,71 @@ impl WoA {
             },
         )?;
         Ok(Some(res[0].clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wo_a_hilo_nax_matches_f32_vector() {
+        let wo = WoA::new().expect("wo_a");
+        let (rows, heads, splits, d, groups, ol, rd) = (6i32, 4i32, 2i32, 512i32, 1i32, 128i32, 64i32);
+        let hpg = heads / groups;
+        let kw = (hpg * d / 4) as usize;
+        let kg = (hpg * d / 32) as usize;
+        let mut s = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut acc_v = Vec::with_capacity((rows * heads * splits * d) as usize);
+        for _ in 0..rows * heads * splits * d {
+            acc_v.push(((next() % 20001) as f32 / 10000.0) - 1.0);
+        }
+        let p = Partials {
+            acc: Array::from_slice(&acc_v, &[rows, heads, splits, d]),
+            m: Array::from_slice(&vec![0.1f32; (rows * heads * splits) as usize], &[rows, heads, splits]),
+            l: Array::from_slice(&vec![1.0f32; (rows * heads * splits) as usize], &[rows, heads, splits]),
+            splits,
+        };
+        let sink = Array::from_slice(&vec![-10.0f32; heads as usize], &[heads]);
+        let inv = Array::from_slice(&(0..rd / 2).map(|k| 10000.0f32.powf((2 * k) as f32 / rd as f32)).collect::<Vec<_>>(), &[rd / 2]);
+        let mut w_v = Vec::with_capacity((groups * ol) as usize * kw);
+        for _ in 0..(groups * ol) as usize * kw {
+            // Valid non-NaN e4m3 bytes (exponent < 15)
+            let b = |x: u64| ((x & 0x80) | (((x >> 3) % 14) << 3) | (x & 7)) as u32;
+            let r = next();
+            w_v.push(b(r) | (b(r >> 8) << 8) | (b(r >> 16) << 16) | (b(r >> 24) << 24));
+        }
+        let w = Array::from_slice(&w_v, &[groups, ol, kw as i32]);
+        let scales = Array::from_slice(&vec![125u8; (groups * ol) as usize * kg], &[groups, ol, kg as i32]);
+        let pos = [10, 21, 32, 43, 54, 65];
+
+        let run_mode = |rows_path: bool, mode: u8| {
+            NAX_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+            let out = if rows_path {
+                wo.run_rows(&p, &sink, &pos, &inv, rd, &w, &scales, Dtype::Float32).unwrap().unwrap()
+            } else {
+                wo.run(&p, &sink, 10, &inv, rd, &w, &scales, Dtype::Float32).unwrap().unwrap()
+            };
+            out.eval().unwrap();
+            out.as_slice::<f32>().to_vec()
+        };
+        let max_err = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        for rows_path in [false, true] {
+            let ref_f32 = run_mode(rows_path, 0);
+            let nax_bf16 = run_mode(rows_path, 1);
+            let nax_hilo = run_mode(rows_path, 2);
+            let max_mag = ref_f32.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+            let err1 = max_err(&ref_f32, &nax_bf16) / max_mag;
+            let err2 = max_err(&ref_f32, &nax_hilo) / max_mag;
+            eprintln!("wo_a (rows={rows_path}) rel err vs f32 vector: single-bf16={err1:.3e}, hi/lo={err2:.3e} ({:.0}x better)", err1 / err2.max(1e-12));
+            assert!(err2 < err1 * 0.01 && err2 < 1e-4, "hi/lo NAX rel err {err2:.3e} should beat single-bf16 {err1:.3e}");
+        }
+        NAX_MODE.store(1, std::sync::atomic::Ordering::Relaxed);
     }
 }

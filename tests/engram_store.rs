@@ -157,3 +157,43 @@ fn four_ranks_read_a_call_once_between_them() {
     assert!(ranks[0].adopt(&ids, &sum[1..], Share { rank: 0, size: 4 }).is_err());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn ram_sharded_reads_match_whole_without_drive_io() {
+    let dir = std::env::temp_dir().join(format!("dsv41_engram_ram_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("table.safetensors");
+    write_table(&path);
+    let opts = ReaderOptions { threads: 4, store_mb: 0, direct: false };
+    let whole = RowReader::open(&path, "t.weight", "t.scales", opts).unwrap();
+    let ranks: Vec<RowReader> = (0..4)
+        .map(|r| {
+            let rd = RowReader::open(&path, "t.weight", "t.scales", opts).unwrap();
+            rd.load_ram_shard(Share { rank: r as u8, size: 4 }).unwrap();
+            rd
+        })
+        .collect();
+    let mut x = 0x1357_9BDF_2468_ACE0u64;
+    let ids: Vec<i64> = (0..5000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % ROWS as u64) as i64
+        })
+        .collect();
+    let want = whole.read(&ids).unwrap();
+    deepseek_v41_mlx::engram_store::set_ram(true);
+    let parts: Vec<_> = ranks.iter().enumerate().map(|(r, rd)| rd.read_part(&ids, Share { rank: r as u8, size: 4 }).unwrap()).collect();
+    deepseek_v41_mlx::engram_store::set_ram(false);
+    let mut sum = vec![0u8; want.codes.len()];
+    for (r, p) in parts.iter().enumerate() {
+        assert_eq!(p.scales, want.scales);
+        assert_eq!(ranks[r].stats.from_drive.load(std::sync::atomic::Ordering::Relaxed), 0, "rank {r} touched the drive in RAM mode");
+        for (s, &b) in sum.iter_mut().zip(&p.codes) {
+            *s = s.wrapping_add(b);
+        }
+    }
+    assert_eq!(sum, want.codes, "RAM-sharded parts must sum byte-exact to the table");
+    std::fs::remove_dir_all(&dir).ok();
+}

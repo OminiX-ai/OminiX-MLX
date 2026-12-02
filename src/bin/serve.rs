@@ -151,7 +151,7 @@ fn worker_loop(eng: &mut Engine, addr: &str, rank: i32, group: Option<&Group>) -
         if matches!(op, Op::Warm) {
             log(&format!("rank {rank}: warming"));
         }
-        let is_step = matches!(op, Op::Step { .. } | Op::CopyStep { .. });
+        let is_step = matches!(op, Op::Step { .. } | Op::CopyStep { .. } | Op::GroupCopyStep { .. });
         if is_step {
             if let Some(t) = after_step.take() {
                 waited += (got - t).as_secs_f64();
@@ -191,34 +191,102 @@ struct Request {
     copy_history: Option<CopyHistory>,
     copy_proposed: usize,
     copy_accepted: usize,
+    /// Unlocked after a verified 16-token copy hit (lets `copy_min_match < 16` shorten matches during real edits
+    /// without causing false-positive 8-token triggers or extra prompt indexing on prose).
+    copy_armed: bool,
 }
 
 const COPY_MATCH: usize = 16;
+const COPY_SHORT: usize = 8;
 
 /// History contains the original prompt and only the committed output of this request.
 #[derive(Default)]
 struct CopyHistory {
     tokens: Vec<i32>,
     following: HashMap<[i32; COPY_MATCH], usize>,
+    following8: HashMap<[i32; COPY_SHORT], usize>,
+    short_indexed: bool,
 }
 
 impl CopyHistory {
+    fn from_tokens(prompt: &[i32], extra: impl Iterator<Item = i32>) -> Self {
+        let cap = prompt.len() + 64;
+        let mut h = Self {
+            tokens: Vec::with_capacity(cap),
+            following: HashMap::with_capacity(prompt.len()),
+            following8: HashMap::new(),
+            short_indexed: false,
+        };
+        for &t in prompt {
+            h.push(t);
+        }
+        for t in extra {
+            h.push(t);
+        }
+        h
+    }
+
     fn push(&mut self, token: i32) {
         if let Some(suffix) = self.suffix().copied() {
             self.following.insert(suffix, self.tokens.len());
         }
+        if self.short_indexed {
+            if let Some(short) = self.suffix8().copied() {
+                self.following8.insert(short, self.tokens.len());
+            }
+        }
         self.tokens.push(token);
+    }
+
+    fn ensure_short_index(&mut self) {
+        if self.short_indexed {
+            return;
+        }
+        self.short_indexed = true;
+        if self.tokens.len() <= COPY_SHORT {
+            return;
+        }
+        self.following8.reserve(self.tokens.len() - COPY_SHORT);
+        for i in COPY_SHORT..self.tokens.len() {
+            let key: [i32; COPY_SHORT] = self.tokens[i - COPY_SHORT..i].try_into().expect("8");
+            self.following8.insert(key, i);
+        }
     }
 
     fn suffix(&self) -> Option<&[i32; COPY_MATCH]> {
         self.tokens.get(self.tokens.len().checked_sub(COPY_MATCH)?..)?.try_into().ok()
     }
 
-    fn draft(&self, limit: usize) -> Option<&[i32]> {
-        let &start = self.following.get(self.suffix()?)?;
-        // A short repeated motif should not replace a useful DSpark round with a one-row proposal.
-        let len = limit.min(self.tokens.len() - start);
-        (len >= 4).then(|| &self.tokens[start..start + len])
+    fn suffix8(&self) -> Option<&[i32; COPY_SHORT]> {
+        self.tokens.get(self.tokens.len().checked_sub(COPY_SHORT)?..)?.try_into().ok()
+    }
+
+    #[cfg(test)]
+    fn draft(&mut self, limit: usize) -> Option<&[i32]> {
+        self.draft_min(limit, COPY_MATCH)
+    }
+
+    /// Suffix lookup with configurable minimum match length (`COPY_SHORT..=COPY_MATCH`): prefers an exact 16-token
+    /// match, then falls back to an 8-token match whose proposal length is scaled to the matched suffix length.
+    fn draft_min(&mut self, limit: usize, min_match: usize) -> Option<&[i32]> {
+        if let Some(&start) = self.suffix().and_then(|s| self.following.get(s)) {
+            let len = limit.min(self.tokens.len() - start);
+            return (len >= 4).then(|| &self.tokens[start..start + len]);
+        }
+        if min_match < COPY_MATCH {
+            self.ensure_short_index();
+            let &start = self.following8.get(self.suffix8()?)?;
+            let n = self.tokens.len();
+            let mut matched = COPY_SHORT;
+            while matched < COPY_MATCH && start > matched && n > matched && self.tokens[start - 1 - matched] == self.tokens[n - 1 - matched] {
+                matched += 1;
+            }
+            if matched >= min_match {
+                let len = limit.min(matched).min(n - start);
+                return (len >= 4).then(|| &self.tokens[start..start + len]);
+            }
+        }
+        None
     }
 }
 
@@ -417,7 +485,7 @@ fn admitted(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, toke
         }
     };
     log(&format!("admit slot {slot}: prompt {} tokens, {} from the cache, read {} {how}in {:.2} s", job.prompt.len(), start, job.prompt.len() - start, t.elapsed().as_secs_f64()));
-    let mut r = Request { split: ThinkSplit::new(job.thinking), job, slot, detok: Detok::default(), generated: 0, reasoning_tokens: 0, cached: start, held: String::new(), done: None, unindexed: Vec::new(), copy_history: None, copy_proposed: 0, copy_accepted: 0 };
+    let mut r = Request { split: ThinkSplit::new(job.thinking), job, slot, detok: Detok::default(), generated: 0, reasoning_tokens: 0, cached: start, held: String::new(), done: None, unindexed: Vec::new(), copy_history: None, copy_proposed: 0, copy_accepted: 0, copy_armed: false };
     for (_, toks) in &out {
         for &t in toks {
             emit(&mut r, tokens, t);
@@ -532,7 +600,7 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
     let mut engram_seen = deepseek_v41_mlx::model::TIMES[4].load(std::sync::atomic::Ordering::Relaxed);
     let mut reads_seen = eng.model_engram_reads();
     let (mut b_wait_seen, mut b_reads_seen) = (engram_seen, reads_seen);
-    let mut g_seen: (Vec<u64>, Vec<u64>) = (vec![0; 3], vec![0; 3]);
+    let mut g_seen: (Vec<u64>, Vec<u64>, Vec<u64>) = (vec![0; 3], vec![0; 3], vec![0; 4]);
     let mut waiting: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
     // boundary admission (`DSV41_BOUNDARY=1` or the `boundary` switch at 1: on): a stable part of more than `long_read`
     // tokens to read (`DSV41_LONG_READ`, default 20,480) is read one call a part; between parts up to `bmax`
@@ -549,7 +617,9 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
     let mut read_share_pct = envu("DSV41_READ_SHARE_PCT", 0).min(50);
     // Keep widths fixed for a long read once started so Engram can prefetch the next part.
     let mut read_chunk_tokens = envu("DSV41_READ_CHUNK_TOKENS", 0);
-    let mut copy_width = envu("DSV41_COPY_WIDTH", 0).min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS - 1);
+    let mut copy_width = envu("DSV41_COPY_WIDTH", 8).min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS - 1);
+    let mut group_copy_width = envu("DSV41_GROUP_COPY_WIDTH", 8).min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS - 1);
+    let mut copy_min_match = envu("DSV41_COPY_MIN_MATCH", COPY_SHORT).clamp(COPY_SHORT, COPY_MATCH);
     // short requests first (`DSV41_SHORT_FIRST=1` or the `short_first` switch; off by default until measured, 2026-11-30):
     // a waiting job with at most `short_max` tokens to read (`DSV41_SHORT_MAX`, 4,096) is admitted ahead of longer
     // waiting jobs, each of which goes next once passed `short_bypass` times (`DSV41_SHORT_BYPASS`, 4)
@@ -588,6 +658,10 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
                 read_chunk_tokens = value.max(0) as usize;
             } else if name == "copy_width" {
                 copy_width = (value.max(0) as usize).min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS - 1);
+            } else if name == "group_copy_width" {
+                group_copy_width = (value.max(0) as usize).min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS - 1);
+            } else if name == "copy_min_match" {
+                copy_min_match = (value.max(0) as usize).clamp(COPY_SHORT, COPY_MATCH);
             } else if name == "short_first" {
                 short_first = value != 0;
             } else if name == "short_max" {
@@ -710,25 +784,60 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
             }
         }
         let lone_between = if n_live == 1 { lone_after.take().map(|t| t.elapsed().as_secs_f64()) } else { None };
-        let mut op = Op::Step { slots };
+        let mut op = Op::Step { slots: slots.clone() };
+        let mut group_copy_slots: Vec<bool> = Vec::new();
         if copy_width > 0 && n_live == 1 {
             let r = &mut live[0];
-            let history = r.copy_history.get_or_insert_with(|| {
-                let mut history = CopyHistory::default();
-                for token in r.job.prompt.iter().copied().chain(r.unindexed.drain(..)) {
-                    history.push(token);
-                }
-                history
-            });
+            let history = r.copy_history.get_or_insert_with(|| CopyHistory::from_tokens(&r.job.prompt, r.unindexed.drain(..)));
             let limit = copy_width.min(r.job.max_tokens.saturating_sub(r.generated + 1));
-            if let Some(drafts) = history.draft(limit) {
+            let eff_min = if r.copy_armed { copy_min_match } else { COPY_MATCH };
+            if let Some(drafts) = history.draft_min(limit, eff_min) {
                 op = Op::CopyStep { slot: r.slot, drafts: drafts.to_vec() };
                 r.copy_proposed += drafts.len();
+            }
+        } else if group_copy_width > 0 && n_live >= 2 && n_live <= deepseek_v41_mlx::serve::group_max().min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS) {
+            let mut copies: Vec<Vec<i32>> = Vec::with_capacity(n_live);
+            let mut any = false;
+            group_copy_slots.reserve(n_live);
+            for r in &mut live {
+                let history = r.copy_history.get_or_insert_with(|| CopyHistory::from_tokens(&r.job.prompt, r.unindexed.drain(..)));
+                let limit = group_copy_width.min(r.job.max_tokens.saturating_sub(r.generated + 1));
+                let eff_min = if r.copy_armed { copy_min_match } else { COPY_MATCH };
+                if let Some(drafts) = history.draft_min(limit, eff_min) {
+                    r.copy_proposed += drafts.len();
+                    copies.push(drafts.to_vec());
+                    group_copy_slots.push(true);
+                    any = true;
+                } else {
+                    copies.push(Vec::new());
+                    group_copy_slots.push(false);
+                }
+            }
+            if any {
+                op = Op::GroupCopyStep { slots, copies };
             }
         }
         let out = run(eng, workers, &op, group)?;
         if matches!(op, Op::CopyStep { .. }) {
-            live[0].copy_accepted += out.first().map_or(0, |(_, t)| t.len().saturating_sub(1));
+            let acc = out.first().map_or(0, |(_, t)| t.len().saturating_sub(1));
+            live[0].copy_accepted += acc;
+            if acc >= 2 {
+                live[0].copy_armed = true;
+            } else if acc == 0 {
+                live[0].copy_armed = false;
+            }
+        } else if matches!(op, Op::GroupCopyStep { .. }) {
+            for (k, (_, t)) in out.iter().enumerate() {
+                if group_copy_slots.get(k).copied().unwrap_or(false) {
+                    let acc = t.len().saturating_sub(1);
+                    live[k].copy_accepted += acc;
+                    if acc >= 2 {
+                        live[k].copy_armed = true;
+                    } else if acc == 0 {
+                        live[k].copy_armed = false;
+                    }
+                }
+            }
         }
         let t_emit = Instant::now();
         if n_live == 1 {
@@ -771,11 +880,14 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
                 // sessions and rows verified a round
                 let gns: Vec<u64> = deepseek_v41_mlx::model::GROUP_ROUND_NS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
                 let gct: Vec<u64> = deepseek_v41_mlx::model::GROUP_ROUND_COUNT.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+                let gdt: Vec<u64> = deepseek_v41_mlx::model::GROUP_DETAIL_NS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
                 let gr = (gct[0] - g_seen.1[0]).max(1) as f64;
-                log(&format!("  group rounds among them: {} rounds, {:.2} sessions and {:.2} rows a round; ms a round: draft {:.2}, verify {:.2}, verdict and commit {:.2}",
+                log(&format!("  group rounds among them: {} rounds, {:.2} sessions and {:.2} rows a round; ms a round: draft {:.2}, verify {:.2}, verdict and commit {:.2} (sync0 {:.3}, picks {:.3}, issue {:.2}, sample {:.2})",
                     gct[0] - g_seen.1[0], (gct[1] - g_seen.1[1]) as f64 / gr, (gct[2] - g_seen.1[2]) as f64 / gr,
-                    (gns[0] - g_seen.0[0]) as f64 / 1e6 / gr, (gns[1] - g_seen.0[1]) as f64 / 1e6 / gr, (gns[2] - g_seen.0[2]) as f64 / 1e6 / gr));
-                g_seen = (gns, gct);
+                    (gns[0] - g_seen.0[0]) as f64 / 1e6 / gr, (gns[1] - g_seen.0[1]) as f64 / 1e6 / gr, (gns[2] - g_seen.0[2]) as f64 / 1e6 / gr,
+                    (gdt[0] - g_seen.2[0]) as f64 / 1e6 / gr, (gdt[1] - g_seen.2[1]) as f64 / 1e6 / gr,
+                    (gdt[2] - g_seen.2[2]) as f64 / 1e6 / gr, (gdt[3] - g_seen.2[3]) as f64 / 1e6 / gr));
+                g_seen = (gns, gct, gdt);
                 acc = (0.0, 0.0, 0.0, acc.3);
             }
         }
@@ -849,6 +961,20 @@ fn sse(c: &mut TcpStream, v: &Value) -> bool {
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+fn is_known_switch(name: &str) -> bool {
+    [
+        "group_rounds", "group_max", "engram_gcd", "admit_per_step", "group_row_us",
+        "group_never_skip", "noise_fused", "group_verify_each", "group_fixed", "wo_a_nax",
+        "commit_late", "sample_first", "first_call", "engram_prefetch", "group_len_few",
+        "group_len_many", "boundary", "read_steps", "read_share_pct", "read_chunk_tokens",
+        "copy_width", "group_copy_width", "copy_min_match", "short_first", "short_max",
+        "short_bypass", "moe_tops", "group_stats", "group_row_tie", "group_row_cap",
+        "group_policy_v2", "moe_mapped", "dec_dense", "idx_nax", "attn_wide", "attn_fewest",
+        "markov_sharded", "skip_draft_sync", "engram_decode_share", "engram_ram",
+        "spec_ratio", "draft_temp_pm", "copy_prob_pm",
+    ].contains(&name)
+}
+
 fn handle(mut c: TcpStream, front: Arc<Front>) {
     c.set_nodelay(true).ok();
     let req = match read_request(&mut c) {
@@ -885,7 +1011,7 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
             let (Some(name), Some(value)) = (body.get("name").and_then(|v| v.as_str()), body.get("value").and_then(|v| v.as_i64())) else {
                 return error(&mut c, 400, "a name and an integer value are required");
             };
-            if !["group_rounds", "group_max", "engram_gcd", "admit_per_step", "group_row_us", "group_never_skip", "noise_fused", "group_verify_each", "group_fixed", "wo_a_nax", "commit_late", "sample_first", "first_call", "engram_prefetch", "group_len_few", "group_len_many", "boundary", "read_steps", "read_share_pct", "read_chunk_tokens", "copy_width", "short_first", "short_max", "short_bypass", "moe_tops", "group_stats", "group_row_tie", "group_row_cap", "group_policy_v2", "moe_mapped", "dec_dense", "idx_nax", "attn_wide", "attn_fewest"].contains(&name) {
+            if !is_known_switch(name) {
                 return error(&mut c, 400, &format!("no switch named {name:?}"));
             }
             let (tx, rx) = mpsc::channel();
@@ -1275,5 +1401,50 @@ mod tests {
         assert_eq!(s.entries.len(), 1);
         let mut t = sch(1_000_000, 1, &[(1, 10, 1)]);
         assert_eq!(t.make_room(10, Some(1)), None, "a one-entry cache cannot keep the parent and a new entry");
+    }
+
+    #[test]
+    fn group_copy_step_round_trips() {
+        let op = deepseek_v41_mlx::serve::Op::GroupCopyStep {
+            slots: vec![0, 2, 3],
+            copies: vec![vec![10, 11, 12, 13], vec![], vec![42, 43, 44, 45]],
+        };
+        let line = op.to_line();
+        match deepseek_v41_mlx::serve::Op::from_line(&line).expect("parse group_copy_step") {
+            deepseek_v41_mlx::serve::Op::GroupCopyStep { slots, copies } => {
+                assert_eq!(slots, vec![0, 2, 3]);
+                assert_eq!(copies, vec![vec![10, 11, 12, 13], vec![], vec![42, 43, 44, 45]]);
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn copy_history_short_match_scales_to_matched_length() {
+        let mut h = super::CopyHistory::default();
+        // Prompt has a 10-token motif [100..110] followed by 12 tokens [200..212].
+        for t in (1..=20).chain(100..110).chain(200..212).chain(300..305) {
+            h.push(t);
+        }
+        // Output now repeats only the 10-token motif [100..110] (shorter than 16).
+        for t in 100..110 {
+            h.push(t);
+        }
+        assert_eq!(h.draft_min(12, 16), None, "16-token threshold ignores a 10-token match");
+        assert_eq!(h.draft_min(12, 8), Some(&(200..210).collect::<Vec<_>>()[..]), "8-token threshold matches 10 tokens and scales draft to 10");
+        assert_eq!(h.draft_min(6, 8), Some(&(200..206).collect::<Vec<_>>()[..]), "respects caller limit");
+    }
+
+    #[test]
+    fn phase1_switches_are_accepted() {
+        for name in [
+            "markov_sharded", "skip_draft_sync", "engram_decode_share", "engram_ram",
+            "group_copy_width", "copy_min_match", "spec_ratio", "draft_temp_pm", "copy_prob_pm",
+        ] {
+            assert!(super::is_known_switch(name), "{name} missing from /x/set allowlist");
+        }
+        for name in ["markov_sharded", "skip_draft_sync", "engram_decode_share", "spec_ratio", "draft_temp_pm", "copy_prob_pm"] {
+            assert!(deepseek_v41_mlx::serve::set_switch(name, 0), "{name} missing from serve::set_switch");
+        }
     }
 }

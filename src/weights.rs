@@ -102,8 +102,13 @@ impl Checkpoint {
         })
     }
 
-    /// The n-gram lookup of trunk layer `layer` (1 or 14 in the Flash model): its table stays on disk.
+    /// The n-gram lookup of trunk layer `layer` (1 or 14 in the Flash model): its table stays on disk (or preloads
+    /// 1/4 per rank into RAM when `world_size >= 4` and `DSV41_ENGRAM_RAM != 0`).
     pub fn engram(&mut self, layer: usize) -> Result<crate::engram::Engram, Exception> {
+        self.engram_for(layer, 1)
+    }
+
+    pub fn engram_for(&mut self, layer: usize, world_size: i32) -> Result<crate::engram::Engram, Exception> {
         let p = format!("language_model.layers.{layer}.engram");
         let weight_key = format!("{p}.embed.weight");
         let shard = self.weight_map.get(&weight_key).ok_or_else(|| err(format!("layer {layer} has no Engram table")))?.clone();
@@ -119,6 +124,9 @@ impl Checkpoint {
             Ok(v) if v.starts_with("store") => {
                 let mut parts = v.split(':').skip(1);
                 let mut opts = crate::engram_store::ReaderOptions::default();
+                if world_size >= 4 && crate::engram_store::ram_on() {
+                    opts.store_mb = 0;
+                }
                 if let Some(t) = parts.next().and_then(|t| t.parse().ok()) {
                     opts.threads = t;
                 }
