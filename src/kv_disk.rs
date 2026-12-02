@@ -17,6 +17,9 @@ use mlx_rs::{error::Exception, Array, Dtype};
 
 const MAGIC: &[u8; 8] = b"DSV41KV1";
 const VERSION: u32 = 1;
+const VERSION_STRIPED: u32 = 2;
+/// Max per-rank stripe words gathered in a single TB5 JACCL `all_gather` (128 MiB/rank = 512 MiB gathered, ~160K tokens single-shot).
+const MAX_GATHER_CHUNK_U32: usize = 32 * 1024 * 1024;
 
 #[cfg(target_os = "macos")]
 const F_NOCACHE: i32 = 48;
@@ -128,20 +131,76 @@ pub struct DiskSnapshot {
     pub tokens: Vec<i32>,
     /// Already-evaluated contiguous MLX arrays paired with their descriptors.
     pub tensors: Vec<(TensorDesc, Array)>,
+    /// When `Some((rank, world))` with `world > 1`, writes v2 striped `.kv` holding only this rank's 1/world payload.
+    pub stripe: Option<(u32, u32)>,
+}
+
+/// 4-byte-aligned per-rank stripe length covering `total_payload` across `world` ranks.
+pub fn stripe_len_bytes(total_payload: u64, world: u32) -> u64 {
+    if total_payload == 0 {
+        return 0;
+    }
+    let w = world.max(1) as u64;
+    let raw = (total_payload + w - 1) / w;
+    (raw + 3) & !3
 }
 
 impl DiskSnapshot {
-    /// Exact on-disk `.kv` file size in bytes (matches `write_snapshot` layout).
+    pub fn total_payload_bytes(&self) -> u64 {
+        self.tensors.iter().map(|(d, _)| d.nbytes).sum()
+    }
+
+    /// Exact on-disk `.kv` file size in bytes (matches `write_snapshot` layout for both v1 replicated and v2 striped).
     pub fn estimated_file_bytes(&self) -> u64 {
-        let header: u64 = 8 + 4 + 4 + 4 + 4
+        let base_header: u64 = 8 + 4 + 4 + 4 + 4
             + (self.history.len() as u64) * 24
             + 4 + 1 + 4
             + (self.tokens.len() as u64) * 4
             + 4
             + (self.tensors.len() as u64) * 26;
-        let payload: u64 = self.tensors.iter().map(|(d, _)| d.nbytes).sum();
-        header + payload
+        let payload = self.total_payload_bytes();
+        match self.stripe {
+            Some((_, w)) if w > 1 => base_header + 24 + stripe_len_bytes(payload, w),
+            _ => base_header + payload,
+        }
     }
+}
+
+/// Metadata header of a striped KV entry (shared by L1.5 cluster RAM pool and L2 striped NVMe `.kv` v2 files).
+#[derive(Clone, Debug)]
+pub struct StripedMeta {
+    pub position: i32,
+    pub num_blocks: u32,
+    pub history: Vec<[i64; 3]>,
+    pub main_pos: i32,
+    pub has_main: bool,
+    pub descs: Vec<TensorDesc>,
+    pub total_payload: u64,
+}
+
+/// One rank's 1/world host-RAM stripe of a demoted L1.5 cluster-striped KV cache entry (`kv_ram_stripe=1`).
+pub struct StripedRamEntry {
+    pub meta: StripedMeta,
+    pub stripe_u32: Vec<u32>,
+    pub world: u32,
+}
+
+impl StripedRamEntry {
+    pub fn stripe_bytes(&self) -> u64 {
+        (self.stripe_u32.len() as u64) * 4
+    }
+}
+
+/// Result of parsing a `.kv` file header+payload (v1 replicated local or v2 cluster-striped).
+pub enum ParsedSnapshot {
+    Full(LoadedSnapshot),
+    Striped {
+        meta: StripedMeta,
+        stripe_rank: u32,
+        stripe_world: u32,
+        stripe_u32: Vec<u32>,
+        file_bytes: u64,
+    },
 }
 
 pub struct LoadedSnapshot {
@@ -296,13 +355,58 @@ unsafe fn raw_bytes(a: &Array, dtype_code: u8) -> Result<&[u8], Exception> {
     Ok(std::slice::from_raw_parts(ptr, n))
 }
 
+/// Extracts ONLY this rank's 1/world 4-byte-aligned payload stripe from an evaluated `DiskSnapshot`
+/// without ever allocating a full-size payload buffer.
+pub fn extract_stripe_u32(snap: &DiskSnapshot, rank: u32, world: u32) -> Result<(StripedMeta, Vec<u32>), Exception> {
+    let total_payload = snap.total_payload_bytes();
+    let s_bytes = stripe_len_bytes(total_payload, world) as usize;
+    let s_u32 = s_bytes / 4;
+    let mut out = vec![0u32; s_u32];
+    if s_bytes > 0 {
+        let stripe_start = (rank as u64) * (s_bytes as u64);
+        let stripe_end = stripe_start + (s_bytes as u64);
+        let dst_bytes: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, s_bytes) };
+        let mut cursor = 0u64;
+        for (d, arr) in &snap.tensors {
+            let t_start = cursor;
+            let t_end = cursor + d.nbytes;
+            cursor = t_end;
+            if t_end <= stripe_start || t_start >= stripe_end {
+                continue;
+            }
+            let src = unsafe { raw_bytes(arr, d.dtype) }?;
+            if src.len() as u64 != d.nbytes {
+                return Err(Exception::custom(format!("kv_disk stripe: nbytes mismatch {} vs {}", src.len(), d.nbytes)));
+            }
+            let ov_start = t_start.max(stripe_start);
+            let ov_end = t_end.min(stripe_end);
+            let src_lo = (ov_start - t_start) as usize;
+            let dst_lo = (ov_start - stripe_start) as usize;
+            let len = (ov_end - ov_start) as usize;
+            dst_bytes[dst_lo..dst_lo + len].copy_from_slice(&src[src_lo..src_lo + len]);
+        }
+    }
+    let meta = StripedMeta {
+        position: snap.position,
+        num_blocks: snap.num_blocks,
+        history: snap.history.clone(),
+        main_pos: snap.main_pos,
+        has_main: snap.has_main,
+        descs: snap.tensors.iter().map(|(d, _)| d.clone()).collect(),
+        total_payload,
+    };
+    Ok((meta, out))
+}
+
 /// Writes `snap` atomically (`<hash>.kv.tmp.<pid>` -> `<hash>.kv`) using `F_NOCACHE` to avoid page-cache bloat.
+/// Supports both v1 full-replicated (`snap.stripe == None`) and v2 4x cluster-striped (`snap.stripe == Some((r, w))`).
 pub fn write_snapshot(dir: &Path, snap: &DiskSnapshot) -> Result<u64, String> {
     fs::create_dir_all(dir).map_err(|e| format!("create_dir_all {}: {e}", dir.display()))?;
     let final_path = kv_path(dir, &snap.hash);
     if final_path.exists() {
         return Ok(fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0));
     }
+    let striped = snap.stripe.filter(|&(_, w)| w > 1);
     let tmp_path = dir.join(format!("{}.kv.tmp.{}", snap.hash, std::process::id()));
     let file = File::create(&tmp_path).map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
     set_nocache(&file);
@@ -310,7 +414,17 @@ pub fn write_snapshot(dir: &Path, snap: &DiskSnapshot) -> Result<u64, String> {
 
     let write_res = (|| -> std::io::Result<()> {
         w.write_all(MAGIC)?;
-        w.write_all(&VERSION.to_le_bytes())?;
+        if let Some((rank, world)) = striped {
+            let total_payload = snap.total_payload_bytes();
+            let s_len = stripe_len_bytes(total_payload, world);
+            w.write_all(&VERSION_STRIPED.to_le_bytes())?;
+            w.write_all(&rank.to_le_bytes())?;
+            w.write_all(&world.to_le_bytes())?;
+            w.write_all(&total_payload.to_le_bytes())?;
+            w.write_all(&s_len.to_le_bytes())?;
+        } else {
+            w.write_all(&VERSION.to_le_bytes())?;
+        }
         w.write_all(&snap.position.to_le_bytes())?;
         w.write_all(&snap.num_blocks.to_le_bytes())?;
         w.write_all(&(snap.history.len() as u32).to_le_bytes())?;
@@ -334,16 +448,25 @@ pub fn write_snapshot(dir: &Path, snap: &DiskSnapshot) -> Result<u64, String> {
             }
             w.write_all(&d.nbytes.to_le_bytes())?;
         }
-        for (d, arr) in &snap.tensors {
-            let bytes = unsafe { raw_bytes(arr, d.dtype) }
+        if let Some((rank, world)) = striped {
+            let (_, stripe_u32) = extract_stripe_u32(snap, rank, world)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-            if bytes.len() as u64 != d.nbytes {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("nbytes mismatch: {} vs {}", bytes.len(), d.nbytes),
-                ));
-            }
+            let bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(stripe_u32.as_ptr() as *const u8, stripe_u32.len() * 4)
+            };
             w.write_all(bytes)?;
+        } else {
+            for (d, arr) in &snap.tensors {
+                let bytes = unsafe { raw_bytes(arr, d.dtype) }
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+                if bytes.len() as u64 != d.nbytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("nbytes mismatch: {} vs {}", bytes.len(), d.nbytes),
+                    ));
+                }
+                w.write_all(bytes)?;
+            }
         }
         w.flush()?;
         Ok(())
@@ -363,15 +486,36 @@ pub fn write_snapshot(dir: &Path, snap: &DiskSnapshot) -> Result<u64, String> {
     Ok(len)
 }
 
-/// Fast existence + magic check before loading across all 4 ranks.
+/// Fast existence + magic/version check before loading across all ranks (accepts v1 replicated and v2 striped).
 pub fn has_valid_file(dir: &Path, hash: &str) -> bool {
+    has_valid_file_for(dir, hash, None)
+}
+
+/// Validates magic/version and (for v2 striped files) verifies `(stripe_rank, stripe_world)` matches this rank.
+pub fn has_valid_file_for(dir: &Path, hash: &str, expected_stripe: Option<(u32, u32)>) -> bool {
     let path = kv_path(dir, hash);
     let Ok(mut f) = File::open(&path) else { return false };
     let mut head = [0u8; 12];
-    if f.read_exact(&mut head).is_err() {
+    if f.read_exact(&mut head).is_err() || &head[..8] != MAGIC {
         return false;
     }
-    &head[..8] == MAGIC && u32::from_le_bytes([head[8], head[9], head[10], head[11]]) == VERSION
+    let ver = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
+    match ver {
+        VERSION => true,
+        VERSION_STRIPED => {
+            let mut sh = [0u8; 8];
+            if f.read_exact(&mut sh).is_err() {
+                return false;
+            }
+            let r = u32::from_le_bytes([sh[0], sh[1], sh[2], sh[3]]);
+            let w = u32::from_le_bytes([sh[4], sh[5], sh[6], sh[7]]);
+            match expected_stripe {
+                Some((er, ew)) => r == er && w == ew && w > 1,
+                None => w > 1 && r < w,
+            }
+        }
+        _ => false,
+    }
 }
 
 /// On-disk byte length of an existing `.kv` file (0 if missing).
@@ -479,6 +623,60 @@ pub fn evict_save_enabled() -> bool {
     }
 }
 
+/// 4x cluster-striped L2 SSD persistence (`kv_disk_striped`, `DSV41_KV_DISK_STRIPED=0|1`, default 1, e24 verified):
+/// each rank stores only 1/world of the bit-identical MLA KV payload (4x unique cluster SSD capacity & 4x less
+/// SSD wear) and reconstructs on hit via parallel 1/world NVMe read + one TB5 JACCL `all_gather` (up to 13.4 GB/s).
+pub static KV_DISK_STRIPED: AtomicU8 = AtomicU8::new(2);
+
+pub fn striped_enabled() -> bool {
+    match KV_DISK_STRIPED.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_KV_DISK_STRIPED").map(|v| v != "0").unwrap_or(true);
+            KV_DISK_STRIPED.store(on as u8, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// L1.5 4x cluster-striped parked RAM KV pool (`kv_ram_stripe`, `DSV41_KV_RAM_STRIPE=0|1`, default 1, e24 verified):
+/// demotes evicted L1 RAM entries to host-RAM 1/world byte stripes (freeing 75% RAM immediately; 4x unique RAM KV
+/// capacity with zero SSD write wear) and restores on hit via TB5 JACCL `all_gather` (up to 18.2 GB/s).
+pub static KV_RAM_STRIPE: AtomicU8 = AtomicU8::new(2);
+
+pub fn ram_stripe_enabled() -> bool {
+    match KV_RAM_STRIPE.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_KV_RAM_STRIPE").map(|v| v != "0").unwrap_or(true);
+            KV_RAM_STRIPE.store(on as u8, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Per-rank host-RAM budget in MiB for L1.5 striped cluster RAM (`kv_ram_stripe_mb`, `DSV41_KV_RAM_STRIPE_MB`,
+/// default 32768 MiB = 32 GB/Mac -> 128 GB unique parked KV across 4 Macs ~ 36M extra tokens).
+pub static KV_RAM_STRIPE_MB: AtomicU64 = AtomicU64::new(0);
+
+pub fn max_ram_stripe_bytes() -> u64 {
+    let mb = match KV_RAM_STRIPE_MB.load(Ordering::Relaxed) {
+        0 => {
+            let m = std::env::var("DSV41_KV_RAM_STRIPE_MB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(32_768)
+                .max(1);
+            KV_RAM_STRIPE_MB.store(m, Ordering::Relaxed);
+            m
+        }
+        v => v,
+    };
+    mb.saturating_mul(1u64 << 20)
+}
+
 /// Fast 64-bit FNV-1a key over the first 256 tokens for O(1) prefix-bucketed disk lookup across 1,000+ users.
 pub fn prefix_bucket_key(tokens: &[i32]) -> u64 {
     let n = tokens.len().min(256);
@@ -544,8 +742,38 @@ pub fn read_raw_file(dir: &Path, hash: &str) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
-/// Parses an already-read `.kv` byte buffer into fresh MLX arrays.
-pub fn parse_snapshot_bytes(raw: &[u8], hash: &str) -> Result<LoadedSnapshot, Exception> {
+/// Materializes fresh MLX arrays from `meta` descriptors and the contiguous `full_bytes` payload (`>= total_payload`).
+pub fn materialize_loaded_snapshot(meta: StripedMeta, full_bytes: &[u8], file_bytes: u64) -> Result<LoadedSnapshot, Exception> {
+    if (full_bytes.len() as u64) < meta.total_payload {
+        return Err(Exception::custom("kv_disk: truncated reconstructed payload"));
+    }
+    let mut cur = &full_bytes[..meta.total_payload as usize];
+    let mut tensors = Vec::with_capacity(meta.descs.len());
+    for d in meta.descs {
+        let nb = d.nbytes as usize;
+        if cur.len() < nb {
+            return Err(Exception::custom("kv_disk: truncated tensor payload"));
+        }
+        let slice = &cur[..nb];
+        cur = &cur[nb..];
+        let dt = code_to_dtype(d.dtype)?;
+        let sh = &d.shape[..d.ndim as usize];
+        let arr = unsafe { Array::from_raw_data(slice.as_ptr() as *const c_void, sh, dt) };
+        tensors.push((d, arr));
+    }
+    Ok(LoadedSnapshot {
+        position: meta.position,
+        num_blocks: meta.num_blocks,
+        history: meta.history,
+        main_pos: meta.main_pos,
+        has_main: meta.has_main,
+        tensors,
+        file_bytes,
+    })
+}
+
+/// Parses an already-read `.kv` byte buffer (supporting BOTH v1 replicated and v2 cluster-striped formats).
+pub fn parse_snapshot_any(raw: &[u8], hash: &str) -> Result<ParsedSnapshot, Exception> {
     let file_bytes = raw.len() as u64;
     let mut cur: &[u8] = raw;
     let io_err = |e: std::io::Error| Exception::custom(format!("parse {hash}: {e}"));
@@ -555,9 +783,17 @@ pub fn parse_snapshot_bytes(raw: &[u8], hash: &str) -> Result<LoadedSnapshot, Ex
         return Err(Exception::custom("kv_disk: bad magic"));
     }
     let version = read_u32(&mut cur).map_err(io_err)?;
-    if version != VERSION {
-        return Err(Exception::custom(format!("kv_disk: unsupported version {version}")));
-    }
+    let stripe_hdr = match version {
+        VERSION => None,
+        VERSION_STRIPED => {
+            let sr = read_u32(&mut cur).map_err(io_err)?;
+            let sw = read_u32(&mut cur).map_err(io_err)?;
+            let tp = read_u64(&mut cur).map_err(io_err)?;
+            let sl = read_u64(&mut cur).map_err(io_err)?;
+            Some((sr, sw, tp, sl))
+        }
+        _ => return Err(Exception::custom(format!("kv_disk: unsupported version {version}"))),
+    };
     let position = read_i32(&mut cur).map_err(io_err)?;
     let num_blocks = read_u32(&mut cur).map_err(io_err)?;
     let num_history = read_u32(&mut cur).map_err(io_err)? as usize;
@@ -578,6 +814,7 @@ pub fn parse_snapshot_bytes(raw: &[u8], hash: &str) -> Result<LoadedSnapshot, Ex
 
     let n_tensors = read_u32(&mut cur).map_err(io_err)? as usize;
     let mut descs = Vec::with_capacity(n_tensors);
+    let mut total_payload = 0u64;
     for _ in 0..n_tensors {
         let mut h4 = [0u8; 4];
         cur.read_exact(&mut h4).map_err(io_err)?;
@@ -585,6 +822,7 @@ pub fn parse_snapshot_bytes(raw: &[u8], hash: &str) -> Result<LoadedSnapshot, Ex
         cur.read_exact(&mut lb).map_err(io_err)?;
         let shape = [read_i32(&mut cur).map_err(io_err)?, read_i32(&mut cur).map_err(io_err)?, read_i32(&mut cur).map_err(io_err)?];
         let nbytes = read_u64(&mut cur).map_err(io_err)?;
+        total_payload = total_payload.saturating_add(nbytes);
         descs.push(TensorDesc {
             tag: h4[0],
             dtype: h4[1],
@@ -595,20 +833,67 @@ pub fn parse_snapshot_bytes(raw: &[u8], hash: &str) -> Result<LoadedSnapshot, Ex
         });
     }
 
-    let mut tensors = Vec::with_capacity(n_tensors);
-    for d in descs {
-        let nb = d.nbytes as usize;
-        if cur.len() < nb {
-            return Err(Exception::custom("kv_disk: truncated tensor payload"));
+    let meta = StripedMeta { position, num_blocks, history, main_pos, has_main, descs, total_payload };
+    if let Some((sr, sw, tp, sl)) = stripe_hdr {
+        if tp != total_payload || sl % 4 != 0 || cur.len() < sl as usize {
+            return Err(Exception::custom("kv_disk: corrupted striped header/payload"));
         }
-        let slice = &cur[..nb];
-        cur = &cur[nb..];
-        let dt = code_to_dtype(d.dtype)?;
-        let sh = &d.shape[..d.ndim as usize];
-        let arr = unsafe { Array::from_raw_data(slice.as_ptr() as *const c_void, sh, dt) };
-        tensors.push((d, arr));
+        let s_u32 = (sl as usize) / 4;
+        let mut stripe_u32 = vec![0u32; s_u32];
+        if sl > 0 {
+            let dst: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(stripe_u32.as_mut_ptr() as *mut u8, sl as usize) };
+            dst.copy_from_slice(&cur[..sl as usize]);
+        }
+        Ok(ParsedSnapshot::Striped { meta, stripe_rank: sr, stripe_world: sw, stripe_u32, file_bytes })
+    } else {
+        Ok(ParsedSnapshot::Full(materialize_loaded_snapshot(meta, cur, file_bytes)?))
     }
-    Ok(LoadedSnapshot { position, num_blocks, history, main_pos, has_main, tensors, file_bytes })
+}
+
+/// Reconstructs the full `LoadedSnapshot` across all ranks from each rank's 1/world `local_stripe` via TB5 JACCL `all_gather`.
+/// Single-shot zero-copy for stripes `<= 64 MiB/rank` (<= ~78K tokens), chunked above 64 MiB/rank to bound peak RAM.
+pub fn reconstruct_from_stripe(
+    meta: StripedMeta,
+    local_stripe: &[u32],
+    file_bytes: u64,
+    group: &crate::dist::Group,
+) -> Result<LoadedSnapshot, Exception> {
+    let world = group.size() as usize;
+    let s_u32 = local_stripe.len();
+    if meta.total_payload == 0 || s_u32 == 0 {
+        return materialize_loaded_snapshot(meta, &[], file_bytes);
+    }
+    if s_u32 <= MAX_GATHER_CHUNK_U32 {
+        let local_arr = Array::from_slice(local_stripe, &[s_u32 as i32]);
+        let gathered = group.all_gather(&local_arr)?;
+        gathered.eval()?;
+        let words = gathered.as_slice::<u32>();
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) };
+        return materialize_loaded_snapshot(meta, bytes, file_bytes);
+    }
+    let mut full_u32 = vec![0u32; world * s_u32];
+    let mut off = 0usize;
+    while off < s_u32 {
+        let len = (s_u32 - off).min(MAX_GATHER_CHUNK_U32);
+        let local_arr = Array::from_slice(&local_stripe[off..off + len], &[len as i32]);
+        let gathered = group.all_gather(&local_arr)?;
+        gathered.eval()?;
+        let words = gathered.as_slice::<u32>();
+        for r in 0..world {
+            full_u32[r * s_u32 + off..r * s_u32 + off + len].copy_from_slice(&words[r * len..(r + 1) * len]);
+        }
+        off += len;
+    }
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(full_u32.as_ptr() as *const u8, full_u32.len() * 4) };
+    materialize_loaded_snapshot(meta, bytes, file_bytes)
+}
+
+/// Parses an already-read v1 `.kv` byte buffer into fresh MLX arrays.
+pub fn parse_snapshot_bytes(raw: &[u8], hash: &str) -> Result<LoadedSnapshot, Exception> {
+    match parse_snapshot_any(raw, hash)? {
+        ParsedSnapshot::Full(s) => Ok(s),
+        ParsedSnapshot::Striped { .. } => Err(Exception::custom("kv_disk: striped snapshot requires group all_gather")),
+    }
 }
 
 pub fn load_snapshot(dir: &Path, hash: &str) -> Result<LoadedSnapshot, Exception> {
@@ -619,6 +904,34 @@ pub fn load_snapshot(dir: &Path, hash: &str) -> Result<LoadedSnapshot, Exception
     STATS[2].fetch_add(snap.file_bytes, Ordering::Relaxed);
     STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     Ok(snap)
+}
+
+/// Loads either a v1 replicated `.kv` file locally or a v2 cluster-striped `.kv` file via TB5 `all_gather`.
+/// Returns `(LoadedSnapshot, was_striped)`.
+pub fn load_snapshot_raw_with_group(
+    raw: &[u8],
+    hash: &str,
+    group: Option<&crate::dist::Group>,
+) -> Result<(LoadedSnapshot, bool), Exception> {
+    let t0 = std::time::Instant::now();
+    let (snap, striped) = match parse_snapshot_any(raw, hash)? {
+        ParsedSnapshot::Full(s) => (s, false),
+        ParsedSnapshot::Striped { meta, stripe_rank, stripe_world, stripe_u32, file_bytes } => {
+            let g = group.ok_or_else(|| Exception::custom("kv_disk: striped snapshot needs distributed group"))?;
+            if g.rank() as u32 != stripe_rank || g.size() as u32 != stripe_world {
+                return Err(Exception::custom(format!(
+                    "kv_disk: stripe mismatch file=({stripe_rank}/{stripe_world}) vs group=({}/{})",
+                    g.rank(),
+                    g.size()
+                )));
+            }
+            (reconstruct_from_stripe(meta, &stripe_u32, file_bytes, g)?, true)
+        }
+    };
+    STATS[1].fetch_add(1, Ordering::Relaxed);
+    STATS[2].fetch_add(snap.file_bytes, Ordering::Relaxed);
+    STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    Ok((snap, striped))
 }
 
 /// Non-blocking single-slot background NVMe prefetcher: hides cold `.kv` reads behind active decode steps.
@@ -685,9 +998,8 @@ impl DiskPrefetcher {
         }
     }
 
-    /// Consumes prefetched bytes for `hash` if active (waiting for completion), else falls back to sync read.
-    pub fn load_or_take(&self, dir: &Path, hash: &str) -> Result<LoadedSnapshot, Exception> {
-        let t0 = std::time::Instant::now();
+    /// Consumes prefetched raw file bytes for `hash` if active (waiting for completion), else reads synchronously.
+    pub fn take_raw_or_read(&self, dir: &Path, hash: &str) -> Result<Vec<u8>, Exception> {
         let prefetched = {
             let (lock, cv) = &*self.state;
             let mut g = lock.lock().unwrap();
@@ -701,19 +1013,20 @@ impl DiskPrefetcher {
                 None
             }
         };
-        let raw = match prefetched {
-            Some(Ok(bytes)) => bytes,
-            _ => read_raw_file(dir, hash).map_err(Exception::custom)?,
-        };
-        let snap = parse_snapshot_bytes(&raw, hash)?;
-        STATS[1].fetch_add(1, Ordering::Relaxed);
-        STATS[2].fetch_add(snap.file_bytes, Ordering::Relaxed);
-        STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        Ok(snap)
+        match prefetched {
+            Some(Ok(bytes)) => Ok(bytes),
+            _ => read_raw_file(dir, hash).map_err(Exception::custom),
+        }
+    }
+
+    /// Consumes prefetched bytes for `hash` if active (waiting for completion), else falls back to sync read.
+    pub fn load_or_take(&self, dir: &Path, hash: &str) -> Result<LoadedSnapshot, Exception> {
+        let raw = self.take_raw_or_read(dir, hash)?;
+        Ok(load_snapshot_raw_with_group(&raw, hash, None)?.0)
     }
 }
 
-/// Scans only the small headers of `*.kv` files in `dir` (rank 0 startup index recovery).
+/// Scans only the small headers of `*.kv` files in `dir` (rank 0 startup index recovery; handles v1 & v2 striped).
 pub fn scan_headers(dir: &Path, expected_blocks: u32) -> Vec<HeaderEntry> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(dir) else { return out };
@@ -737,7 +1050,12 @@ pub fn scan_headers(dir: &Path, expected_blocks: u32) -> Vec<HeaderEntry> {
             continue;
         }
         let Ok(version) = read_u32(&mut f) else { continue };
-        if version != VERSION {
+        if version == VERSION_STRIPED {
+            let mut skip_stripe = [0u8; 24];
+            if f.read_exact(&mut skip_stripe).is_err() {
+                continue;
+            }
+        } else if version != VERSION {
             continue;
         }
         let Ok(position) = read_i32(&mut f) else { continue };
@@ -938,6 +1256,7 @@ mod tests {
                 (desc_of(TAG_SPARSE_INDEX_KEYS, 2, &a_idx).unwrap(), a_idx.clone()),
                 (desc_of(TAG_SPARSE_CARRY_0, 2, &a_carry).unwrap(), a_carry.clone()),
             ],
+            stripe: None,
         };
 
         let writer = DiskWriter::spawn(dir.clone(), 1 << 30);
@@ -996,6 +1315,7 @@ mod tests {
                 (desc_of(TAG_WINDOW_KV, 0, &c_tail).unwrap(), c_tail),
                 (desc_of(TAG_SPARSE_KV, 0, &c_head).unwrap(), c_head),
             ],
+            stripe: None,
         };
         write_snapshot(&dir, &snap).unwrap();
         let loaded = load_snapshot(&dir, &hash).unwrap();
@@ -1024,6 +1344,7 @@ mod tests {
                 has_main: false,
                 tokens: toks.to_vec(),
                 tensors: vec![(desc_of(TAG_WINDOW_KV, 0, &a).unwrap(), a)],
+                stripe: None,
             }
         };
         let s1 = mk(&[10, 20, 30, 40]);
@@ -1058,5 +1379,93 @@ mod tests {
         assert!(has_valid_file(&dir, &h1));
         assert!(!has_valid_file(&dir, &h2));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn striped_4x_ssd_and_ram_roundtrip_bit_exact() {
+        let base = std::env::temp_dir().join(format!("dsv41_kv_disk_stripe_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let tokens: Vec<i32> = (0..1024).map(|i| (i * 3571 + 17) % 90_000).collect();
+        let hash = kv_hash(40, &tokens);
+
+        // Odd-sized tensors (18-byte bf16 + large bf16 + f32) to stress unaligned cross-stripe tensor boundaries!
+        let a_odd = Array::from_slice(&(0..9).map(|i| i as f32 * 0.25 - 1.0).collect::<Vec<_>>(), &[1, 9])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let a_kv = Array::from_slice(&(0..513 * 128).map(|i| ((i * 19) % 991) as f32 * 0.01 - 4.0).collect::<Vec<_>>(), &[513, 128])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let a_carry = Array::from_slice(&(0..129).map(|i| i as f32 * 0.125 - 8.0).collect::<Vec<_>>(), &[1, 129]);
+        mlx_rs::transforms::eval([&a_odd, &a_kv, &a_carry]).unwrap();
+
+        let world = 4u32;
+        let mut per_rank_stripes: Vec<Vec<u32>> = Vec::new();
+        let mut meta0: Option<StripedMeta> = None;
+
+        for r in 0..world {
+            let rdir = base.join(format!("r{r}"));
+            let snap = DiskSnapshot {
+                hash: hash.clone(),
+                position: tokens.len() as i32,
+                num_blocks: 40,
+                history: vec![[7, 8, 9]],
+                main_pos: 1000,
+                has_main: true,
+                tokens: if r == 0 { tokens.clone() } else { Vec::new() },
+                tensors: vec![
+                    (desc_of(TAG_WINDOW_KV, 0, &a_odd).unwrap(), a_odd.clone()),
+                    (desc_of(TAG_SPARSE_KV, 1, &a_kv).unwrap(), a_kv.clone()),
+                    (desc_of(TAG_SPARSE_CARRY_0, 1, &a_carry).unwrap(), a_carry.clone()),
+                ],
+                stripe: Some((r, world)),
+            };
+            let est = snap.estimated_file_bytes();
+            let written = write_snapshot(&rdir, &snap).unwrap();
+            assert_eq!(written, est, "v2 striped estimated_file_bytes must match exact disk bytes on rank {r}");
+            assert!(has_valid_file_for(&rdir, &hash, Some((r, world))));
+            assert!(!has_valid_file_for(&rdir, &hash, Some(((r + 1) % world, world))));
+
+            if r == 0 {
+                // Verify startup scan_headers recovers v2 striped token header cleanly
+                let hdrs = scan_headers(&rdir, 40);
+                assert_eq!(hdrs.len(), 1);
+                assert_eq!(hdrs[0].hash, hash);
+                assert_eq!(hdrs[0].tokens, tokens);
+            }
+
+            let raw = read_raw_file(&rdir, &hash).unwrap();
+            match parse_snapshot_any(&raw, &hash).unwrap() {
+                ParsedSnapshot::Striped { meta, stripe_rank, stripe_world, stripe_u32, .. } => {
+                    assert_eq!((stripe_rank, stripe_world), (r, world));
+                    // Also check L1.5 in-RAM extract_stripe_u32 matches v2 disk stripe word-for-word!
+                    let (_, ram_stripe) = extract_stripe_u32(&snap, r, world).unwrap();
+                    assert_eq!(stripe_u32, ram_stripe);
+                    if r == 0 {
+                        meta0 = Some(meta);
+                    }
+                    per_rank_stripes.push(stripe_u32);
+                }
+                ParsedSnapshot::Full(_) => panic!("expected v2 striped file"),
+            }
+        }
+
+        // Simulate 4-rank JACCL all_gather concatenation (rank 0 || rank 1 || rank 2 || rank 3)
+        let mut gathered_u32: Vec<u32> = Vec::new();
+        for s in &per_rank_stripes {
+            gathered_u32.extend_from_slice(s);
+        }
+        let full_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(gathered_u32.as_ptr() as *const u8, gathered_u32.len() * 4)
+        };
+        let loaded = materialize_loaded_snapshot(meta0.unwrap(), full_bytes, 0).unwrap();
+        assert_eq!(loaded.position, tokens.len() as i32);
+        assert_eq!(loaded.history, vec![[7, 8, 9]]);
+        assert_eq!(loaded.tensors.len(), 3);
+        for (orig, (_, got)) in [&a_odd, &a_kv, &a_carry].iter().zip(&loaded.tensors) {
+            let diff = orig.as_dtype(Dtype::Float32).unwrap().subtract(&got.as_dtype(Dtype::Float32).unwrap()).unwrap().abs().unwrap().max(None).unwrap();
+            diff.eval().unwrap();
+            assert_eq!(diff.item::<f32>(), 0.0, "4x striped reconstructed tensor must be 100% bit-exact");
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

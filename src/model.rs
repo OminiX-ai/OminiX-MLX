@@ -138,6 +138,7 @@ impl Session {
             has_main,
             tokens,
             tensors,
+            stripe: None,
         })
     }
 

@@ -419,6 +419,10 @@ struct DiskEntry {
 
 struct Scheduler {
     entries: HashMap<u64, Entry>,
+    /// L1.5 4x cluster-striped parked host-RAM index on rank 0: entry id -> metadata + prefix tokens.
+    striped_ram: HashMap<u64, DiskEntry>,
+    /// O(1) prefix-bucket index over `striped_ram` (keyed by FNV-1a of first 256 tokens).
+    striped_buckets: HashMap<u64, Vec<u64>>,
     /// L2 NVMe disk index on rank 0: content hash -> metadata + prefix tokens (rebuilt from `.kv` headers on startup).
     disk_entries: HashMap<String, DiskEntry>,
     /// O(1) prefix-bucket index over `disk_entries` (keyed by FNV-1a of first 256 tokens) for 1,000+ user scaling.
@@ -439,6 +443,86 @@ impl Scheduler {
     /// The cache entry whose tokens are the longest prefix of `prompt[..stable]`.
     fn best(&self, prompt: &[i32], stable: usize) -> Option<(u64, usize)> {
         self.entries.iter().filter(|(_, e)| e.tokens.len() <= stable && prompt[..e.tokens.len()] == e.tokens[..]).max_by_key(|(_, e)| e.tokens.len()).map(|(&id, e)| (id, e.tokens.len()))
+    }
+
+    fn insert_striped_ram(&mut self, id: u64, tokens: Vec<i32>, bytes: u64) {
+        self.clock += 1;
+        let used = self.clock;
+        let bk = deepseek_v41_mlx::kv_disk::prefix_bucket_key(&tokens);
+        let mut self_superseded = false;
+        if let Some(list) = self.striped_buckets.get(&bk) {
+            for &other_id in list {
+                if other_id == id {
+                    continue;
+                }
+                if let Some(other) = self.striped_ram.get_mut(&other_id) {
+                    if other.tokens.len() < tokens.len() && tokens[..other.tokens.len()] == other.tokens[..] {
+                        other.superseded = true;
+                    } else if other.tokens.len() > tokens.len() && other.tokens[..tokens.len()] == tokens[..] {
+                        self_superseded = true;
+                    }
+                }
+            }
+        }
+        self.striped_ram.insert(id, DiskEntry { tokens, bytes, used, superseded: self_superseded });
+        let list = self.striped_buckets.entry(bk).or_default();
+        if !list.contains(&id) {
+            list.push(id);
+        }
+    }
+
+    fn remove_striped_ram(&mut self, id: u64) {
+        if let Some(e) = self.striped_ram.remove(&id) {
+            let bk = deepseek_v41_mlx::kv_disk::prefix_bucket_key(&e.tokens);
+            if let Some(list) = self.striped_buckets.get_mut(&bk) {
+                list.retain(|&x| x != id);
+                if list.is_empty() {
+                    self.striped_buckets.remove(&bk);
+                }
+            }
+        }
+    }
+
+    /// Longest matching prefix held in L1.5 4x cluster-striped parked host RAM via O(1) prefix-bucket lookup.
+    fn best_striped_ram(&self, prompt: &[i32], stable: usize) -> Option<(u64, usize)> {
+        if self.striped_ram.is_empty() || stable == 0 {
+            return None;
+        }
+        let bk = deepseek_v41_mlx::kv_disk::prefix_bucket_key(&prompt[..stable]);
+        let ids = self.striped_buckets.get(&bk)?;
+        ids.iter()
+            .filter_map(|&id| self.striped_ram.get(&id).map(|e| (id, &e.tokens)))
+            .filter(|(_, toks)| toks.len() <= stable && prompt[..toks.len()] == toks[..])
+            .max_by_key(|(_, toks)| toks.len())
+            .map(|(id, toks)| (id, toks.len()))
+    }
+
+    /// True-LRU + superseded-ancestor-first eviction for L1.5 cluster-striped RAM (never evicts `pinned`).
+    fn trim_striped_ram_to_budget(&mut self, budget_bytes: u64, pinned: Option<u64>) -> (Vec<u64>, u64) {
+        let mut total: u64 = self.striped_ram.values().map(|e| e.bytes).sum();
+        if total <= budget_bytes {
+            return (Vec::new(), 0);
+        }
+        let prune = self.prune;
+        let mut order: Vec<(bool, u64, u64, u64)> = self
+            .striped_ram
+            .iter()
+            .filter(|(&id, _)| pinned != Some(id))
+            .map(|(&id, e)| (if prune { !e.superseded } else { false }, e.used, id, e.bytes))
+            .collect();
+        order.sort_unstable();
+        let mut evicted = Vec::new();
+        let mut freed = 0u64;
+        for (_, _, id, sz) in order {
+            if total <= budget_bytes {
+                break;
+            }
+            self.remove_striped_ram(id);
+            total = total.saturating_sub(sz);
+            freed = freed.saturating_add(sz);
+            evicted.push(id);
+        }
+        (evicted, freed)
     }
 
     fn insert_disk_entry(&mut self, hash: String, tokens: Vec<i32>, bytes: u64) {
@@ -747,7 +831,38 @@ fn enforce_disk_budget(
     Ok(())
 }
 
-/// Evicts RAM entries, asynchronously saving live non-superseded leaves to NVMe first when `kv_disk_evict_save=1`.
+/// Enforces the cluster-wide L1.5 striped host-RAM budget (`kv_ram_stripe_mb`) via rank-0 true-LRU +
+/// superseded-ancestor-first eviction, broadcasting `Op::EvictStripedRam` in lockstep to all ranks.
+fn enforce_striped_ram_budget(
+    eng: &mut Engine,
+    workers: &mut Workers,
+    group: Option<&Group>,
+    sch: &mut Scheduler,
+    pinned: Option<u64>,
+) -> Result<(), Exception> {
+    let budget = if deepseek_v41_mlx::kv_disk::ram_stripe_enabled() {
+        deepseek_v41_mlx::kv_disk::max_ram_stripe_bytes()
+    } else {
+        0
+    };
+    let (evicted, freed) = sch.trim_striped_ram_to_budget(budget, pinned);
+    if !evicted.is_empty() {
+        log(&format!(
+            "kv-ram-stripe evict: dropping {} entries ({:.1} MB/rank reclaimed, budget {:.1} MB/rank, {} kept)",
+            evicted.len(),
+            freed as f64 / 1e6,
+            budget as f64 / 1e6,
+            sch.striped_ram.len()
+        ));
+        run(eng, workers, &Op::EvictStripedRam { entries: evicted }, group)?;
+    }
+    Ok(())
+}
+
+/// Evicts RAM entries:
+/// 1. When `kv_disk_evict_save=1`, asynchronously saves live non-superseded leaves to NVMe first.
+/// 2. When `kv_ram_stripe=1` on TP>1, demotes live leaves to L1.5 4x cluster-striped host RAM (`Op::DemoteRam`,
+///    freeing 75% RAM immediately while keeping ~15-25 ms TB5 RDMA restore), else drops with `Op::Evict`.
 fn evict_entries(
     eng: &mut Engine,
     workers: &mut Workers,
@@ -755,10 +870,13 @@ fn evict_entries(
     sch: &mut Scheduler,
     evicted: Vec<(u64, Entry)>,
     pinned_disk: Option<&str>,
+    pinned_striped: Option<u64>,
 ) -> Result<(), Exception> {
     let save_on_evict = deepseek_v41_mlx::kv_disk::enabled() && deepseek_v41_mlx::kv_disk::evict_save_enabled();
+    let demote_ram = deepseek_v41_mlx::kv_disk::ram_stripe_enabled() && group.is_some_and(|g| g.size() > 1);
     let min_toks = deepseek_v41_mlx::kv_disk::min_tokens();
     let mut saved_any = false;
+    let mut demoted_any = false;
     for (id, entry) in evicted {
         if save_on_evict && !entry.superseded && entry.tokens.len() >= min_toks {
             let hash = deepseek_v41_mlx::kv_disk::kv_hash(eng.num_blocks(), &entry.tokens);
@@ -766,22 +884,36 @@ fn evict_entries(
                 workers
                     .send(&Op::SaveDisk { entry: id, hash: hash.clone() })
                     .map_err(|e| Exception::custom(format!("the control channel: {e}")))?;
-                if let Some(bytes) = eng.save_disk_local(id, hash.clone(), entry.tokens.clone())? {
-                    sch.insert_disk_entry(hash, entry.tokens, bytes);
+                if let Some(bytes) = eng.save_disk_local(id, hash.clone(), entry.tokens.clone(), group)? {
+                    sch.insert_disk_entry(hash, entry.tokens.clone(), bytes);
                     saved_any = true;
                 }
             }
         }
-        run(eng, workers, &Op::Evict { entry: id }, group)?;
+        if demote_ram && !entry.superseded && entry.tokens.len() >= min_toks {
+            run(eng, workers, &Op::DemoteRam { entry: id }, group)?;
+            let sb = eng.striped_ram_bytes(id);
+            if sb > 0 {
+                sch.insert_striped_ram(id, entry.tokens, sb);
+                demoted_any = true;
+            }
+        } else {
+            run(eng, workers, &Op::Evict { entry: id }, group)?;
+        }
     }
     if saved_any {
         enforce_disk_budget(eng, workers, group, sch, pinned_disk)?;
     }
+    if demoted_any {
+        enforce_striped_ram_budget(eng, workers, group, sch, pinned_striped)?;
+    }
     Ok(())
 }
 
-/// `plan_read` plus L2 local NVMe restore (`kv_disk=1`): if disk holds a meaningfully longer prefix than RAM
-/// (>256 extra tokens), restores it into RAM in lockstep across all ranks before admission.
+/// 3-tier prefix lookup & restore:
+/// 1. L1 Hot RAM (`sch.best`, 0 ms)
+/// 2. L1.5 4x Cluster-Striped Parked RAM (`sch.best_striped_ram`, TB5 JACCL `all_gather`, zero SSD I/O)
+/// 3. L2 Local/4x-Striped NVMe SSD (`sch.best_disk`, prefetched `Op::LoadDisk`)
 fn plan_read_with_disk(
     eng: &mut Engine,
     workers: &mut Workers,
@@ -790,10 +922,49 @@ fn plan_read_with_disk(
     job: &Job,
 ) -> Result<(usize, Option<u64>, usize), Exception> {
     let (stable, ram_from, ram_start) = plan_read(sch, job);
-    if job.one_call || !deepseek_v41_mlx::kv_disk::enabled() {
+    if job.one_call {
         return Ok((stable, ram_from, ram_start));
     }
-    let Some((hash, disk_len)) = sch.best_disk(&job.prompt, stable) else {
+    let striped_hit = if deepseek_v41_mlx::kv_disk::ram_stripe_enabled() && group.is_some_and(|g| g.size() > 1) {
+        sch.best_striped_ram(&job.prompt, stable)
+    } else {
+        None
+    };
+    let disk_hit = if deepseek_v41_mlx::kv_disk::enabled() {
+        sch.best_disk(&job.prompt, stable)
+    } else {
+        None
+    };
+
+    // Prefer L1.5 Striped Cluster RAM whenever it beats L1 by >256 tokens and is at least as long as L2 SSD!
+    let disk_len_cmp = disk_hit.as_ref().map_or(0, |(_, n)| *n);
+    if let Some((from_s, s_len)) = striped_hit {
+        if s_len > ram_start + 256 && s_len >= disk_len_cmp {
+            if let Some(evicted) = sch.make_room_with_entries(s_len, None) {
+                evict_entries(eng, workers, group, sch, evicted, None, Some(from_s))?;
+                let id = sch.next_entry;
+                sch.next_entry += 1;
+                let t0 = Instant::now();
+                let res = run(eng, workers, &Op::PromoteRam { from: from_s, to: id }, group)?;
+                let ok = res.first().map_or(false, |(v, _)| *v == 1);
+                sch.remove_striped_ram(from_s);
+                if ok {
+                    sch.clock += 1;
+                    sch.entries.insert(id, Entry { tokens: job.prompt[..s_len].to_vec(), used: sch.clock, superseded: false });
+                    log(&format!(
+                        "kv-ram-stripe hit: promoted {} tokens (entry {} -> {}) via TB5 all_gather in {:.1} ms",
+                        s_len,
+                        from_s,
+                        id,
+                        t0.elapsed().as_secs_f64() * 1e3
+                    ));
+                    return Ok((stable, Some(id), s_len));
+                }
+            }
+        }
+    }
+
+    let Some((hash, disk_len)) = disk_hit else {
         return Ok((stable, ram_from, ram_start));
     };
     if disk_len <= ram_start + 256 {
@@ -802,7 +973,7 @@ fn plan_read_with_disk(
     let Some(evicted) = sch.make_room_with_entries(disk_len, None) else {
         return Ok((stable, ram_from, ram_start));
     };
-    evict_entries(eng, workers, group, sch, evicted, Some(&hash))?;
+    evict_entries(eng, workers, group, sch, evicted, Some(&hash), None)?;
     let id = sch.next_entry;
     sch.next_entry += 1;
     let t0 = Instant::now();
@@ -847,7 +1018,7 @@ fn maybe_save_disk(
     workers
         .send(&Op::SaveDisk { entry: id, hash: hash.clone() })
         .map_err(|e| Exception::custom(format!("the control channel: {e}")))?;
-    if let Some(bytes) = eng.save_disk_local(id, hash.clone(), prefix.to_vec())? {
+    if let Some(bytes) = eng.save_disk_local(id, hash.clone(), prefix.to_vec(), group)? {
         sch.insert_disk_entry(hash.clone(), prefix.to_vec(), bytes);
         enforce_disk_budget(eng, workers, group, sch, Some(&hash))?;
     }
@@ -893,7 +1064,7 @@ fn keep_entry(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, sc
         return Ok(None);
     }
     let Some(evicted) = sch.make_room_with_entries(stable, from) else { return Ok(None) };
-    evict_entries(eng, workers, group, sch, evicted, None)?;
+    evict_entries(eng, workers, group, sch, evicted, None, None)?;
     if let Some(p) = from {
         if let Some(pe) = sch.entries.get_mut(&p) {
             pe.superseded = true;
@@ -1029,6 +1200,8 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
     let n_slots = eng.slots();
     let mut sch = Scheduler {
         entries: HashMap::new(),
+        striped_ram: HashMap::new(),
+        striped_buckets: HashMap::new(),
         disk_entries: HashMap::new(),
         disk_buckets: HashMap::new(),
         next_entry: 1,
@@ -1148,6 +1321,22 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
                     return Err(e);
                 }
                 enforce_disk_budget(eng, workers, group, &mut sch, None)?;
+            } else if name == "kv_ram_stripe" || name == "kv_ram_stripe_mb" {
+                if let Err(e) = run(eng, workers, &Op::Set { name: name.clone(), value }, group) {
+                    let _ = j.events.send(Event::Failed(e.to_string()));
+                    return Err(e);
+                }
+                if name == "kv_ram_stripe" && value == 0 {
+                    let all_ids: Vec<u64> = sch.striped_ram.keys().copied().collect();
+                    if !all_ids.is_empty() {
+                        for &id in &all_ids {
+                            sch.remove_striped_ram(id);
+                        }
+                        run(eng, workers, &Op::EvictStripedRam { entries: all_ids }, group)?;
+                    }
+                } else {
+                    enforce_striped_ram_budget(eng, workers, group, &mut sch, None)?;
+                }
             } else if name == "short_first" {
                 short_first = value != 0;
             } else if name == "short_max" {
@@ -1210,8 +1399,13 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
                         if !peek.one_call {
                             let stable_p = peek.stable.min(peek.prompt.len().saturating_sub(1));
                             let ram_len = sch.best(&peek.prompt, stable_p).map_or(0, |(_, n)| n);
+                            let striped_len = if deepseek_v41_mlx::kv_disk::ram_stripe_enabled() && group.is_some_and(|g| g.size() > 1) {
+                                sch.best_striped_ram(&peek.prompt, stable_p).map_or(0, |(_, n)| n)
+                            } else {
+                                0
+                            };
                             if let Some((hash, disk_len)) = sch.best_disk(&peek.prompt, stable_p) {
-                                if disk_len > ram_len + 256 && !eng.is_disk_prefetched(&hash) {
+                                if disk_len > ram_len.max(striped_len) + 256 && !eng.is_disk_prefetched(&hash) {
                                     let waits = match &mut disk_prefetch_wait {
                                         Some((h, c)) if h == &hash => { *c += 1; *c }
                                         slot => {
@@ -1540,7 +1734,8 @@ fn is_known_switch(name: &str) -> bool {
         "wq_b_nax", "in_proj_nax", "ced_extra",
         "skip_stable_logits", "group_len_4", "copy_v2", "cache_prune",
         "kv_disk", "kv_disk_flush", "kv_disk_nocache_read", "cache_budget",
-        "kv_disk_mb", "kv_disk_gb",
+        "kv_disk_mb", "kv_disk_gb", "kv_disk_striped",
+        "kv_ram_stripe", "kv_ram_stripe_mb",
         "kv_disk_threads", "kv_disk_prefetch", "kv_disk_evict_save",
         "wo_b_nax", "moe_no_post", "moe_dedup", "topk_whole_bpt",
         "engram_wkv_nax", "main_proj_nax", "prompt_groups_min",
@@ -1836,7 +2031,18 @@ mod tests {
         for &(id, n, used) in entries {
             e.insert(id, Entry { tokens: vec![0; n], used, superseded: false });
         }
-        Scheduler { entries: e, disk_entries: HashMap::new(), disk_buckets: HashMap::new(), next_entry: 100, clock: 10, budget, max_entries, prune: false }
+        Scheduler {
+            entries: e,
+            striped_ram: HashMap::new(),
+            striped_buckets: HashMap::new(),
+            disk_entries: HashMap::new(),
+            disk_buckets: HashMap::new(),
+            next_entry: 100,
+            clock: 10,
+            budget,
+            max_entries,
+            prune: false,
+        }
     }
 
     fn total(s: &Scheduler) -> usize {
@@ -2063,12 +2269,44 @@ mod tests {
             "k4_max_rows", "no_kv16", "pend_trim", "ratio_fused", "markov_fused",
             "wq_b_nax", "in_proj_nax", "ced_extra",
             "skip_stable_logits", "group_len_4", "kv_disk", "kv_disk_nocache_read",
-            "kv_disk_mb", "kv_disk_gb", "kv_disk_threads", "kv_disk_prefetch", "kv_disk_evict_save",
+            "kv_disk_mb", "kv_disk_gb", "kv_disk_striped", "kv_ram_stripe", "kv_ram_stripe_mb",
+            "kv_disk_threads", "kv_disk_prefetch", "kv_disk_evict_save",
             "wo_b_nax", "moe_no_post", "moe_dedup", "topk_whole_bpt",
         ] {
             assert!(deepseek_v41_mlx::serve::set_switch(name, 1), "{name} missing from serve::set_switch");
             assert!(super::is_known_switch(name), "{name} missing from /x/set allowlist");
         }
+        // Keep defaults aligned after probing switches
+        let _ = deepseek_v41_mlx::serve::set_switch("kv_disk_striped", 1);
+        let _ = deepseek_v41_mlx::serve::set_switch("kv_ram_stripe", 1);
+    }
+
+    #[test]
+    fn striped_ram_ops_and_lru_eviction() {
+        use deepseek_v41_mlx::serve::Op;
+        for op in [
+            Op::DemoteRam { entry: 7 },
+            Op::PromoteRam { from: 7, to: 11 },
+            Op::EvictStripedRam { entries: vec![1, 2, 3] },
+            Op::EvictDisk { hashes: vec!["abc".into(), "def".into()] },
+        ] {
+            let line = op.to_line();
+            Op::from_line(line.trim()).expect("op JSON roundtrip");
+        }
+        let mut s = sch(1_000_000, 64, &[]);
+        s.prune = true;
+        let a: Vec<i32> = (0..300).map(|i| 100 + i).collect();
+        let b0: Vec<i32> = (0..300).map(|i| 2000 + i).collect();
+        let b1: Vec<i32> = (0..450).map(|i| 2000 + i).collect();
+        s.insert_striped_ram(1, a.clone(), 50);
+        s.insert_striped_ram(2, b0.clone(), 50);
+        s.insert_striped_ram(3, b1.clone(), 70);
+        assert_eq!(s.best_striped_ram(&b1, 450), Some((3, 450)));
+        assert!(s.striped_ram[&2].superseded, "b0 must be superseded by b1");
+        let (ev, freed) = s.trim_striped_ram_to_budget(120, Some(1));
+        assert_eq!(ev, vec![2], "superseded b0 must be evicted first");
+        assert_eq!(freed, 50);
+        assert!(s.striped_ram.contains_key(&1) && s.striped_ram.contains_key(&3));
     }
 
     #[test]

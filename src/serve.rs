@@ -67,6 +67,12 @@ pub enum Op {
     PrefetchDisk { hash: String },
     /// Cluster-synchronized NVMe eviction: delete the exact `hashes` on every rank in FIFO order after prior saves.
     EvictDisk { hashes: Vec<String> },
+    /// Demote L1 RAM cache `entry` into L1.5 4x cluster-striped host RAM (keeps only 1/world bytes, frees 75% RAM).
+    DemoteRam { entry: u64 },
+    /// Reconstruct L1.5 striped RAM entry `from` across all ranks via TB5 JACCL `all_gather` into L1 cache slot `to`.
+    PromoteRam { from: u64, to: u64 },
+    /// Drop evicted L1.5 striped RAM entries across all ranks in lockstep.
+    EvictStripedRam { entries: Vec<u64> },
     /// The shapes a server meets compiled before it serves (prompt widths with and without row groups, the drafter's
     /// verify widths, batched steps of every width).
     Warm,
@@ -101,6 +107,9 @@ impl Op {
             Op::LoadDisk { entry, hash } => json!({"op": "load_disk", "entry": entry, "hash": hash}),
             Op::PrefetchDisk { hash } => json!({"op": "prefetch_disk", "hash": hash}),
             Op::EvictDisk { hashes } => json!({"op": "evict_disk", "hashes": hashes}),
+            Op::DemoteRam { entry } => json!({"op": "demote_ram", "entry": entry}),
+            Op::PromoteRam { from, to } => json!({"op": "promote_ram", "from": from, "to": to}),
+            Op::EvictStripedRam { entries } => json!({"op": "evict_striped_ram", "entries": entries}),
             Op::Warm => json!({"op": "warm"}),
             Op::Set { name, value } => json!({"op": "set", "name": name, "value": value}),
             Op::Quit => json!({"op": "quit"}),
@@ -176,6 +185,19 @@ impl Op {
                     .map(|x| x.as_str().map(str::to_string).ok_or("hashes: not a string".to_string()))
                     .collect::<Result<_, _>>()?,
             },
+            "demote_ram" => Op::DemoteRam { entry: v["entry"].as_u64().ok_or("entry")? },
+            "promote_ram" => Op::PromoteRam {
+                from: v["from"].as_u64().ok_or("from")?,
+                to: v["to"].as_u64().ok_or("to")?,
+            },
+            "evict_striped_ram" => Op::EvictStripedRam {
+                entries: v["entries"]
+                    .as_array()
+                    .ok_or("entries: not a list")?
+                    .iter()
+                    .map(|x| x.as_u64().ok_or("entries: not a u64".to_string()))
+                    .collect::<Result<_, _>>()?,
+            },
             "warm" => Op::Warm,
             "set" => Op::Set { name: v["name"].as_str().ok_or("name")?.to_string(), value: v["value"].as_i64().ok_or("value")? },
             "quit" => Op::Quit,
@@ -222,6 +244,8 @@ pub struct Engine<'m> {
     disk_writer: Option<crate::kv_disk::DiskWriter>,
     /// Lazy background L2 NVMe KV prefetcher (`kv_disk.rs`) for zero-stall async restores.
     disk_prefetcher: Option<crate::kv_disk::DiskPrefetcher>,
+    /// L1.5 4x cluster-striped parked host-RAM KV pool (`kv_ram_stripe=1`, 1/world bytes per Mac).
+    striped_ram: HashMap<u64, crate::kv_disk::StripedRamEntry>,
 }
 
 /// Whether several sessions decoding together take DSpark group rounds (`RankModel::dspark_group_round`: one stage
@@ -310,6 +334,9 @@ pub fn set_switch(name: &str, value: i64) -> bool {
         "kv_disk_threads" => crate::kv_disk::KV_DISK_THREADS.store(value.clamp(1, 8) as u8, Relaxed),
         "kv_disk_prefetch" => crate::kv_disk::KV_DISK_PREFETCH.store((value != 0) as u8, Relaxed),
         "kv_disk_evict_save" => crate::kv_disk::KV_DISK_EVICT_SAVE.store((value != 0) as u8, Relaxed),
+        "kv_disk_striped" => crate::kv_disk::KV_DISK_STRIPED.store((value != 0) as u8, Relaxed),
+        "kv_ram_stripe" => crate::kv_disk::KV_RAM_STRIPE.store((value != 0) as u8, Relaxed),
+        "kv_ram_stripe_mb" => crate::kv_disk::KV_RAM_STRIPE_MB.store(value.max(1) as u64, Relaxed),
         "engram_wkv_nax" => crate::engram::ENGRAM_WKV_NAX.store((value != 0) as u8, Relaxed),
         "main_proj_nax" => crate::model::MAIN_PROJ_NAX.store((value != 0) as u8, Relaxed),
         "prompt_groups_min" => crate::model::PROMPT_GROUPS_MIN.store(value.clamp(256, 8192) as i32, Relaxed),
@@ -371,6 +398,7 @@ impl<'m> Engine<'m> {
             last_verified: Vec::new(),
             disk_writer: None,
             disk_prefetcher: None,
+            striped_ram: HashMap::new(),
         })
     }
 
@@ -380,19 +408,35 @@ impl<'m> Engine<'m> {
     }
 
     /// Snapshots cached `entry` on the calling thread and hands it to the background NVMe writer.
+    /// When `kv_disk_striped=1` and `group.size() > 1`, writes v2 1/world striped `.kv` (4x cluster SSD capacity).
     /// Returns `Some(file_bytes)` when saved (or already present on disk), `None` if skipped/queue full.
-    pub fn save_disk_local(&mut self, entry: u64, hash: String, tokens: Vec<i32>) -> Result<Option<u64>, Exception> {
+    pub fn save_disk_local(
+        &mut self,
+        entry: u64,
+        hash: String,
+        tokens: Vec<i32>,
+        group: Option<&Group>,
+    ) -> Result<Option<u64>, Exception> {
         let Some(sess) = self.cache.get(&entry) else { return Ok(None) };
         let dir = crate::kv_disk::disk_dir();
-        if crate::kv_disk::has_valid_file(&dir, &hash) {
+        let stripe_spec = group.filter(|g| g.size() > 1).map(|g| (g.rank() as u32, g.size() as u32));
+        if crate::kv_disk::has_valid_file_for(&dir, &hash, stripe_spec) {
             return Ok(Some(crate::kv_disk::file_len(&dir, &hash)));
         }
-        let snap = sess.to_disk_snapshot(hash, tokens)?;
+        let mut snap = sess.to_disk_snapshot(hash, tokens)?;
+        if crate::kv_disk::striped_enabled() {
+            snap.stripe = stripe_spec;
+        }
         let bytes = snap.estimated_file_bytes();
         let writer = self.disk_writer.get_or_insert_with(|| {
             crate::kv_disk::DiskWriter::spawn(dir, crate::kv_disk::max_disk_bytes())
         });
         Ok(writer.try_save(snap).then_some(bytes))
+    }
+
+    /// Returns this rank's 1/world stripe byte cost for a demoted L1.5 entry (0 if absent).
+    pub fn striped_ram_bytes(&self, entry: u64) -> u64 {
+        self.striped_ram.get(&entry).map_or(0, |e| e.stripe_bytes())
     }
 
     /// Asynchronously bumps `.kv` file `mtime` on cache hit so true-LRU recency survives restarts.
@@ -567,12 +611,13 @@ impl<'m> Engine<'m> {
                 Ok(Vec::new())
             }
             Op::SaveDisk { entry, hash } => {
-                let _ = self.save_disk_local(*entry, hash.clone(), Vec::new())?;
+                let _ = self.save_disk_local(*entry, hash.clone(), Vec::new(), group)?;
                 Ok(Vec::new())
             }
             Op::PrefetchDisk { hash } => {
                 let dir = crate::kv_disk::disk_dir();
-                if crate::kv_disk::has_valid_file(&dir, hash) {
+                let stripe_spec = group.filter(|g| g.size() > 1).map(|g| (g.rank() as u32, g.size() as u32));
+                if crate::kv_disk::has_valid_file_for(&dir, hash, stripe_spec) {
                     let pf = self.disk_prefetcher.get_or_insert_with(crate::kv_disk::DiskPrefetcher::spawn);
                     pf.start(dir, hash.clone());
                 }
@@ -589,9 +634,86 @@ impl<'m> Engine<'m> {
                 writer.remove(hashes.clone());
                 Ok(Vec::new())
             }
+            Op::DemoteRam { entry } => {
+                let Some(sess) = self.cache.remove(entry) else {
+                    return Ok(Vec::new());
+                };
+                if let Some(g) = group.filter(|g| g.size() > 1) {
+                    let t0 = std::time::Instant::now();
+                    let rank = g.rank() as u32;
+                    let world = g.size() as u32;
+                    let snap = sess.to_disk_snapshot(String::new(), Vec::new())?;
+                    let (meta, stripe_u32) = crate::kv_disk::extract_stripe_u32(&snap, rank, world)?;
+                    let full_mb = meta.total_payload as f64 / 1e6;
+                    let s_mb = (stripe_u32.len() * 4) as f64 / 1e6;
+                    self.striped_ram.insert(*entry, crate::kv_disk::StripedRamEntry { meta, stripe_u32, world });
+                    if timed() {
+                        eprintln!(
+                            "[kv-ram-stripe] demoted entry {} ({:.1} MB -> {:.1} MB local 1/{} stripe) in {:.1} ms",
+                            entry,
+                            full_mb,
+                            s_mb,
+                            world,
+                            t0.elapsed().as_secs_f64() * 1e3
+                        );
+                    }
+                }
+                Ok(Vec::new())
+            }
+            Op::PromoteRam { from, to } => {
+                let local_ok = i32::from(self.striped_ram.contains_key(from));
+                let all_have = match group {
+                    Some(g) if g.size() > 1 => {
+                        let s = g.all_sum(&mlx_rs::Array::from_slice(&[local_ok], &[1]))?;
+                        s.eval()?;
+                        s.item::<i32>() == g.size()
+                    }
+                    _ => false,
+                };
+                if !all_have {
+                    return Ok(vec![(0, vec![0])]);
+                }
+                let g = group.expect("all_have requires multi-rank group");
+                let entry_s = self.striped_ram.remove(from).expect("all_have implies present");
+                let t0 = std::time::Instant::now();
+                let total_bytes = entry_s.meta.total_payload;
+                let s_bytes = entry_s.stripe_bytes();
+                let loaded = crate::kv_disk::reconstruct_from_stripe(entry_s.meta, &entry_s.stripe_u32, s_bytes, g)
+                    .and_then(Session::from_disk_snapshot);
+                match loaded {
+                    Ok(sess) => {
+                        if timed() {
+                            let ms = t0.elapsed().as_secs_f64() * 1e3;
+                            let mb = total_bytes as f64 / 1e6;
+                            eprintln!(
+                                "[kv-ram-stripe] promoted entry {} -> {} ({} tokens, {:.1} MB via TB5 all_gather) in {:.1} ms ({:.2} GB/s)",
+                                from,
+                                to,
+                                sess.position,
+                                mb,
+                                ms,
+                                mb / ms.max(0.01)
+                            );
+                        }
+                        self.cache.insert(*to, sess);
+                        Ok(vec![(1, vec![1])])
+                    }
+                    Err(e) => {
+                        eprintln!("[kv-ram-stripe] promote {from} failed: {e}");
+                        Ok(vec![(0, vec![0])])
+                    }
+                }
+            }
+            Op::EvictStripedRam { entries } => {
+                for id in entries {
+                    self.striped_ram.remove(id);
+                }
+                Ok(Vec::new())
+            }
             Op::LoadDisk { entry, hash } => {
                 let dir = crate::kv_disk::disk_dir();
-                let local_ok = i32::from(crate::kv_disk::has_valid_file(&dir, hash));
+                let stripe_spec = group.filter(|g| g.size() > 1).map(|g| (g.rank() as u32, g.size() as u32));
+                let local_ok = i32::from(crate::kv_disk::has_valid_file_for(&dir, hash, stripe_spec));
                 let all_have = match group {
                     Some(g) if g.size() > 1 => {
                         let s = g.all_sum(&mlx_rs::Array::from_slice(&[local_ok], &[1]))?;
@@ -604,11 +726,53 @@ impl<'m> Engine<'m> {
                     return Ok(vec![(0, vec![0])]);
                 }
                 let t0 = std::time::Instant::now();
-                let loaded_raw = match &self.disk_prefetcher {
-                    Some(pf) => pf.load_or_take(&dir, hash),
-                    None => crate::kv_disk::load_snapshot(&dir, hash),
+                let raw_res = match &self.disk_prefetcher {
+                    Some(pf) => pf.take_raw_or_read(&dir, hash),
+                    None => crate::kv_disk::read_raw_file(&dir, hash).map_err(Exception::custom),
                 };
-                let loaded = loaded_raw.and_then(Session::from_disk_snapshot);
+                let parsed = raw_res.and_then(|raw| crate::kv_disk::parse_snapshot_any(&raw, hash));
+                let (is_full, is_striped) = match &parsed {
+                    Ok(crate::kv_disk::ParsedSnapshot::Full(_)) => (1i32, 0i32),
+                    Ok(crate::kv_disk::ParsedSnapshot::Striped { stripe_rank, stripe_world, .. })
+                        if stripe_spec == Some((*stripe_rank, *stripe_world)) =>
+                    {
+                        (0i32, 1i32)
+                    }
+                    _ => (0i32, 0i32),
+                };
+                let (all_full, all_striped) = match group {
+                    Some(g) if g.size() > 1 => {
+                        let s = g.all_sum(&mlx_rs::Array::from_slice(&[is_full, is_striped], &[2]))?;
+                        s.eval()?;
+                        let sl = s.as_slice::<i32>();
+                        (sl[0] == g.size(), sl[1] == g.size())
+                    }
+                    _ => (is_full == 1, false),
+                };
+                if !all_full && !all_striped {
+                    if let Err(e) = parsed {
+                        eprintln!("[kv-disk] parse {} failed: {e}", hash);
+                    }
+                    return Ok(vec![(0, vec![0])]);
+                }
+                let (loaded_snap, was_striped) = if all_striped {
+                    let g = group.expect("all_striped requires multi-rank group");
+                    let Ok(crate::kv_disk::ParsedSnapshot::Striped { meta, stripe_u32, file_bytes, .. }) = parsed else {
+                        unreachable!()
+                    };
+                    (crate::kv_disk::reconstruct_from_stripe(meta, &stripe_u32, file_bytes, g), true)
+                } else {
+                    let Ok(crate::kv_disk::ParsedSnapshot::Full(snap)) = parsed else {
+                        unreachable!()
+                    };
+                    (Ok(snap), false)
+                };
+                let loaded = loaded_snap.and_then(|snap| {
+                    crate::kv_disk::STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::kv_disk::STATS[2].fetch_add(snap.file_bytes, std::sync::atomic::Ordering::Relaxed);
+                    crate::kv_disk::STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    Session::from_disk_snapshot(snap)
+                });
                 let ok_load = i32::from(loaded.is_ok());
                 let all_loaded = match group {
                     Some(g) if g.size() > 1 => {
@@ -623,9 +787,11 @@ impl<'m> Engine<'m> {
                     if timed() {
                         let ms = t0.elapsed().as_secs_f64() * 1e3;
                         let mb = sess.nbytes() as f64 / 1e6;
+                        let kind = if was_striped { "striped-4x" } else { "replicated" };
                         eprintln!(
-                            "[kv-disk] loaded {} ({} tokens, {:.1} MB) into entry {} in {:.1} ms ({:.2} GB/s)",
+                            "[kv-disk] loaded {} ({}, {} tokens, {:.1} MB) into entry {} in {:.1} ms ({:.2} GB/s)",
                             hash,
+                            kind,
                             sess.position,
                             mb,
                             entry,
