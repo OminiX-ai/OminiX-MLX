@@ -52,8 +52,9 @@ pub enum Op {
     /// Verify a prompt-lookup proposal for one live slot. Rank 0 sends the same tokens to every rank.
     CopyStep { slot: i32, drafts: Vec<i32> },
     /// A group round with optional per-slot prompt-lookup copy proposals (`copies[k]` non-empty skips DSpark stage
-    /// drafting for slot `k`; empty entries still join `draft_many`).
-    GroupCopyStep { slots: Vec<i32>, copies: Vec<Vec<i32>> },
+    /// drafting for slot `k`; empty entries still join `draft_many`; optional `probs[k]` gives slot `k`'s calibrated
+    /// copy survival probability).
+    GroupCopyStep { slots: Vec<i32>, copies: Vec<Vec<i32>>, probs: Vec<f32> },
     /// The request in `slot` ended.
     Free { slot: i32 },
     /// Cache entry `entry` is dropped.
@@ -79,7 +80,13 @@ impl Op {
             }
             Op::Step { slots } => json!({"op": "step", "slots": slots}),
             Op::CopyStep { slot, drafts } => json!({"op": "copy_step", "slot": slot, "drafts": drafts}),
-            Op::GroupCopyStep { slots, copies } => json!({"op": "group_copy_step", "slots": slots, "copies": copies}),
+            Op::GroupCopyStep { slots, copies, probs } => {
+                if probs.is_empty() {
+                    json!({"op": "group_copy_step", "slots": slots, "copies": copies})
+                } else {
+                    json!({"op": "group_copy_step", "slots": slots, "copies": copies, "probs": probs})
+                }
+            }
             Op::Free { slot } => json!({"op": "free", "slot": slot}),
             Op::Evict { entry } => json!({"op": "evict", "entry": entry}),
             Op::Warm => json!({"op": "warm"}),
@@ -130,7 +137,11 @@ impl Op {
                             .collect()
                     })
                     .collect::<Result<_, _>>()?;
-                Op::GroupCopyStep { slots, copies }
+                let probs: Vec<f32> = v["probs"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect())
+                    .unwrap_or_default();
+                Op::GroupCopyStep { slots, copies, probs }
             }
             "free" => Op::Free { slot: int("slot")? },
             "evict" => Op::Evict { entry: v["entry"].as_u64().ok_or("entry")? },
@@ -174,6 +185,8 @@ pub struct Engine<'m> {
     /// Group rounds' policy (`DSV41_GROUP_ROUNDS=1`): the group verify's cost by sessions and rows, and one drafting
     /// record for whichever sessions decode together (mlx-serve keeps one a model).
     pub gpol: RoundPolicy,
+    /// Verified draft counts per slot from the most recent `GroupCopyStep` / group round (for accurate copy stats).
+    pub last_verified: Vec<usize>,
 }
 
 /// Whether several sessions decoding together take DSpark group rounds (`RankModel::dspark_group_round`: one stage
@@ -235,6 +248,21 @@ pub fn set_switch(name: &str, value: i64) -> bool {
         "spec_ratio" => crate::model::SPEC_RATIO.store((value != 0) as u8, Relaxed),
         "draft_temp_pm" => crate::model::DRAFT_TEMP_PM.store(value.clamp(500, 1500) as u32, Relaxed),
         "copy_prob_pm" => crate::model::COPY_PROB_PM.store(value.clamp(500, 995) as u32, Relaxed),
+        "wo_a_nax16" => crate::wo_a::NAX16.store((value != 0) as u8, Relaxed),
+        "draft_wo_a_tile" => crate::attn::DRAFT_WO_A_TILE.store((value != 0) as u8, Relaxed),
+        "head_nax" => crate::ends::HEAD_NAX.store(value.clamp(0, 3) as u8, Relaxed),
+        "gate_rows" => crate::moe_fused::GATE_ROWS.store(value.clamp(0, 2) as u8, Relaxed),
+        "dec_few_splits" => crate::attn::DEC_FEW_SPLITS.store((value != 0) as u8, Relaxed),
+        "k4_max_rows" => crate::idx_score::K4_MAX_ROWS.store(value.clamp(1, crate::idx_score::MAX_ROWS as i64) as i32, Relaxed),
+        "no_kv16" => crate::attn::NO_KV16.store((value != 0) as u8, Relaxed),
+        "pend_trim" => crate::model::PEND_TRIM.store((value != 0) as u8, Relaxed),
+        "ratio_fused" => crate::model::RATIO_FUSED.store(value.clamp(0, 2) as u8, Relaxed),
+        "markov_fused" => crate::model::MARKOV_FUSED.store((value != 0) as u8, Relaxed),
+        "wq_b_nax" => crate::wq_b::WQ_B_NAX.store(value.clamp(0, 2) as u8, Relaxed),
+        "in_proj_nax" => crate::in_proj::IN_PROJ_NAX.store(value.clamp(0, 2) as u8, Relaxed),
+        "ced_extra" => crate::model::CED_EXTRA.store(value.clamp(16, 1024) as i32, Relaxed),
+        "skip_stable_logits" => crate::model::SKIP_STABLE_LOGITS.store((value != 0) as u8, Relaxed),
+        "group_len_4" => crate::model::GROUP_LEN_4.store(value.clamp(0, 5) as i32, Relaxed),
         _ => return false,
     }
     true
@@ -281,6 +309,7 @@ impl<'m> Engine<'m> {
             cache: HashMap::new(),
             pol: RoundPolicy::default(),
             gpol: RoundPolicy::default(),
+            last_verified: Vec::new(),
         })
     }
 
@@ -345,8 +374,8 @@ impl<'m> Engine<'m> {
                 let tag = if stable.is_empty() && suffix.len() > 16 { "one-call" } else if stable.len() + suffix.len() > 4000 { "big" } else { "small" };
                 crate::model::timeline::set_prefix(&format!("{tag} stable "));
                 if !stable.is_empty() {
-                    let l = self.model.extend_chunked(&mut s, stable, group, prompt_chunk())?;
-                    if timed() {
+                    let l = self.model.extend_chunked_no_logits(&mut s, stable, group, prompt_chunk())?;
+                    if timed() && !crate::model::skip_stable_logits() {
                         l.eval()?;
                     }
                 }
@@ -417,9 +446,9 @@ impl<'m> Engine<'m> {
                 self.live[k] = Some(Live { last: t0, sampling: *sampling, pol, rounds: 0, since: std::time::Instant::now(), committed: 0, drafted0 });
                 Ok(vec![(*slot, vec![t0])])
             }
-            Op::Step { slots } => self.step(slots, group, None, None),
-            Op::CopyStep { slot, drafts } => self.step(&[*slot], group, Some(drafts), None),
-            Op::GroupCopyStep { slots, copies } => self.step(slots, group, None, Some(copies)),
+            Op::Step { slots } => self.step(slots, group, None, None, None),
+            Op::CopyStep { slot, drafts } => self.step(&[*slot], group, Some(drafts), None, None),
+            Op::GroupCopyStep { slots, copies, probs } => self.step(slots, group, None, Some(copies), (!probs.is_empty()).then_some(probs.as_slice())),
             Op::Free { slot } => {
                 let k = *slot as usize;
                 self.reading.remove(slot);
@@ -495,7 +524,7 @@ impl<'m> Engine<'m> {
         }
     }
 
-    fn step(&mut self, slots: &[i32], group: Option<&Group>, copy: Option<&[i32]>, group_copies: Option<&[Vec<i32>]>) -> Result<Vec<(i32, Vec<i32>)>, Exception> {
+    fn step(&mut self, slots: &[i32], group: Option<&Group>, copy: Option<&[i32]>, group_copies: Option<&[Vec<i32>]>, copy_probs: Option<&[f32]>) -> Result<Vec<(i32, Vec<i32>)>, Exception> {
         if slots.is_empty() {
             return Ok(Vec::new());
         }
@@ -533,7 +562,7 @@ impl<'m> Engine<'m> {
         if group_rounds() && self.model.dspark.is_some() && slots.len() <= group_max().min(crate::policy::MAX_GROUP_ROWS) {
             // a group round: every session's block drafted in one stage pass, one verify, each keeps its prefix
             let samplings: Vec<Sampling> = slots.iter().map(|&k| self.live[k as usize].as_ref().map(|l| l.sampling).unwrap_or(Sampling::greedy())).collect();
-            let done = self.model.dspark_group_round_with_copies(&mut self.batch, slots, &mut sess, &lasts, &samplings, &mut self.gpol, group, group_copies);
+            let done = self.model.dspark_group_round_with_copies(&mut self.batch, slots, &mut sess, &lasts, &samplings, &mut self.gpol, group, group_copies, copy_probs, Some(&mut self.last_verified));
             for (&k, s) in slots.iter().zip(sess) {
                 self.sessions[k as usize] = Some(s);
             }
@@ -636,13 +665,13 @@ impl<'m> Engine<'m> {
             let last = self.live[0].as_ref().map(|l| l.last).unwrap_or(0);
             self.model.warm_rounds(&mut self.batch, 0, s, last, group)?;
             for _ in 0..3 {
-                self.step(&[0], group, None, None)?;
+                self.step(&[0], group, None, None, None)?;
             }
         }
         eprintln!("[serve] warm: drafter rounds done ({:.1} s)", t.elapsed().as_secs_f64());
         for n in 2..=slots {
             let all: Vec<i32> = (0..n).collect();
-            self.step(&all, group, None, None)?;
+            self.step(&all, group, None, None, None)?;
         }
         eprintln!("[serve] warm: batched steps of 2 to {slots} sessions done ({:.1} s)", t.elapsed().as_secs_f64());
         if group_rounds() && self.model.dspark.is_some() {
@@ -652,12 +681,17 @@ impl<'m> Engine<'m> {
             for n in 2..=slots.min(group_max() as i32) {
                 let all: Vec<i32> = (0..n).collect();
                 for _ in 0..2 {
-                    self.step(&all, group, None, None)?;
+                    self.step(&all, group, None, None, None)?;
                 }
             }
             self.gpol.fixed = false;
             let cost = std::mem::take(&mut self.gpol.cost);
             self.gpol = RoundPolicy { cost, ..Default::default() };
+            for row in &crate::policy::GROUP_POS {
+                for c in row {
+                    c.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             eprintln!("[serve] warm: group rounds of 2 to {slots} sessions done ({:.1} s)", t.elapsed().as_secs_f64());
         }
         for k in 0..slots {

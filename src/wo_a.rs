@@ -27,11 +27,31 @@ const INS: [&str; 9] = ["pacc", "pm", "pl", "sink", "meta", "periods", "w", "sca
 const OUTS: [&str; 2] = ["out", "parts"];
 /// Words of the arrival counter (a word per tile of every group).
 const COUNTER_WORDS: i32 = 1024;
-/// The most rows a launch takes: the server's decode `max_rows` (6), or `DSV41_WO_A_TILE_ROWS` (a lab switch, 1-8: the
-/// matrix-unit path multiplies 8-row fragments).
+/// The most rows a launch takes: the server's decode `max_rows` (6), or 16 when `wo_a_nax16=1` and single-bf16 NAX
+/// is active (`DSV41_WO_A_NAX16=1` / runtime switch `wo_a_nax16`), or `DSV41_WO_A_TILE_ROWS` (1-8).
+pub static NAX16: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn nax16() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match NAX16.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_WO_A_NAX16").map(|v| v != "0").unwrap_or(false);
+            NAX16.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
 pub fn max_rows() -> i32 {
     static R: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    *R.get_or_init(|| std::env::var("DSV41_WO_A_TILE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(6).clamp(1, 8))
+    let base = *R.get_or_init(|| std::env::var("DSV41_WO_A_TILE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(6).clamp(1, 8));
+    if nax16() && NAX_MODE.load(std::sync::atomic::Ordering::Relaxed) == 1 && std::env::var("DSV41_WO_A_NAX").map(|v| v != "0").unwrap_or(true) {
+        16
+    } else {
+        base
+    }
 }
 
 /// The matrix units' path at run time (the server's `wo_a_nax` switch: 0 = f32 vector units, 1 = single-bf16 NAX,
@@ -127,9 +147,11 @@ impl WoA {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn wo_a_hilo_nax_matches_f32_vector() {
+        let _g = TEST_LOCK.lock().unwrap();
         let wo = WoA::new().expect("wo_a");
         let (rows, heads, splits, d, groups, ol, rd) = (6i32, 4i32, 2i32, 512i32, 1i32, 128i32, 64i32);
         let hpg = heads / groups;
@@ -187,5 +209,80 @@ mod tests {
             assert!(err2 < err1 * 0.01 && err2 < 1e-4, "hi/lo NAX rel err {err2:.3e} should beat single-bf16 {err1:.3e}");
         }
         NAX_MODE.store(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn wo_a_nax16_matches_tiled_nax() {
+        let _g = TEST_LOCK.lock().unwrap();
+        use mlx_rs::ops::indexing::IndexOp;
+        let wo = WoA::new().expect("wo_a");
+        let (heads, splits, d, groups, ol, rd) = (4i32, 2i32, 512i32, 1i32, 128i32, 64i32);
+        let hpg = heads / groups;
+        let kw = (hpg * d / 4) as usize;
+        let kg = (hpg * d / 32) as usize;
+        let mut s = 0xCAFE_BABE_1234_5678u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let sink = Array::from_slice(&vec![-10.0f32; heads as usize], &[heads]);
+        let inv = Array::from_slice(&(0..rd / 2).map(|k| 10000.0f32.powf((2 * k) as f32 / rd as f32)).collect::<Vec<_>>(), &[rd / 2]);
+        let mut w_v = Vec::with_capacity((groups * ol) as usize * kw);
+        for _ in 0..(groups * ol) as usize * kw {
+            let b = |x: u64| ((x & 0x80) | (((x >> 3) % 14) << 3) | (x & 7)) as u32;
+            let r = next();
+            w_v.push(b(r) | (b(r >> 8) << 8) | (b(r >> 16) << 16) | (b(r >> 24) << 24));
+        }
+        let w = Array::from_slice(&w_v, &[groups, ol, kw as i32]);
+        let scales = Array::from_slice(&vec![125u8; (groups * ol) as usize * kg], &[groups, ol, kg as i32]);
+
+        for rows in [9i32, 12, 15, 16] {
+            let mut acc_v = Vec::with_capacity((rows * heads * splits * d) as usize);
+            for _ in 0..rows * heads * splits * d {
+                acc_v.push(((next() % 20001) as f32 / 10000.0) - 1.0);
+            }
+            let p = Partials {
+                acc: Array::from_slice(&acc_v, &[rows, heads, splits, d]),
+                m: Array::from_slice(&vec![0.1f32; (rows * heads * splits) as usize], &[rows, heads, splits]),
+                l: Array::from_slice(&vec![1.0f32; (rows * heads * splits) as usize], &[rows, heads, splits]),
+                splits,
+            };
+            let pos: Vec<i32> = (0..rows).map(|i| 10 + i * 7).collect();
+            // Reference: balanced <=6-row tiled NAX=1 (matching `attend_rows_multi`, every tile >= 4 so NAX=1)
+            NAX_MODE.store(1, std::sync::atomic::Ordering::Relaxed);
+            NAX16.store(0, std::sync::atomic::Ordering::Relaxed);
+            let mut ref_vals = Vec::with_capacity((rows * groups * ol) as usize);
+            let tiles = (rows + 5) / 6;
+            let mut lo = 0;
+            for t in 0..tiles {
+                let n = rows / tiles + i32::from(t < rows % tiles);
+                let pt = Partials {
+                    acc: p.acc.index((lo..lo + n, .., .., ..)),
+                    m: p.m.index((lo..lo + n, .., ..)),
+                    l: p.l.index((lo..lo + n, .., ..)),
+                    splits,
+                };
+                let o = wo.run_rows(&pt, &sink, &pos[lo as usize..(lo + n) as usize], &inv, rd, &w, &scales, Dtype::Float32).unwrap().unwrap();
+                o.eval().unwrap();
+                ref_vals.extend_from_slice(o.as_slice::<f32>());
+                lo += n;
+            }
+            // Single-pass 16-row NAX
+            NAX16.store(1, std::sync::atomic::Ordering::Relaxed);
+            let got = wo.run_rows(&p, &sink, &pos, &inv, rd, &w, &scales, Dtype::Float32).unwrap().unwrap();
+            got.eval().unwrap();
+            let got_v = got.as_slice::<f32>();
+            let max_err = ref_vals.iter().zip(got_v).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let max_mag = ref_vals.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+            eprintln!("wo_a_nax16 rows={rows}: max_err={max_err:.3e}, rel_err={:.3e}", max_err / max_mag);
+            assert!(max_err / max_mag < 1e-6, "wo_a_nax16 rows={rows}: rel err {:.3e} (max {max_err:.3e})", max_err / max_mag);
+            // Also test contiguous pos path (`dec_wo_a.metal`)
+            let got_c = wo.run(&p, &sink, 10, &inv, rd, &w, &scales, Dtype::Float32).unwrap().unwrap();
+            got_c.eval().unwrap();
+            assert_eq!(got_c.shape(), &[rows, groups * ol]);
+        }
+        NAX16.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 }

@@ -1487,14 +1487,71 @@ fn ring_one(window: i32, old: Option<&Array>, kv_new: &Array, pos: i32) -> Resul
 /// The weighted sums of a batch's rows, one session a slot and eight a launch, turned back by the merge, then the
 /// grouped low-rank projection on the stored factor and wo_b (no FP8 roundings): [n, dim]. `slots[s]` = (ring,
 /// compressed rows, pick table [1, k]) of row s; `k` the same for every row.
+/// Tile `attend_blocks` (DSpark draft stages) across slots up to `wo_a::max_rows()` instead of one small non-NAX
+/// launch per slot (`draft_wo_a_tile` switch, `DSV41_DRAFT_WO_A_TILE=1`, default off).
+pub static DRAFT_WO_A_TILE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn draft_wo_a_tile() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match DRAFT_WO_A_TILE.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_DRAFT_WO_A_TILE").map(|v| v != "0").unwrap_or(false);
+            DRAFT_WO_A_TILE.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
+/// Use `fewest_splits` (5 sparse / 1 window instead of 8 / 4) for multi-row decode (`rows >= 4`), cutting float32
+/// partial traffic (`dec_few_splits` switch, `DSV41_DEC_FEW_SPLITS=1`, default off).
+pub static DEC_FEW_SPLITS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn dec_few_splits() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match DEC_FEW_SPLITS.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_DEC_FEW_SPLITS").map(|v| v != "0").unwrap_or(false);
+            DEC_FEW_SPLITS.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
+/// Eliminate redundant `st.kv16` duplicate compressed-KV buffer when `st.kv` is already `Bfloat16` (`no_kv16` switch,
+/// `DSV41_NO_KV16=1`, default off). Saves 256-650 MB copy per admit, 8-24 lazy SliceUpdates per round, and ~1.8 GB RAM.
+pub static NO_KV16: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn no_kv16() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match NO_KV16.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            // e21 default on: 4-Mac ABBA +4.18% wall / +3.82% own at 5x73K, 100% bit-exact, saves ~1.8 GB/rank.
+            let on = std::env::var("DSV41_NO_KV16").map(|v| v != "0").unwrap_or(true);
+            NO_KV16.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attend_rows(base: &WindowAttention, f: &crate::attn_fused::FusedAttn, q: &Array, pos: &[i32], rings: &[Array], stacked: Option<(&Array, &[i32])>, comps: &[Option<Array>], tables: &[Option<Array>], k: i32, x_dtype: Dtype) -> Result<Array, Exception> {
-    use crate::attn_fused::{splits_for, AttnRow, Slot, SLOTS};
+    use crate::attn_fused::{fewest_splits, splits_for, AttnRow, Slot, SLOTS};
     let n = pos.len();
     let (h, d) = (base.n_heads, base.head_dim);
     let cap = base.window + 16;
     let scale = (d as f64).powf(-0.5) as f32;
-    let splits = splits_for(base.window + k).ok_or_else(|| Exception::custom("window and picks past eight splits"))?;
+    let splits = if dec_few_splits() && n >= 4 {
+        fewest_splits(base.window + k)
+    } else {
+        splits_for(base.window + k)
+    }
+    .ok_or_else(|| Exception::custom("window and picks past eight splits"))?;
     let inv = match &base.inv_periods {
         Some(i) => i.clone(),
         None => base.rope.periods().negative()?,
@@ -1620,7 +1677,7 @@ impl WindowAttention {
     /// slot after slot; each slot's rows go into the ring copy at its slot and positions, and each row sees its slot's
     /// window of main rows and its own block, as `attend_block` gives a slot alone.
     pub fn attend_blocks(&self, f: &crate::attn_fused::FusedAttn, p: &Projected, ring: &Array, slots: &[i32], cap: i32, pos: &[i32]) -> Result<Array, Exception> {
-        use crate::attn_fused::{splits_for, AttnRow, Slot};
+        use crate::attn_fused::{fewest_splits, splits_for, AttnRow, Slot};
         let n = slots.len() as i32;
         let total = p.q.shape()[0];
         if n == 0 || pos.len() as i32 != n || total % n != 0 {
@@ -1632,7 +1689,12 @@ impl WindowAttention {
         let window = self.window + b;
         let (h, d) = (self.n_heads, self.head_dim);
         let scale = (d as f64).powf(-0.5) as f32;
-        let splits = splits_for(window).ok_or_else(|| Exception::custom("a draft window past eight splits"))?;
+        let splits = if dec_few_splits() && total >= 4 {
+            fewest_splits(window)
+        } else {
+            splits_for(window)
+        }
+        .ok_or_else(|| Exception::custom("a draft window past eight splits"))?;
         let rows: Vec<AttnRow> = (0..n as usize).flat_map(|k| (0..b).map(move |j| AttnRow { kpos: pos[k] + b - 1, rpos: pos[k] + j, slot: 0, nc: 0, trow: 0 })).collect();
         let off: Vec<i32> = (0..n as usize).flat_map(|k| std::iter::repeat(slots[k] * cap).take(b as usize)).collect();
         let one = [Slot { ring: &ring, comp: None, topk: None }];
@@ -1643,13 +1705,32 @@ impl WindowAttention {
         };
         let sink = self.sink.reshape(&[h])?;
         let (w8, s8) = self.wo_a8.as_ref().ok_or_else(|| Exception::custom("a stage needs wo_a's exact MXFP8 copy"))?;
-        // the output launch takes at most six rows: one launch a slot's block (the attention above was one for all)
         let mut lows = Vec::with_capacity(n as usize);
-        for k in 0..n {
-            let (lo, hi) = (k * b, (k + 1) * b);
-            let part = crate::attn_fused::Partials { acc: pt.acc.index((lo..hi, .., .., ..)), m: pt.m.index((lo..hi, .., ..)), l: pt.l.index((lo..hi, .., ..)), splits: pt.splits };
-            let rpos: Vec<i32> = (0..b).map(|j| pos[k as usize] + j).collect();
-            lows.push(f.wo_a_k6.run_rows(&part, &sink, &rpos, &inv, self.rope.dim, w8, s8, p.h.dtype())?.ok_or_else(|| Exception::custom("the fused output launch declined a draft block"))?);
+        if draft_wo_a_tile() {
+            // Tile across slots up to `wo_a::max_rows()` (6 or 16) so draft stages use NAX instead of small vector launches
+            let all_rpos: Vec<i32> = (0..n as usize).flat_map(|k| (0..b).map(move |j| pos[k] + j)).collect();
+            let max_r = crate::wo_a::max_rows();
+            let tiles = (total + max_r - 1) / max_r;
+            let mut t0 = 0;
+            for t in 0..tiles {
+                let tn = total / tiles + i32::from(t < total % tiles);
+                let part = if tiles == 1 {
+                    crate::attn_fused::Partials { acc: pt.acc.clone(), m: pt.m.clone(), l: pt.l.clone(), splits: pt.splits }
+                } else {
+                    crate::attn_fused::Partials { acc: pt.acc.index((t0..t0 + tn, .., .., ..)), m: pt.m.index((t0..t0 + tn, .., ..)), l: pt.l.index((t0..t0 + tn, .., ..)), splits: pt.splits }
+                };
+                let rpos = &all_rpos[t0 as usize..(t0 + tn) as usize];
+                lows.push(f.wo_a_k6.run_rows(&part, &sink, rpos, &inv, self.rope.dim, w8, s8, p.h.dtype())?.ok_or_else(|| Exception::custom("the fused output launch declined a draft tile"))?);
+                t0 += tn;
+            }
+        } else {
+            // the output launch takes at most six rows: one launch a slot's block (the attention above was one for all)
+            for k in 0..n {
+                let (lo, hi) = (k * b, (k + 1) * b);
+                let part = crate::attn_fused::Partials { acc: pt.acc.index((lo..hi, .., .., ..)), m: pt.m.index((lo..hi, .., ..)), l: pt.l.index((lo..hi, .., ..)), splits: pt.splits };
+                let rpos: Vec<i32> = (0..b).map(|j| pos[k as usize] + j).collect();
+                lows.push(f.wo_a_k6.run_rows(&part, &sink, &rpos, &inv, self.rope.dim, w8, s8, p.h.dtype())?.ok_or_else(|| Exception::custom("the fused output launch declined a draft block"))?);
+            }
         }
         let low = if lows.len() == 1 { lows.pop().expect("one") } else { concatenate_axis(&lows, 0)? };
         self.wo_b.project_dec(&low)
@@ -1698,18 +1779,23 @@ pub struct SessionRows {
 /// session's pick table. Rings: one a session, or the batch's stacked array (`stacked`, slot s at row s x cap).
 #[allow(clippy::too_many_arguments)]
 fn attend_rows_multi(base: &WindowAttention, f: &crate::attn_fused::FusedAttn, q: &Array, sess: &[SessionRows], rings: &[Array], stacked: Option<&Array>, comps: &[Option<Array>], tables: &[Option<Array>], k: i32, x_dtype: Dtype) -> Result<Array, Exception> {
-    use crate::attn_fused::{splits_for, AttnRow, Slot, SLOTS};
+    use crate::attn_fused::{fewest_splits, splits_for, AttnRow, Slot, SLOTS};
     let (h, d) = (base.n_heads, base.head_dim);
     let cap = base.window + 16;
     let scale = (d as f64).powf(-0.5) as f32;
-    let splits = splits_for(base.window + k).ok_or_else(|| Exception::custom("window and picks past eight splits"))?;
+    let total: usize = sess.iter().map(|s| s.n).sum();
+    let splits = if dec_few_splits() && total >= 4 {
+        fewest_splits(base.window + k)
+    } else {
+        splits_for(base.window + k)
+    }
+    .ok_or_else(|| Exception::custom("window and picks past eight splits"))?;
     let inv = match &base.inv_periods {
         Some(i) => i.clone(),
         None => base.rope.periods().negative()?,
     };
     let sink = base.sink.reshape(&[h])?;
     let q16 = q.as_dtype(Dtype::Bfloat16)?;
-    let total: usize = sess.iter().map(|s| s.n).sum();
     let (mut outs, mut lows) = (Vec::new(), Vec::new());
     let mut lo = 0;
     while lo < sess.len() {
@@ -2020,7 +2106,8 @@ impl SparseAttention {
                 let (cos, sin) = self.base.rope.table(firsts.iter().copied());
                 let rotated = self.base.rope.apply(&latent.reshape(&[m, 1, d])?, &cos, &sin, false)?.reshape(&[m, d])?;
                 let packed = crate::quant::quantize_activation_fp4(&rotated, 16, true)?;
-                let packed16 = packed.as_dtype(Dtype::Bfloat16)?;
+                let skip_kv16 = no_kv16() && packed.dtype() == Dtype::Bfloat16;
+                let packed16 = if skip_kv16 { None } else { Some(packed.as_dtype(Dtype::Bfloat16)?) };
                 // each session's new rows, in position order, appended in one concatenation
                 let mut j = 0;
                 while j < emitted.len() {
@@ -2031,8 +2118,13 @@ impl SparseAttention {
                     }
                     let rows = |all: &Array| if m == 1 { all.clone() } else { all.index((j as i32..e as i32, ..)) };
                     let st = &mut *states[k];
-                    st.kv.put(st.kv.used(), &rows(&packed))?;
-                    st.kv16.put(st.kv16.used(), &rows(&packed16))?;
+                    let prev_used = st.kv.used();
+                    st.kv.put(prev_used, &rows(&packed))?;
+                    if let Some(p16) = &packed16 {
+                        if st.kv16.used() == prev_used {
+                            st.kv16.put(st.kv16.used(), &rows(p16))?;
+                        }
+                    }
                     if let Some(kk) = &keys {
                         st.index_keys.put(st.index_keys.used(), &rows(kk))?;
                     }
@@ -2045,7 +2137,7 @@ impl SparseAttention {
                     Some(kv) => kv,
                     None => Array::zeros::<f32>(&[0, d])?.as_dtype(dt)?,
                 });
-                shared[k].kv16 = st.kv16.view();
+                shared[k].kv16 = if no_kv16() || st.kv16.used() != st.kv.used() { None } else { st.kv16.view() };
                 if self.indexer.is_some() {
                     shared[k].index_keys = st.index_keys.view();
                 }
@@ -2062,7 +2154,10 @@ impl SparseAttention {
             let (table, _) = sh.picks.clone().ok_or_else(|| Exception::custom("an index-source layer runs before this one"))?;
             let comp = match (&sh.kv16, nrows > 0) {
                 (Some(k16), true) => k16.clone(),
-                (None, true) => sh.kv.as_ref().expect("compressed rows").as_dtype(Dtype::Bfloat16)?,
+                (None, true) => {
+                    let kv = sh.kv.as_ref().expect("compressed rows");
+                    if kv.dtype() == Dtype::Bfloat16 { kv.clone() } else { kv.as_dtype(Dtype::Bfloat16)? }
+                }
                 _ => Array::zeros::<f32>(&[1, d])?.as_dtype(Dtype::Bfloat16)?,
             };
             comps.push(Some(comp));
@@ -2112,12 +2207,18 @@ impl SparseAttention {
                 let (cos, sin) = self.base.rope.table(firsts.iter().copied());
                 let rotated = self.base.rope.apply(&latent.reshape(&[m, 1, d])?, &cos, &sin, false)?.reshape(&[m, d])?;
                 let packed = crate::quant::quantize_activation_fp4(&rotated, 16, true)?;
-                let packed16 = packed.as_dtype(Dtype::Bfloat16)?;
+                let skip_kv16 = no_kv16() && packed.dtype() == Dtype::Bfloat16;
+                let packed16 = if skip_kv16 { None } else { Some(packed.as_dtype(Dtype::Bfloat16)?) };
                 let row = |all: &Array, j: i32| if m == 1 { all.clone() } else { all.index((j..j + 1, ..)) };
                 for (j, &s) in emit.iter().enumerate() {
                     let st = &mut *states[s];
-                    st.kv.put(st.kv.used(), &row(&packed, j as i32))?;
-                    st.kv16.put(st.kv16.used(), &row(&packed16, j as i32))?;
+                    let prev_used = st.kv.used();
+                    st.kv.put(prev_used, &row(&packed, j as i32))?;
+                    if let Some(p16) = &packed16 {
+                        if st.kv16.used() == prev_used {
+                            st.kv16.put(st.kv16.used(), &row(p16, j as i32))?;
+                        }
+                    }
                     if let Some(k) = &keys {
                         st.index_keys.put(st.index_keys.used(), &row(k, j as i32))?;
                     }
@@ -2129,7 +2230,7 @@ impl SparseAttention {
                     Some(kv) => kv,
                     None => Array::zeros::<f32>(&[0, d])?.as_dtype(dt)?,
                 });
-                shared[s].kv16 = st.kv16.view();
+                shared[s].kv16 = if no_kv16() || st.kv16.used() != st.kv.used() { None } else { st.kv16.view() };
                 if self.indexer.is_some() {
                     shared[s].index_keys = st.index_keys.view();
                 }
@@ -2147,7 +2248,10 @@ impl SparseAttention {
             // a session with no compressed row yet: one zero row the empty picks never read
             let comp = match (&sh.kv16, nrows > 0) {
                 (Some(k16), true) => k16.clone(),
-                (None, true) => sh.kv.as_ref().expect("compressed rows").as_dtype(Dtype::Bfloat16)?,
+                (None, true) => {
+                    let kv = sh.kv.as_ref().expect("compressed rows");
+                    if kv.dtype() == Dtype::Bfloat16 { kv.clone() } else { kv.as_dtype(Dtype::Bfloat16)? }
+                }
                 _ => Array::zeros::<f32>(&[1, d])?.as_dtype(Dtype::Bfloat16)?,
             };
             comps.push(Some(comp));
@@ -2169,7 +2273,7 @@ impl SparseAttention {
         static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let mode = *MODE.get_or_init(|| std::env::var("DSV41_K4").ok().and_then(|v| v.parse().ok()).unwrap_or(1));
         let rows = q.shape().first().copied().unwrap_or(0);
-        if mode == 0 || nrows <= self.index_topk || !(1..=crate::dec_topk::MAX_ROWS).contains(&rows) {
+        if mode == 0 || nrows <= self.index_topk || !(1..=crate::idx_score::max_rows()).contains(&rows) {
             return Ok(None);
         }
         let (bs, kb) = self.candidate.map_or((8, 2048), |c| (c.block, c.topk_blocks));

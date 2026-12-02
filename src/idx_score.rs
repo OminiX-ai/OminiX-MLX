@@ -14,7 +14,24 @@ const GATHER_HEADER: &str = concat!("#define GATHER 1\n", include_str!("kernels/
 const HEADS: i32 = 32;
 const CHANNELS: i32 = 128;
 const SG_PER_TG: i32 = 4;
-pub const MAX_ROWS: i32 = 6;
+pub const MAX_ROWS: i32 = 16;
+
+/// Runtime cap for k4 decode index scoring & top-k (`k4_max_rows` switch, `DSV41_K4_MAX_ROWS`, e21 default 16).
+/// Raising from 6 to 16 keeps long-context copy-draft rounds (`copy_width=8` => 9 rows) on the fast k4 gathered path
+/// (+3.92% on 4x73K Python edits ABBA).
+pub static K4_MAX_ROWS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub fn max_rows() -> i32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match K4_MAX_ROWS.load(Relaxed) {
+        0 => {
+            let v = std::env::var("DSV41_K4_MAX_ROWS").ok().and_then(|s| s.parse::<i32>().ok()).unwrap_or(16).clamp(1, MAX_ROWS);
+            K4_MAX_ROWS.store(v, Relaxed);
+            v
+        }
+        v => v.clamp(1, MAX_ROWS),
+    }
+}
 
 pub struct IdxScore {
     kernel: MetalKernel,
@@ -47,9 +64,10 @@ impl IdxScore {
     pub fn scores(&self, q: &Array, w: &Array, keys: &Array, p0: i32, ratio: i32) -> Result<Option<Array>, Exception> {
         use mlx_rs::ops::indexing::IndexOp;
         let rows = q.shape().first().copied().unwrap_or(0);
-        if rows > MAX_ROWS {
-            // tiles of up to six rows, as even as they come
-            let tiles = (rows + MAX_ROWS - 1) / MAX_ROWS;
+        let lim = max_rows();
+        if rows > lim {
+            // tiles of up to lim rows, as even as they come
+            let tiles = (rows + lim - 1) / lim;
             let mut parts = Vec::with_capacity(tiles as usize);
             let mut lo = 0;
             for i in 0..tiles {
@@ -73,7 +91,7 @@ impl IdxScore {
     fn launch(&self, q: &Array, w: &Array, keys: &Array, p0: i32, ratio: i32, cand: Option<&Array>) -> Result<Option<Array>, Exception> {
         let (qs, ks, ws) = (q.shape(), keys.shape(), w.shape());
         let rows = qs.first().copied().unwrap_or(0);
-        if !(1..=MAX_ROWS).contains(&rows) || ratio < 1 || qs.len() != 3 || qs[1] != HEADS || qs[2] != CHANNELS || ks.len() != 2 || ks[1] != CHANNELS || ks[0] == 0 || ws != [rows, HEADS] {
+        if !(1..=max_rows()).contains(&rows) || ratio < 1 || qs.len() != 3 || qs[1] != HEADS || qs[2] != CHANNELS || ks.len() != 2 || ks[1] != CHANNELS || ks[0] == 0 || ws != [rows, HEADS] {
             return Ok(None);
         }
         if !matches!(q.dtype(), Dtype::Float32 | Dtype::Bfloat16) || w.dtype() != Dtype::Bfloat16 {

@@ -6,6 +6,33 @@ use mlx_rs::{error::Exception, ops::indexing::IndexOp, Array, Dtype};
 
 use crate::hc::{hc_pre, rms_norm};
 
+/// Single-pass 16-row NAX `lm_head` (`head_nax` switch, `DSV41_HEAD_NAX=0|1|2|3`, e21 default 2):
+/// 0 = scalar `head_rows` (tiled above 10 rows), 1 = NAX for R >= 11 (eliminates 2-pass head read),
+/// 2 = NAX for R >= 4 (+2.04% wall / +3.86% own on 5x73K ABBA), 3 = NAX for R >= 2.
+pub static HEAD_NAX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(4);
+
+pub fn head_nax_mode() -> u8 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match HEAD_NAX.load(Relaxed) {
+        v @ 0..=3 => v,
+        _ => {
+            let v = std::env::var("DSV41_HEAD_NAX").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(2).min(3);
+            HEAD_NAX.store(v, Relaxed);
+            v
+        }
+    }
+}
+
+pub fn head_nax_kernel() -> Result<crate::fastk::MetalKernel, Exception> {
+    crate::fastk::MetalKernel::new(
+        "dsv41_head_rows_nax",
+        &["x", "w"],
+        &["logits"],
+        include_str!("kernels/head_rows_nax.metal"),
+        include_str!("kernels/mpp_tensor_ops.metal"),
+    )
+}
+
 pub struct Ends {
     /// [vocabulary, dim], as stored.
     pub embed: Array,
@@ -19,6 +46,8 @@ pub struct Ends {
     pub head16: Option<(crate::fastk::MetalKernel, Array)>,
     /// `head16`'s launch for 2 to 16 rows (`kernels/head_rows.metal`): one pass over the head for every row.
     pub head_rows: Option<crate::fastk::MetalKernel>,
+    /// Single-pass NAX launch for 2 to 16 rows (`kernels/head_rows_nax.metal`): no 2-pass tiling above 10 rows.
+    pub head_nax: Option<crate::fastk::MetalKernel>,
     /// Where `head16` holds a share of the vocabulary (`shard_head`): its first row and the ranks that share it
     /// (1: the whole head). Decode-width logits are then this share's columns only.
     pub vocab_lo: i32,
@@ -88,10 +117,45 @@ impl Ends {
         Ok(out[0].clone())
     }
 
+    /// Single-pass NAX multi-row head launch over normed bf16 rows `hidden` [2..=16, D] and `w` [E, D] bf16 -> [R, E] f32.
+    pub fn logits_with_nax(&self, hidden: &Array, w: &Array) -> Result<Array, Exception> {
+        let (rows, vocab, nsg) = (hidden.shape()[0], w.shape()[0], 4);
+        let kn = self.head_nax.as_ref().ok_or_else(|| Exception::custom("no NAX head launch"))?;
+        let tiles = (vocab + nsg * 32 - 1) / (nsg * 32);
+        let out = kn.apply(
+            &[hidden, w],
+            &crate::fastk::Launch {
+                outputs: &[(&[rows, vocab], Dtype::Float32)],
+                grid: [tiles * nsg * 32, 1, 1],
+                threadgroup: [nsg * 32, 1, 1],
+                ints: &[("NSG", nsg), ("R", rows)],
+                dtypes: &[],
+                bools: &[],
+            },
+        )?;
+        Ok(out[0].clone())
+    }
+
     pub fn logits_with(&self, h: &Array, pre: &Array, norm: &Array) -> Result<Array, Exception> {
-        let hidden = rms_norm(&hc_pre(h, pre)?, norm, self.norm_eps)?;
+        let collapsed = hc_pre(h, pre)?;
+        self.logits_from_collapsed(&collapsed, norm)
+    }
+
+    /// `logits_with` when the caller already collapsed the stream (`hc_pre(h, pre)`), avoiding a duplicate collapse.
+    pub fn logits_from_collapsed(&self, collapsed: &Array, norm: &Array) -> Result<Array, Exception> {
+        let hidden = rms_norm(collapsed, norm, self.norm_eps)?;
         if let (Some((kernel, w)), true) = (&self.head16, hidden.shape()[0] <= 16 && hidden.dtype() == Dtype::Bfloat16 && std::env::var("DSV41_HEAD_F32").is_err()) {
-            let (rows, vocab, sgs) = (hidden.shape()[0], w.shape()[0], 8);
+            let (rows, vocab, dim, sgs) = (hidden.shape()[0], w.shape()[0], w.shape()[1], 8);
+            // Single-pass 16-row NAX path (`head_nax` switch: 1 => R >= 11, 2 => R >= 4, 3 => R >= 2)
+            let nax_min = match head_nax_mode() {
+                1 => 11,
+                2 => 4,
+                3 => 2,
+                _ => 99,
+            };
+            if self.head_nax.is_some() && rows >= nax_min && rows <= 16 && vocab % 32 == 0 && dim % 64 == 0 {
+                return self.logits_with_nax(&hidden, w);
+            }
             // 2 to 16 rows (a draft's, a verify's): one pass over the head (`DSV41_HEAD_ROWS=0`: a pass a row)
             static ROWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             // More rows than `DSV41_HEAD_TILE` (2-16, default 10; 16 = always one launch) go as balanced launches of at most
@@ -133,5 +197,53 @@ impl Ends {
             return self.head_f32.matmul(x.t())?.t().contiguous();
         }
         x.matmul(self.head_f32.t())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_rows_nax_matches_scalar() {
+        let (vocab, dim) = (384i32, 512i32);
+        let mut s = 0x517C_C1B7_2722_0A95u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let w_f32: Vec<f32> = (0..(vocab * dim) as usize).map(|_| ((next() % 2001) as f32 / 1000.0) - 1.0).collect();
+        let w = Array::from_slice(&w_f32, &[vocab, dim]).as_dtype(Dtype::Bfloat16).unwrap();
+        w.eval().unwrap();
+        let k_rows = crate::fastk::MetalKernel::new("dsv41_head_rows", &["x", "w"], &["logits"], include_str!("kernels/head_rows.metal"), "").unwrap();
+        let k_nax = head_nax_kernel().unwrap();
+        let ends = Ends {
+            embed: Array::zeros::<f32>(&[1, dim]).unwrap(),
+            norm_weight: Array::ones::<f32>(&[dim]).unwrap(),
+            head_f32: w.as_dtype(Dtype::Float32).unwrap(),
+            head16: None,
+            head_rows: Some(k_rows),
+            head_nax: Some(k_nax),
+            vocab_lo: 0,
+            vocab_shards: 1,
+            norm_eps: 1e-6,
+            copies: 4,
+        };
+        for rows in [2i32, 4, 6, 10, 11, 15, 16] {
+            let x_f32: Vec<f32> = (0..(rows * dim) as usize).map(|_| ((next() % 2001) as f32 / 1000.0) - 1.0).collect();
+            let x = Array::from_slice(&x_f32, &[rows, dim]).as_dtype(Dtype::Bfloat16).unwrap();
+            x.eval().unwrap();
+            let r_scalar = ends.logits_with_rows(&x, &w).unwrap();
+            let r_nax = ends.logits_with_nax(&x, &w).unwrap();
+            r_scalar.eval().unwrap();
+            r_nax.eval().unwrap();
+            let a = r_scalar.as_slice::<f32>();
+            let b = r_nax.as_slice::<f32>();
+            let max_err = a.iter().zip(b).map(|(u, v)| (u - v).abs()).fold(0.0f32, f32::max);
+            let max_mag = a.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+            assert!(max_err / max_mag < 1e-5, "head_rows_nax rows={rows}: rel err {:.3e} (max {max_err:.3e})", max_err / max_mag);
+        }
     }
 }

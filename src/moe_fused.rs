@@ -29,10 +29,29 @@ const QUANT_HEADER: &str = include_str!("kernels/fp8_header.metal");
 /// row count as a template argument and serve more in one launch, which `dsv41-overlap-lab --one-launch` times against tiles.
 pub const MAX_ROWS: i32 = 32;
 
+/// Multi-row router gate kernel (`gate_rows` switch, `DSV41_GATE_ROWS=0|1|2`, default 0):
+/// 0 = `gate.metal` (1 pass per row), 1 = `head_rows.metal` (1 pass over `gate_w` for up to 10 rows, bit-exact),
+/// 2 = `head_rows_nax.metal` (single-pass NAX for 2..=16 rows, `NSG = 1`).
+pub static GATE_ROWS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+
+pub fn gate_rows_mode() -> u8 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match GATE_ROWS.load(Relaxed) {
+        v @ 0..=2 => v,
+        _ => {
+            let v = std::env::var("DSV41_GATE_ROWS").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(2);
+            GATE_ROWS.store(v, Relaxed);
+            v
+        }
+    }
+}
+
 pub struct FusedMoe {
     up: MetalKernel,
     down: MetalKernel,
     gate: MetalKernel,
+    gate_multi: MetalKernel,
+    gate_nax: MetalKernel,
     route: MetalKernel,
     quant: MetalKernel,
     /// The router weight as shipped, [experts, dim] bf16, its selection bias [1, experts] and the routed scale.
@@ -90,6 +109,8 @@ impl FusedMoe {
             &header,
         )?;
         let gate = MetalKernel::new("dsv41_gate", &["x", "w"], &["logits"], GATE_SOURCE, "")?;
+        let gate_multi = MetalKernel::new("dsv41_head_rows", &["x", "w"], &["logits"], include_str!("kernels/head_rows.metal"), "")?;
+        let gate_nax = crate::ends::head_nax_kernel()?;
         // DSV41_ROUTE_SOURCE=<file>: another body for the route kernel with the same inputs (the lab's variants).
         let route_source = match std::env::var("DSV41_ROUTE_SOURCE") {
             Ok(path) => std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("DSV41_ROUTE_SOURCE={path}: {e}")),
@@ -102,6 +123,8 @@ impl FusedMoe {
             up,
             down,
             gate,
+            gate_multi,
+            gate_nax,
             route,
             quant,
             gate_w: own(layer.gate_wt.t().as_dtype(Dtype::Bfloat16)?)?,
@@ -135,8 +158,48 @@ impl FusedMoe {
 
     /// The router's first launch alone: every expert's score for every row, [rows, experts] float32.
     pub fn gate_logits(&self, x: &Array) -> Result<Array, Exception> {
+        use mlx_rs::ops::indexing::IndexOp;
         let rows = x.shape()[0];
         let experts = self.gate_w.shape()[0];
+        let dim = self.gate_w.shape()[1];
+        let mode = gate_rows_mode();
+        if mode == 2 && (2..=16).contains(&rows) && x.dtype() == Dtype::Bfloat16 && experts % 32 == 0 && dim % 64 == 0 {
+            let nsg = 1;
+            let tiles = experts / (nsg * 32);
+            let out = self.gate_nax.apply(
+                &[x, &self.gate_w],
+                &Launch {
+                    outputs: &[(&[rows, experts], Dtype::Float32)],
+                    grid: [tiles * nsg * 32, 1, 1],
+                    threadgroup: [nsg * 32, 1, 1],
+                    ints: &[("NSG", nsg), ("R", rows)],
+                    dtypes: &[],
+                    bools: &[],
+                },
+            )?;
+            return Ok(out[0].clone());
+        }
+        if mode == 1 && (2..=16).contains(&rows) && x.dtype() == Dtype::Bfloat16 {
+            let sgs = 4; // 384/4 = 96 threadgroups across M5 Ultra cores
+            if rows > 10 {
+                let n0 = rows / 2;
+                let n1 = rows - n0;
+                let a = self.gate_multi.apply(
+                    &[&x.index((0..n0, ..)), &self.gate_w],
+                    &Launch { outputs: &[(&[n0, experts], Dtype::Float32)], grid: [(experts + sgs - 1) / sgs * 32, sgs, 1], threadgroup: [32, sgs, 1], ints: &[("SGS", sgs), ("R", n0)], dtypes: &[], bools: &[] },
+                )?;
+                let b = self.gate_multi.apply(
+                    &[&x.index((n0..rows, ..)), &self.gate_w],
+                    &Launch { outputs: &[(&[n1, experts], Dtype::Float32)], grid: [(experts + sgs - 1) / sgs * 32, sgs, 1], threadgroup: [32, sgs, 1], ints: &[("SGS", sgs), ("R", n1)], dtypes: &[], bools: &[] },
+                )?;
+                return concatenate_axis(&[&a[0], &b[0]], 0);
+            }
+            let out = self.gate_multi.apply(
+                &[x, &self.gate_w],
+                &Launch { outputs: &[(&[rows, experts], Dtype::Float32)], grid: [(experts + sgs - 1) / sgs * 32, sgs, 1], threadgroup: [32, sgs, 1], ints: &[("SGS", sgs), ("R", rows)], dtypes: &[], bools: &[] },
+            )?;
+            return Ok(out[0].clone());
+        }
         let sgs = 8;
         let logits = self.gate.apply(
             &[x, &self.gate_w],

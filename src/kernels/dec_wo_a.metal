@@ -69,6 +69,7 @@ if constexpr (NAX > 0) {
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
   const bool live = int(fm) < R;
+  const bool live1 = int(fm) + 8 < R;
   float acc[16];
   for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
   if constexpr (NAX == 2) {
@@ -77,14 +78,28 @@ if constexpr (NAX > 0) {
       (const threadgroup uint4*)(xw + (live ? int(fm) : 0) * (PITCH / 2)) + f4 * 2,
       (const threadgroup uint4*)(xw + HALF + (live ? int(fm) : 0) * (PITCH / 2)) + f4 * 2,
       live);
+  } else if constexpr (R > 8) {
+    dsv41_nax_mxfp8_16<D / 64, 4, 2, 8>(
+      acc, rows, first,
+      (const threadgroup uint4*)(xw + (live ? int(fm) : 0) * (PITCH / 2)) + f4 * 2,
+      (const threadgroup uint4*)(xw + (live1 ? int(fm) + 8 : 0) * (PITCH / 2)) + f4 * 2,
+      live, live1);
   } else {
     dsv41_nax_mxfp8<D / 64, 4, 2, 8>(acc, rows, first, (const threadgroup uint4*)(xw + (live ? int(fm) : 0) * (PITCH / 2)) + f4 * 2, live);
   }
+  const uint col = row0 + uint(f4) * 4u;
   if (live) {
-    const uint col = row0 + uint(f4) * 4u;
     for (int i = 0; i < 4; ++i) {
       metal::atomic_store_explicit((device metal::atomic_float*)parts + (hh * R + int(fm)) * OW + col + i, acc[i], metal::memory_order_relaxed);
       metal::atomic_store_explicit((device metal::atomic_float*)parts + (hh * R + int(fm)) * OW + col + 16 + i, acc[8 + i], metal::memory_order_relaxed);
+    }
+  }
+  if constexpr (NAX == 1 && R > 8) {
+    if (live1) {
+      for (int i = 0; i < 4; ++i) {
+        metal::atomic_store_explicit((device metal::atomic_float*)parts + (hh * R + int(fm) + 8) * OW + col + i, acc[4 + i], metal::memory_order_relaxed);
+        metal::atomic_store_explicit((device metal::atomic_float*)parts + (hh * R + int(fm) + 8) * OW + col + 16 + i, acc[12 + i], metal::memory_order_relaxed);
+      }
     }
   }
 } else {

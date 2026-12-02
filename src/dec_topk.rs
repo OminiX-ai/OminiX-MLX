@@ -31,8 +31,8 @@ const WHOLE_BPT_PICKS: i64 = 4;
 const CHUNK_BLOCKS_CAND: i64 = 16384;
 /// Chunks a row may have.
 const MAX_CHUNKS: i64 = 8;
-/// Rows a call takes (the production server's decode `max_rows`).
-pub const MAX_ROWS: i32 = 6;
+/// Maximum rows a call takes (capped at runtime by `idx_score::max_rows()`, up to 16).
+pub const MAX_ROWS: i32 = 16;
 
 /// The model's shapes: picks a row, keys a block, blocks the candidate source keeps.
 #[derive(Clone, Copy, Debug)]
@@ -138,7 +138,7 @@ impl DecTopK {
     #[allow(clippy::too_many_arguments)]
     fn select_tg(&self, g: Geom, tg: i64, scores: &Array, cand: Option<&Array>, p0: i32, ratio: i32, made: bool) -> Result<Option<(Array, Option<Array>)>, Exception> {
         let sh = scores.shape();
-        if scores.dtype() != Dtype::Float32 || sh.len() != 2 || sh[0] < 1 || sh[0] > MAX_ROWS || sh[1] < 1 || g.k <= 0 || g.k > 1024 || g.bs <= 0 || g.kb <= 0 || ratio < 1 {
+        if scores.dtype() != Dtype::Float32 || sh.len() != 2 || sh[0] < 1 || sh[0] > crate::idx_score::max_rows() || sh[1] < 1 || g.k <= 0 || g.k > 1024 || g.bs <= 0 || g.kb <= 0 || ratio < 1 {
             return Ok(None);
         }
         let (rows, n) = (sh[0] as i64, sh[1] as i64);
@@ -246,4 +246,45 @@ fn run(kernel: &MetalKernel, inputs: &[&Array], plan: &Plan) -> Result<Vec<Array
             bools: &bools,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn k4_handles_nine_copy_draft_rows_exact() {
+        let idx = crate::idx_score::IdxScore::new().unwrap();
+        let dt = DecTopK::new().unwrap();
+        let prev = crate::idx_score::K4_MAX_ROWS.swap(16, std::sync::atomic::Ordering::Relaxed);
+        let rows = 9i32;
+        let nkeys = 1024i32;
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let qv: Vec<f32> = (0..(rows * 32 * 128) as usize).map(|_| ((next() % 2001) as f32 / 1000.0) - 1.0).collect();
+        let kv: Vec<f32> = (0..(nkeys * 128) as usize).map(|_| ((next() % 2001) as f32 / 1000.0) - 1.0).collect();
+        let wv: Vec<f32> = (0..(rows * 32) as usize).map(|_| (next() % 1000) as f32 / 1000.0).collect();
+        let q = Array::from_slice(&qv, &[rows, 32, 128]);
+        let keys = Array::from_slice(&kv, &[nkeys, 128]).as_dtype(Dtype::Bfloat16).unwrap();
+        let w = Array::from_slice(&wv, &[rows, 32]).as_dtype(Dtype::Bfloat16).unwrap();
+        let scores = idx.scores(&q, &w, &keys, 900, 1).unwrap().expect("9 rows k4 scores");
+        let g = Geom { k: 512, bs: 8, kb: 64 };
+        let (picks, blocks) = dt.select(g, &scores, None, 900, 1, true).unwrap().expect("9 rows k4 select");
+        let cands = blocks.expect("candidate blocks");
+        let gathered = idx.scores_gather(&q, &w, &keys, 900, 1, &cands).unwrap().expect("9 rows k4 gather");
+        let (gpicks, _) = dt.select(g, &gathered, Some(&cands), 900, 1, false).unwrap().expect("9 rows k4 gathered select");
+        picks.eval().unwrap();
+        gpicks.eval().unwrap();
+        assert_eq!(picks.shape(), &[rows, 512]);
+        assert_eq!(gpicks.shape(), &[rows, 512]);
+        // Every gathered pick must be a valid key id in range (or -1)
+        let pv = gpicks.as_slice::<i32>();
+        assert!(pv.iter().all(|&id| id >= -1 && id < nkeys));
+        crate::idx_score::K4_MAX_ROWS.store(prev, std::sync::atomic::Ordering::Relaxed);
+    }
 }

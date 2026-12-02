@@ -438,7 +438,11 @@ pub enum SamplePending {
 
 struct RatioPending {
     all: Array,
-    p_scaled: Array,
+    /// `[R, C]` f32: either pre-scaled `p_scaled` (`raw_logits = false`) or raw `logits` (`raw_logits = true`).
+    p_rows: Array,
+    /// Per-row `1/T` (applied on rejected rows when `raw_logits = true`).
+    inv_t: Vec<f32>,
+    raw_logits: bool,
     r_total: usize,
     whole: bool,
     lo: i32,
@@ -457,6 +461,268 @@ thread_local! {
     /// Set by `extend_chunked` for every call but a prompt's last: the call stops at the CED split after the key
     /// source's compressed rows of all its rows (`extend_lazy_given`).
     static CED_DEFER_TAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by `extend_chunked_no_logits` for `stable` prompt prefix reads whose logits are immediately discarded.
+    static SKIP_LOGITS_TL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Fused residual resampling kernel (`kernels/ratio_residual.metal`) for `verify_ratio_end`.
+    static RATIO_RES_KERNEL: std::cell::OnceCell<Result<crate::fastk::MetalKernel, String>> = const { std::cell::OnceCell::new() };
+    /// Fused single-pass `verify_ratio_start` kernel (`kernels/ratio_prep.metal`).
+    static RATIO_PREP_KERNEL: std::cell::OnceCell<Result<crate::fastk::MetalKernel, String>> = const { std::cell::OnceCell::new() };
+    /// Fused single-pass Markov draft reduction kernel (`kernels/markov_step_reduce.metal`).
+    static MARKOV_STEP_KERNEL: std::cell::OnceCell<Result<crate::fastk::MetalKernel, String>> = const { std::cell::OnceCell::new() };
+}
+
+/// Trim redundant synchronous/lazy work (`pend_trim` switch, `DSV41_PEND_TRIM=0` to disable, e21 default on):
+/// (1) drop `log_q_all` from blocking draft `eval()`, (2) skip Gumbel/argmax on ratio-draft rows in `verify_ratio_start`,
+/// (3) omit already-evaluated 40 window rings from end-of-round `async_eval(pend)`.
+pub static PEND_TRIM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn pend_trim() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match PEND_TRIM.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_PEND_TRIM").map(|v| v != "0").unwrap_or(true);
+            PEND_TRIM.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
+/// Single-pass fused Metal kernels for speculative ratio verification (`ratio_fused` switch, `DSV41_RATIO_FUSED=0|1|2`,
+/// e21 default 2): 1 = fused residual resampling in `verify_ratio_end`, 2 = also fused `verify_ratio_start` reading raw
+/// logits once without allocating `p_scaled` or `noise` (+1.52% wall / +1.12% own on 5x73K ABBA over mode 1).
+pub static RATIO_FUSED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+
+pub fn ratio_fused_mode() -> u8 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match RATIO_FUSED.load(Relaxed) {
+        v @ 0..=2 => v,
+        _ => {
+            let v = std::env::var("DSV41_RATIO_FUSED").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(2).min(2);
+            RATIO_FUSED.store(v, Relaxed);
+            v
+        }
+    }
+}
+
+/// Single-pass fused Metal Markov step reduction (`markov_fused` switch, `DSV41_MARKOV_FUSED=1`, default off):
+/// replaces `noise_rows` + bf16->f32 bias cast + add/mul/add/max/argmax/logsumexp with 1 launch per Markov step.
+pub static MARKOV_FUSED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn markov_fused() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match MARKOV_FUSED.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_MARKOV_FUSED").map(|v| v != "0").unwrap_or(false);
+            MARKOV_FUSED.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
+/// Minimum extra tokens beyond `window` (128) to activate CED in prompt prefill (`ced_extra` switch, `DSV41_CED_EXTRA`,
+/// default 256 => 384 tokens; lowering to 16 => 144 tokens activates CED on short 144..383-token turns).
+pub static CED_EXTRA: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub fn ced_extra() -> i32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match CED_EXTRA.load(Relaxed) {
+        0 => {
+            let v = std::env::var("DSV41_CED_EXTRA").ok().and_then(|s| s.parse::<i32>().ok()).unwrap_or(256).clamp(16, 1024);
+            CED_EXTRA.store(v, Relaxed);
+            v
+        }
+        v => v.clamp(16, 1024),
+    }
+}
+
+/// Skip discarded `lm_head` + `all_gather` + blocking `eval` at the end of `stable` prefix prefill (`skip_stable_logits`
+/// switch, `DSV41_SKIP_STABLE_LOGITS=1`, default off).
+pub static SKIP_STABLE_LOGITS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn skip_stable_logits() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match SKIP_STABLE_LOGITS.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_SKIP_STABLE_LOGITS").map(|v| v != "0").unwrap_or(false);
+            SKIP_STABLE_LOGITS.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
+/// Optional override for group draft length when exactly 4 slots run DSpark stages (`group_len_4` switch,
+/// `DSV41_GROUP_LEN_4`, 0 = use `group_len_many`, 3 = 12 rows in 1 NAX pass).
+pub static GROUP_LEN_4: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+fn group_len_4() -> i32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match GROUP_LEN_4.load(Relaxed) {
+        -1 => {
+            let v = std::env::var("DSV41_GROUP_LEN_4").ok().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0).clamp(0, 5);
+            GROUP_LEN_4.store(v, Relaxed);
+            v
+        }
+        v => v.clamp(0, 5),
+    }
+}
+
+/// Fused single-pass residual resampling kernel launch: `p_mat` [nr, C], `q_mat` [nr, C], `inv_t` [nr], `lse` [nr],
+/// `keys` [nr, 3] -> `pair` [nr, 2] f32 (`[best_score, float(best_token)]`).
+fn ratio_residual_fused(p_mat: &Array, q_mat: &Array, inv_t: &[f32], lse: &Array, keys: &[Option<u64>], lo: i32) -> Result<Array, Exception> {
+    use mlx_rs::Dtype;
+    let nr = p_mat.shape()[0];
+    let mut k = Vec::with_capacity(keys.len() * 3);
+    for key in keys {
+        let v = key.unwrap_or(0);
+        k.extend_from_slice(&[v as u32, (v >> 32) as u32, key.is_some() as u32]);
+    }
+    let inv_a = Array::from_slice(inv_t, &[nr]);
+    let ka = Array::from_slice(&k, &[nr, 3]);
+    let p_c = p_mat.contiguous()?;
+    let q_c = q_mat.contiguous()?;
+    let out = RATIO_RES_KERNEL.with(|cell| {
+        let k = cell.get_or_init(|| {
+            crate::fastk::MetalKernel::new(
+                "dsv41_ratio_residual",
+                &["p_mat", "q_mat", "inv_t", "lse", "keys"],
+                &["out"],
+                include_str!("kernels/ratio_residual.metal"),
+                "",
+            )
+            .map_err(|e| e.what().to_string())
+        });
+        match k {
+            Ok(kernel) => kernel.apply(
+                &[&p_c, &q_c, &inv_a, lse, &ka],
+                &crate::fastk::Launch {
+                    outputs: &[(&[nr, 2], Dtype::Float32)],
+                    grid: [1024, nr, 1],
+                    threadgroup: [1024, 1, 1],
+                    ints: &[("LO", lo)],
+                    dtypes: &[],
+                    bools: &[],
+                },
+            ),
+            Err(e) => Err(Exception::custom(e.clone())),
+        }
+    })?;
+    out.into_iter().next().ok_or_else(|| Exception::custom("ratio_residual kernel made no output"))
+}
+
+/// Fused single-pass `verify_ratio_start` kernel launch: reads raw `logits` [R, C] f32 once, outputs `[R, 4]` f32
+/// (`[best_v, float(best_tok), lse_loc, p_at_d]`).
+#[allow(clippy::too_many_arguments)]
+fn ratio_prep_fused(
+    logits: &Array,
+    inv_t: &[f32],
+    keys: &[Option<u64>],
+    need_best: &[bool],
+    p_idx: &[i32],
+    p_own: &[f32],
+    lo: i32,
+) -> Result<Array, Exception> {
+    use mlx_rs::Dtype;
+    let r_total = logits.shape()[0];
+    let mut k = Vec::with_capacity(keys.len() * 4);
+    for (i, key) in keys.iter().enumerate() {
+        let v = key.unwrap_or(0);
+        k.extend_from_slice(&[v as u32, (v >> 32) as u32, key.is_some() as u32, need_best[i] as u32]);
+    }
+    let inv_a = Array::from_slice(inv_t, &[r_total]);
+    let ka = Array::from_slice(&k, &[r_total, 4]);
+    let pi_a = Array::from_slice(p_idx, &[r_total]);
+    let po_a = Array::from_slice(p_own, &[r_total]);
+    let out = RATIO_PREP_KERNEL.with(|cell| {
+        let k = cell.get_or_init(|| {
+            crate::fastk::MetalKernel::new(
+                "dsv41_ratio_prep",
+                &["logits", "inv_t", "keys", "p_idx", "p_own"],
+                &["out"],
+                include_str!("kernels/ratio_prep.metal"),
+                "",
+            )
+            .map_err(|e| e.what().to_string())
+        });
+        match k {
+            Ok(kernel) => kernel.apply(
+                &[logits, &inv_a, &ka, &pi_a, &po_a],
+                &crate::fastk::Launch {
+                    outputs: &[(&[r_total, 4], Dtype::Float32)],
+                    grid: [1024, r_total, 1],
+                    threadgroup: [1024, 1, 1],
+                    ints: &[("LO", lo)],
+                    dtypes: &[],
+                    bools: &[],
+                },
+            ),
+            Err(e) => Err(Exception::custom(e.clone())),
+        }
+    })?;
+    out.into_iter().next().ok_or_else(|| Exception::custom("ratio_prep kernel made no output"))
+}
+
+/// Fused single-pass Markov step reduction: reads contiguous `logits [n * B, C]` f32 at step `step_k` and
+/// `bias [n, C]` bf16 once, outputs `(triple [n, 3] f32, sc_out [n, sc_len] f32 or [1])`.
+#[allow(clippy::too_many_arguments)]
+fn markov_step_reduce_fused(
+    logits: &Array,
+    bias: &Array,
+    inv_t: &Array,
+    keys: &[Option<u64>],
+    b: i32,
+    step_k: i32,
+    lo: i32,
+    save_sc: bool,
+    sc_lo: i32,
+    sc_len: i32,
+) -> Result<(Array, Array), Exception> {
+    use mlx_rs::Dtype;
+    let n = bias.shape()[0];
+    let mut k = Vec::with_capacity(keys.len() * 3);
+    for key in keys {
+        let v = key.unwrap_or(0);
+        k.extend_from_slice(&[v as u32, (v >> 32) as u32, key.is_some() as u32]);
+    }
+    let ka = Array::from_slice(&k, &[n, 3]);
+    let bias_bf = bias.as_dtype(Dtype::Bfloat16)?.contiguous()?;
+    let sc_shape_buf = [n, sc_len];
+    let dummy_shape = [1i32];
+    let sc_shape: &[i32] = if save_sc { &sc_shape_buf } else { &dummy_shape };
+    let mut out = MARKOV_STEP_KERNEL.with(|cell| {
+        let k = cell.get_or_init(|| {
+            crate::fastk::MetalKernel::new(
+                "dsv41_markov_step_reduce",
+                &["logits", "bias", "inv_t", "keys"],
+                &["triple", "sc_out"],
+                include_str!("kernels/markov_step_reduce.metal"),
+                "",
+            )
+            .map_err(|e| e.what().to_string())
+        });
+        match k {
+            Ok(kernel) => kernel.apply(
+                &[logits, &bias_bf, inv_t, &ka],
+                &crate::fastk::Launch {
+                    outputs: &[(&[n, 3], Dtype::Float32), (sc_shape, Dtype::Float32)],
+                    grid: [1024, n, 1],
+                    threadgroup: [1024, 1, 1],
+                    ints: &[("B", b), ("K", step_k), ("LO", lo), ("SC_LO", sc_lo), ("SC_LEN", sc_len)],
+                    dtypes: &[],
+                    bools: &[("SAVE_SC", save_sc)],
+                },
+            ),
+            Err(e) => Err(Exception::custom(e.clone())),
+        }
+    })?;
+    let sc_out = out.pop().ok_or_else(|| Exception::custom("markov_step_reduce missing sc_out"))?;
+    let triple = out.pop().ok_or_else(|| Exception::custom("markov_step_reduce missing triple"))?;
+    Ok((triple, sc_out))
 }
 
 /// Whether `draft_many_len` / `draft_inner` keep the Markov head vocab-sharded instead of gathering full logits
@@ -652,7 +918,8 @@ fn group_draft_len(n: usize, block: i32) -> i32 {
         let _ = GROUP_LEN[1].compare_exchange(0, b.max(1), Relaxed, Relaxed);
     }
     let (a, b) = (GROUP_LEN[0].load(Relaxed), GROUP_LEN[1].load(Relaxed));
-    (if n <= 1 { block } else if n <= 3 { a } else { b }).clamp(1, block)
+    let l4 = group_len_4();
+    (if n <= 1 { block } else if n <= 3 { a } else if n == 4 && l4 > 0 { l4 } else { b }).clamp(1, block)
 }
 
 /// `rank0_says` for several values in one gather (a group round's draft decision and each slot's verify rows).
@@ -860,10 +1127,14 @@ impl Batch {
                         *carry = crate::ffi::scatter_rows(carry, &at, &rows.as_dtype(Dtype::Float32)?)?;
                     }
                 }
-                ss.kv16 = crate::attn::Rows::of(match ss.kv.view() {
-                    Some(kv) if kv.shape()[0] > 0 => Some(kv.as_dtype(Dtype::Bfloat16)?),
-                    _ => None,
-                });
+                ss.kv16 = if crate::attn::no_kv16() && ss.kv.view().is_none_or(|kv| kv.dtype() == Dtype::Bfloat16) {
+                    crate::attn::Rows::default()
+                } else {
+                    crate::attn::Rows::of(match ss.kv.view() {
+                        Some(kv) if kv.shape()[0] > 0 => Some(kv.as_dtype(Dtype::Bfloat16)?),
+                        _ => None,
+                    })
+                };
             }
         }
         Ok(())
@@ -1503,14 +1774,14 @@ impl RankModel {
         let (h, pre) = step?;
         let hout = crate::hc::hc_pre(&h, &pre)?;
         // the head at decode width, 16 rows or fewer a launch (whole slots): this rank's columns, by the launch a slot
-        // alone takes (wider, `logits_with` takes the whole-vocabulary path)
+        // alone takes (wider, `logits_with` takes the whole-vocabulary path). Reuse `hout` to avoid duplicate `hc_pre`.
         let per = (16 / b).max(1);
         let mut parts = Vec::new();
         let mut k0 = 0;
         while k0 < n {
             let k1 = (k0 + per).min(n);
             let (r0, r1) = (k0 * b, k1 * b);
-            parts.push(self.ends.logits_with(&h.index((r0..r1, .., ..)), &pre.index((r0..r1, ..)), &ds.norm)?);
+            parts.push(self.ends.logits_from_collapsed(&hout.index((r0..r1, ..)), &ds.norm)?);
             k0 = k1;
         }
         let mut logits = if parts.len() == 1 { parts.pop().expect("one") } else { mlx_rs::ops::concatenate_axis(&parts, 0)? };
@@ -1535,12 +1806,13 @@ impl RankModel {
         let any_sampled = samplings.iter().any(|s| s.temperature > 0.0);
         let keep_log_q = want_log_q && any_sampled;
         let dscale = if keep_log_q { draft_temp_scale() } else { 1.0 };
+        let use_fused = markov_fused() && crate::noise::fused();
         // keyed noise for the sampled slots (zeros for the greedy ones) and each slot's 1 / T
-        let noise = if any_sampled && crate::noise::fused() {
+        let noise = if !use_fused && any_sampled && crate::noise::fused() {
             // every slot's positions in one launch (zeros for the greedy slots)
             let keys: Vec<Option<u64>> = (0..n as usize).flat_map(|k| { let (s, p) = (samplings[k], pos[k]); (1..=b).map(move |j| (s.temperature > 0.0).then(|| s.key(p + j))) }).collect();
             Some(self.noise_rows(&keys, gathered)?.reshape(&[n, b, cols])?)
-        } else if any_sampled {
+        } else if !use_fused && any_sampled {
             let mut parts = Vec::with_capacity(n as usize);
             for k in 0..n as usize {
                 if samplings[k].temperature > 0.0 {
@@ -1556,6 +1828,9 @@ impl RankModel {
         };
         let inv: Vec<f32> = samplings.iter().map(|s| if s.temperature > 0.0 { 1.0 / (s.temperature * dscale) } else { 1.0 }).collect();
         let inv_t = Array::from_slice(&inv, &[n, 1]);
+        let inv_1d = Array::from_slice(&inv, &[n]);
+        let logits_c = if use_fused { logits.as_dtype(Dtype::Float32)?.contiguous()? } else { logits.clone() };
+        let sc_lo = if gathered && local_cols < cols { self.ends.vocab_lo } else { 0 };
         let logits3 = logits.reshape(&[n, b, cols])?;
         let hout3 = hout.reshape(&[n, b, -1])?;
         let mut cur = Array::from_slice(lasts, &[n]);
@@ -1563,52 +1838,80 @@ impl RankModel {
         let mut log_qs: Vec<Array> = if keep_log_q { Vec::with_capacity(b as usize) } else { Vec::new() };
         for k in 0..b {
             let e = ds.markov_embed.take_axis(&cur, 0)?; // [n, rank]
-            let bias = e.matmul(head.t())?.as_dtype(Dtype::Float32)?;
-            let raw = logits3.index((.., k, ..)).add(&bias)?; // [n, cols]
-            let (scaled, row) = if let Some(nz) = &noise {
-                let sc = raw.multiply(&inv_t)?;
-                let rw = sc.add(nz.index((.., k, ..)))?;
-                (Some(sc), rw)
-            } else {
-                (None, raw)
-            };
             let c = mlx_rs::ops::concatenate_axis(&[hout3.index((.., k, ..)).as_dtype(Dtype::Float32)?, e.as_dtype(Dtype::Float32)?], -1)?.matmul(&ds.conf)?;
-            let best = row.max_axis(-1, true)?; // [n, 1]
-            let at = mlx_rs::ops::indexing::argmax_axis(&row, -1, true)?.as_dtype(Dtype::Int32)?.add(Array::from_slice(&[lo], &[1]))?;
             let mut lse_glob: Option<Array> = None;
-            cur = match split {
-                Some(g) => {
-                    if let (true, Some(sc)) = (keep_log_q, scaled.as_ref()) {
-                        let lse_loc = sc.logsumexp_axis(-1, true)?; // [n, 1]
-                        let triple = mlx_rs::ops::concatenate_axis(&[best, at.as_dtype(Dtype::Float32)?, lse_loc], 1)?; // [n, 3]
+            if use_fused {
+                let bias_bf = e.matmul(head.t())?;
+                let step_keys: Vec<Option<u64>> = (0..n as usize).map(|s| (samplings[s].temperature > 0.0).then(|| samplings[s].key(pos[s] + k + 1))).collect();
+                let (triple, sc_local) = markov_step_reduce_fused(&logits_c, &bias_bf, &inv_1d, &step_keys, b, k, lo, keep_log_q, sc_lo, local_cols)?;
+                cur = match split {
+                    Some(g) => {
                         let all = g.all_gather(&triple)?; // [ranks x n, 3]
                         let ranks = all.shape()[0] / n;
                         let all = all.reshape(&[ranks, n, 3])?;
                         let r = mlx_rs::ops::indexing::argmax_axis(&all.index((.., .., 0)), 0, true)?; // [1, n]
-                        lse_glob = Some(all.index((.., .., 2)).logsumexp_axis(0, false)?.reshape(&[n, 1])?);
-                        all.index((.., .., 1)).take_along_axis(&r, 0)?.reshape(&[n])?.as_dtype(Dtype::Int32)?
-                    } else {
-                        let pair = mlx_rs::ops::concatenate_axis(&[best, at.as_dtype(Dtype::Float32)?], 1)?; // [n, 2]
-                        let all = g.all_gather(&pair)?; // [ranks x n, 2], the vocabulary in rank order
-                        let ranks = all.shape()[0] / n;
-                        let all = all.reshape(&[ranks, n, 2])?;
-                        let r = mlx_rs::ops::indexing::argmax_axis(&all.index((.., .., 0)), 0, true)?; // [1, n]
+                        if keep_log_q {
+                            lse_glob = Some(all.index((.., .., 2)).logsumexp_axis(0, false)?.reshape(&[n, 1])?);
+                        }
                         all.index((.., .., 1)).take_along_axis(&r, 0)?.reshape(&[n])?.as_dtype(Dtype::Int32)?
                     }
+                    None => {
+                        if keep_log_q {
+                            lse_glob = Some(triple.index((.., 2..3)));
+                        }
+                        triple.index((.., 1)).as_dtype(Dtype::Int32)?
+                    }
+                };
+                if keep_log_q {
+                    let lse = lse_glob.expect("lse");
+                    log_qs.push(sc_local.subtract(&lse)?.reshape(&[n, 1, local_cols])?);
                 }
-                None => at.reshape(&[n])?,
-            };
-            if let (true, Some(sc)) = (keep_log_q, scaled.as_ref()) {
-                let lse = match lse_glob {
-                    Some(l) => l,
-                    None => sc.logsumexp_axis(-1, true)?,
-                };
-                let sc_local = if gathered && local_cols < cols {
-                    sc.index((.., self.ends.vocab_lo..self.ends.vocab_lo + local_cols))
+            } else {
+                let bias = e.matmul(head.t())?.as_dtype(Dtype::Float32)?;
+                let raw = logits3.index((.., k, ..)).add(&bias)?; // [n, cols]
+                let (scaled, row) = if let Some(nz) = &noise {
+                    let sc = raw.multiply(&inv_t)?;
+                    let rw = sc.add(nz.index((.., k, ..)))?;
+                    (Some(sc), rw)
                 } else {
-                    sc.clone()
+                    (None, raw)
                 };
-                log_qs.push(sc_local.subtract(&lse)?.reshape(&[n, 1, local_cols])?);
+                let best = row.max_axis(-1, true)?; // [n, 1]
+                let at = mlx_rs::ops::indexing::argmax_axis(&row, -1, true)?.as_dtype(Dtype::Int32)?.add(Array::from_slice(&[lo], &[1]))?;
+                cur = match split {
+                    Some(g) => {
+                        if let (true, Some(sc)) = (keep_log_q, scaled.as_ref()) {
+                            let lse_loc = sc.logsumexp_axis(-1, true)?; // [n, 1]
+                            let triple = mlx_rs::ops::concatenate_axis(&[best, at.as_dtype(Dtype::Float32)?, lse_loc], 1)?; // [n, 3]
+                            let all = g.all_gather(&triple)?; // [ranks x n, 3]
+                            let ranks = all.shape()[0] / n;
+                            let all = all.reshape(&[ranks, n, 3])?;
+                            let r = mlx_rs::ops::indexing::argmax_axis(&all.index((.., .., 0)), 0, true)?; // [1, n]
+                            lse_glob = Some(all.index((.., .., 2)).logsumexp_axis(0, false)?.reshape(&[n, 1])?);
+                            all.index((.., .., 1)).take_along_axis(&r, 0)?.reshape(&[n])?.as_dtype(Dtype::Int32)?
+                        } else {
+                            let pair = mlx_rs::ops::concatenate_axis(&[best, at.as_dtype(Dtype::Float32)?], 1)?; // [n, 2]
+                            let all = g.all_gather(&pair)?; // [ranks x n, 2], the vocabulary in rank order
+                            let ranks = all.shape()[0] / n;
+                            let all = all.reshape(&[ranks, n, 2])?;
+                            let r = mlx_rs::ops::indexing::argmax_axis(&all.index((.., .., 0)), 0, true)?; // [1, n]
+                            all.index((.., .., 1)).take_along_axis(&r, 0)?.reshape(&[n])?.as_dtype(Dtype::Int32)?
+                        }
+                    }
+                    None => at.reshape(&[n])?,
+                };
+                if let (true, Some(sc)) = (keep_log_q, scaled.as_ref()) {
+                    let lse = match lse_glob {
+                        Some(l) => l,
+                        None => sc.logsumexp_axis(-1, true)?,
+                    };
+                    let sc_local = if gathered && local_cols < cols {
+                        sc.index((.., self.ends.vocab_lo..self.ends.vocab_lo + local_cols))
+                    } else {
+                        sc.clone()
+                    };
+                    log_qs.push(sc_local.subtract(&lse)?.reshape(&[n, 1, local_cols])?);
+                }
             }
             toks.push(cur.reshape(&[n, 1])?);
             confs.push(c.reshape(&[n, 1])?);
@@ -1617,7 +1920,12 @@ impl RankModel {
         let confs = mlx_rs::ops::concatenate_axis(&confs, 1)?;
         let log_q_all = if keep_log_q {
             let a = mlx_rs::ops::concatenate_axis(&log_qs, 1)?; // [n, b, local_cols]
-            eval([&toks, &confs, &a])?;
+            if pend_trim() {
+                eval([&toks, &confs])?;
+                mlx_rs::transforms::async_eval([&a])?;
+            } else {
+                eval([&toks, &confs, &a])?;
+            }
             Some(a)
         } else {
             eval([&toks, &confs])?;
@@ -1680,60 +1988,89 @@ impl RankModel {
         let sampled = sampling.temperature > 0.0;
         let keep_log_q = want_log_q && sampled;
         let dscale = if keep_log_q { draft_temp_scale() } else { 1.0 };
-        let noise = if sampled {
+        let use_fused = markov_fused() && crate::noise::fused();
+        let noise = if !use_fused && sampled {
             let positions: Vec<i32> = (1..=b).map(|k| pos + k).collect();
             Some(self.keyed_noise(sampling, &positions, gathered)?)
         } else {
             None
         };
         let inv_t = Array::from_slice(&[if sampled { 1.0 / (sampling.temperature * dscale) } else { 1.0 }], &[1]);
+        let logits_c = if use_fused { logits.as_dtype(Dtype::Float32)?.contiguous()? } else { logits.clone() };
+        let sc_lo = if gathered && local_cols < cols { self.ends.vocab_lo } else { 0 };
         let mut cur = Array::from_slice(&[t1], &[1]);
         let (mut toks, mut confs) = (Vec::with_capacity(b as usize), Vec::with_capacity(b as usize));
         let mut log_qs: Vec<Array> = if keep_log_q { Vec::with_capacity(b as usize) } else { Vec::new() };
         for k in 0..b {
             let e = ds.markov_embed.take_axis(&cur, 0)?; // [1, rank]
-            let bias = e.matmul(head.t())?.as_dtype(Dtype::Float32)?;
-            let raw = logits.index((k..k + 1, ..)).add(&bias)?;
-            let (scaled, row) = if let Some(nz) = &noise {
-                let sc = raw.multiply(&inv_t)?;
-                let rw = sc.add(nz.index((k..k + 1, ..)))?;
-                (Some(sc), rw)
-            } else {
-                (None, raw)
-            };
             let c = mlx_rs::ops::concatenate_axis(&[hout.index((k..k + 1, ..)).as_dtype(Dtype::Float32)?, e.as_dtype(Dtype::Float32)?], -1)?.matmul(&ds.conf)?;
-            let best = row.max_axis(-1, true)?;
-            let at = mlx_rs::ops::indexing::argmax_axis(&row, -1, true)?.as_dtype(Dtype::Int32)?.add(Array::from_slice(&[lo], &[1]))?;
             let mut lse_glob: Option<Array> = None;
-            cur = match split {
-                Some(g) => {
-                    if let (true, Some(sc)) = (keep_log_q, scaled.as_ref()) {
-                        let lse_loc = sc.logsumexp_axis(-1, true)?; // [1, 1]
-                        let triple = mlx_rs::ops::concatenate_axis(&[best, at.as_dtype(Dtype::Float32)?, lse_loc], 1)?; // [1, 3]
+            if use_fused {
+                let bias_bf = e.matmul(head.t())?;
+                let step_keys = [sampled.then(|| sampling.key(pos + k + 1))];
+                let (triple, sc_local) = markov_step_reduce_fused(&logits_c, &bias_bf, &inv_t, &step_keys, b, k, lo, keep_log_q, sc_lo, local_cols)?;
+                cur = match split {
+                    Some(g) => {
                         let all = g.all_gather(&triple)?; // [ranks, 3]
                         let r = mlx_rs::ops::indexing::argmax_axis(&all.index((.., 0..1)), 0, false)?;
-                        lse_glob = Some(all.index((.., 2..3)).logsumexp_axis(0, false)?.reshape(&[1, 1])?);
-                        all.index((.., 1..2)).take_axis(&r, 0)?.reshape(&[1])?.as_dtype(Dtype::Int32)?
-                    } else {
-                        let pair = mlx_rs::ops::concatenate_axis(&[best, at.as_dtype(Dtype::Float32)?], 1)?; // [1, 2]
-                        let all = g.all_gather(&pair)?; // [ranks, 2], the vocabulary in rank order
-                        let r = mlx_rs::ops::indexing::argmax_axis(&all.index((.., 0..1)), 0, false)?;
+                        if keep_log_q {
+                            lse_glob = Some(all.index((.., 2..3)).logsumexp_axis(0, false)?.reshape(&[1, 1])?);
+                        }
                         all.index((.., 1..2)).take_axis(&r, 0)?.reshape(&[1])?.as_dtype(Dtype::Int32)?
                     }
+                    None => {
+                        if keep_log_q {
+                            lse_glob = Some(triple.index((.., 2..3)));
+                        }
+                        triple.index((.., 1)).as_dtype(Dtype::Int32)?
+                    }
+                };
+                if keep_log_q {
+                    let lse = lse_glob.expect("lse");
+                    log_qs.push(sc_local.subtract(&lse)?); // [1, local_cols]
                 }
-                None => at.reshape(&[1])?,
-            };
-            if let (true, Some(sc)) = (keep_log_q, scaled.as_ref()) {
-                let lse = match lse_glob {
-                    Some(l) => l,
-                    None => sc.logsumexp_axis(-1, true)?,
-                };
-                let sc_local = if gathered && local_cols < cols {
-                    sc.index((.., self.ends.vocab_lo..self.ends.vocab_lo + local_cols))
+            } else {
+                let bias = e.matmul(head.t())?.as_dtype(Dtype::Float32)?;
+                let raw = logits.index((k..k + 1, ..)).add(&bias)?;
+                let (scaled, row) = if let Some(nz) = &noise {
+                    let sc = raw.multiply(&inv_t)?;
+                    let rw = sc.add(nz.index((k..k + 1, ..)))?;
+                    (Some(sc), rw)
                 } else {
-                    sc.clone()
+                    (None, raw)
                 };
-                log_qs.push(sc_local.subtract(&lse)?); // [1, local_cols]
+                let best = row.max_axis(-1, true)?;
+                let at = mlx_rs::ops::indexing::argmax_axis(&row, -1, true)?.as_dtype(Dtype::Int32)?.add(Array::from_slice(&[lo], &[1]))?;
+                cur = match split {
+                    Some(g) => {
+                        if let (true, Some(sc)) = (keep_log_q, scaled.as_ref()) {
+                            let lse_loc = sc.logsumexp_axis(-1, true)?; // [1, 1]
+                            let triple = mlx_rs::ops::concatenate_axis(&[best, at.as_dtype(Dtype::Float32)?, lse_loc], 1)?; // [1, 3]
+                            let all = g.all_gather(&triple)?; // [ranks, 3]
+                            let r = mlx_rs::ops::indexing::argmax_axis(&all.index((.., 0..1)), 0, false)?;
+                            lse_glob = Some(all.index((.., 2..3)).logsumexp_axis(0, false)?.reshape(&[1, 1])?);
+                            all.index((.., 1..2)).take_axis(&r, 0)?.reshape(&[1])?.as_dtype(Dtype::Int32)?
+                        } else {
+                            let pair = mlx_rs::ops::concatenate_axis(&[best, at.as_dtype(Dtype::Float32)?], 1)?; // [1, 2]
+                            let all = g.all_gather(&pair)?; // [ranks, 2], the vocabulary in rank order
+                            let r = mlx_rs::ops::indexing::argmax_axis(&all.index((.., 0..1)), 0, false)?;
+                            all.index((.., 1..2)).take_axis(&r, 0)?.reshape(&[1])?.as_dtype(Dtype::Int32)?
+                        }
+                    }
+                    None => at.reshape(&[1])?,
+                };
+                if let (true, Some(sc)) = (keep_log_q, scaled.as_ref()) {
+                    let lse = match lse_glob {
+                        Some(l) => l,
+                        None => sc.logsumexp_axis(-1, true)?,
+                    };
+                    let sc_local = if gathered && local_cols < cols {
+                        sc.index((.., self.ends.vocab_lo..self.ends.vocab_lo + local_cols))
+                    } else {
+                        sc.clone()
+                    };
+                    log_qs.push(sc_local.subtract(&lse)?); // [1, local_cols]
+                }
             }
             toks.push(cur.clone());
             confs.push(c);
@@ -1744,7 +2081,12 @@ impl RankModel {
         graph_count::count(&[&toks, &confs]);
         let tb = std::time::Instant::now();
         if let Some(ref lq) = log_q {
-            eval([&toks, &confs, lq])?;
+            if pend_trim() {
+                eval([&toks, &confs])?;
+                mlx_rs::transforms::async_eval([lq])?;
+            } else {
+                eval([&toks, &confs, lq])?;
+            }
         } else {
             eval([&toks, &confs])?;
         }
@@ -1787,12 +2129,12 @@ impl RankModel {
     /// (`gp.drafting`); rank 0's decisions travel in one gathered vector. Returns each slot's committed tokens.
     #[allow(clippy::too_many_arguments)]
     pub fn dspark_group_round(&self, batch: &mut Batch, slots: &[i32], sessions: &mut [Session], lasts: &[i32], samplings: &[Sampling], gp: &mut RoundPolicy, group: Option<&Group>) -> Result<Vec<Vec<i32>>, Exception> {
-        self.dspark_group_round_with_copies(batch, slots, sessions, lasts, samplings, gp, group, None)
+        self.dspark_group_round_with_copies(batch, slots, sessions, lasts, samplings, gp, group, None, None, None)
     }
 
     /// `dspark_group_round` with optional per-slot prompt-lookup copy proposals (`copies[k]` non-empty means slot `k`
-    /// proposes those tokens instead of joining `draft_many`; all slots still share one `step_block` verify, rollback
-    /// and DSpark ring commit).
+    /// proposes those tokens instead of joining `draft_many`; optional `copy_probs[k]` gives slot `k`'s calibrated
+    /// per-token survival probability; optional `verified_out` receives each slot's actually verified draft count).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn dspark_group_round_with_copies(
         &self,
@@ -1804,6 +2146,8 @@ impl RankModel {
         gp: &mut RoundPolicy,
         group: Option<&Group>,
         copies: Option<&[Vec<i32>]>,
+        copy_probs: Option<&[f32]>,
+        mut verified_out: Option<&mut Vec<usize>>,
     ) -> Result<Vec<Vec<i32>>, Exception> {
         use mlx_rs::ops::indexing::IndexOp;
         use std::sync::atomic::Ordering::Relaxed;
@@ -1876,7 +2220,7 @@ impl RankModel {
             })
             .collect();
         let t1 = std::time::Instant::now();
-        if draft && !has_copy {
+        if draft && !stage_idx.is_empty() {
             let ms = (t1 - t0).as_secs_f32() * 1e3;
             gp.draft_ms = if gp.drafted == 0 { ms } else { gp.draft_ms + 0.1 * (ms - gp.draft_ms) };
             gp.drafted += 1;
@@ -1890,13 +2234,14 @@ impl RankModel {
             let mut left = room;
             drafts.iter().map(|d| { let t = d.0.len().min(left); left -= t; t }).collect()
         } else {
-            // Copy proposals have high verified survival (~92-98% in edits); feed them alongside DSpark confidences
-            // into `choose_group_rows` so the unified policy buys the best expected tokens/ms across all slots.
-            let cprob = copy_prob();
+            // Feed copy proposals (using calibrated per-slot prob if supplied, else global `copy_prob()`) alongside
+            // DSpark confidences into `choose_group_rows` so the unified policy buys the best expected tokens/ms.
+            let default_cprob = copy_prob();
             let probs: Vec<Vec<f32>> = (0..n)
                 .map(|k| {
                     if is_copy(k) {
-                        vec![cprob; drafts[k].0.len()]
+                        let p = copy_probs.and_then(|cp| cp.get(k).copied()).filter(|&v| v > 0.0).unwrap_or(default_cprob).clamp(0.25, 0.99);
+                        vec![p; drafts[k].0.len()]
                     } else {
                         drafts[k].1.iter().map(|x| 1.0 / (1.0 + (-x).exp())).collect()
                     }
@@ -1913,6 +2258,10 @@ impl RankModel {
             GROUP_DETAIL_NS[1].fetch_add(t_sp.elapsed().as_nanos() as u64, Relaxed);
             agreed
         };
+        if let Some(vo) = verified_out.as_mut() {
+            vo.clear();
+            vo.extend((0..n).map(|k| takes[k].min(drafts[k].0.len())));
+        }
         let blocks: Vec<Vec<i32>> = (0..n)
             .map(|k| {
                 let mut b = vec![lasts[k]];
@@ -2053,8 +2402,11 @@ impl RankModel {
         }
         // the round's state writes go to the GPU now (as a lone slot's round does)
         let mut pend: Vec<&Array> = batch.stage_rings.iter().collect();
+        let trim = pend_trim();
         for l in &batch.layers {
-            pend.push(&l.ring);
+            if !trim {
+                pend.push(&l.ring);
+            }
             if let Some(c) = &l.carry {
                 pend.push(c);
             }
@@ -2433,9 +2785,24 @@ impl RankModel {
         })
     }
 
+    /// `extend_chunked` skipping the final `lm_head` + `all_gather` + blocking `eval` when the caller discards logits
+    /// (e.g., `stable` prefix prefill before `opening` when `skip_stable_logits()` is enabled).
+    pub fn extend_chunked_no_logits(&self, s: &mut Session, ids: &[i32], group: Option<&Group>, chunk: usize) -> Result<Array, Exception> {
+        if !skip_stable_logits() {
+            return self.extend_chunked(s, ids, group, chunk);
+        }
+        SKIP_LOGITS_TL.with(|c| c.set(true));
+        let out = self.extend_chunked(s, ids, group, chunk);
+        SKIP_LOGITS_TL.with(|c| c.set(false));
+        out
+    }
+
     /// `extend` with the call's Engram rows already read (`extend_chunked`), or None to read them in the call.
     fn extend_given(&self, s: &mut Session, ids: &[i32], group: Option<&Group>, given: Option<Vec<crate::engram::RawRows>>) -> Result<Array, Exception> {
         let mut logits = self.extend_lazy_given(s, ids, group, None, given)?;
+        if SKIP_LOGITS_TL.with(|c| c.get()) {
+            return Ok(logits);
+        }
         // a split head's logits are this rank's columns whenever the head ran at decode width: a decode call, and a
         // prompt-width call's last row (gathering them was missed for the latter, and every rank then took the best
         // token of its own quarter of the vocabulary into the first decode step)
@@ -2519,7 +2886,7 @@ impl RankModel {
         // last `window` rows only, after that layer's compressed rows of the rows before them are made; the tail's
         // window starts at its first row, as the server's replay does (`DSV41_CED=0` runs every layer over every row).
         let ced_split = if !decode && crate::attn::server_flavour() && std::env::var("DSV41_CED").map(|v| v != "0").unwrap_or(true) {
-            self.ced_split().filter(|_| ids.len() as i32 >= self.window() + 256)
+            self.ced_split().filter(|_| ids.len() as i32 >= self.window() + ced_extra())
         } else {
             None
         };
@@ -2805,6 +3172,14 @@ impl RankModel {
         }
         if main_parts.len() == 3 {
             s.main_rows = Some((main_at, mlx_rs::ops::concatenate_axis(&main_parts, -1)?));
+        }
+        if SKIP_LOGITS_TL.with(|c| c.get()) {
+            let mut pend = s.pending();
+            if let Some((_, mh)) = &s.main_rows {
+                pend.push(mh);
+            }
+            mlx_rs::transforms::async_eval(pend)?;
+            return Ok(Array::zeros::<f32>(&[1, 1])?);
         }
         // A prompt-width call hands back the last row's logits only (generation reads nothing else): the head over
         // every row of a 1,400-token prompt was 40% of its read on one Mac. `Session::all_logits` keeps every row.
@@ -3290,26 +3665,83 @@ impl RankModel {
                 q_vals.push(Array::zeros::<f32>(&[len as i32, 1])?);
             }
         }
+        let q_at_d = if q_vals.len() == 1 { q_vals.pop().expect("one") } else { mlx_rs::ops::concatenate_axis(&q_vals, 0)? };
+        if ratio_fused_mode() >= 2 && crate::noise::fused() {
+            let mut need_best_flags = Vec::with_capacity(r_total);
+            for (k, blk) in blocks.iter().enumerate() {
+                let len = blk.len();
+                let m = len - 1;
+                let has_q = draft_log_qs[k].is_some() && samplings[k].temperature > 0.0;
+                for j in 0..len {
+                    need_best_flags.push(!(j < m && has_q));
+                }
+            }
+            let logits_f32 = logits.as_dtype(Dtype::Float32)?.contiguous()?;
+            let pack4 = ratio_prep_fused(&logits_f32, &inv_t, &keys, &need_best_flags, &p_idx, &p_own, lo)?;
+            let pack = mlx_rs::ops::concatenate_axis(&[pack4, q_at_d], 1)?; // [R, 5]
+            let all = match group {
+                Some(g) if !whole && self.ends.vocab_shards > 1 => g.all_gather(&pack)?,
+                _ => pack,
+            };
+            mlx_rs::transforms::async_eval([&all])?;
+            return Ok(RatioPending { all, p_rows: logits_f32, inv_t, raw_logits: true, r_total, whole, lo });
+        }
         let p_scaled = logits.as_dtype(Dtype::Float32)?.multiply(&Array::from_slice(&inv_t, &[r_total as i32, 1]))?;
         let lse_loc = p_scaled.logsumexp_axis(-1, true)?;
         let p_at_d = p_scaled
             .take_along_axis(&Array::from_slice(&p_idx, &[r_total as i32, 1]), 1)?
             .multiply(&Array::from_slice(&p_own, &[r_total as i32, 1]))?;
-        let q_at_d = if q_vals.len() == 1 { q_vals.pop().expect("one") } else { mlx_rs::ops::concatenate_axis(&q_vals, 0)? };
-        let noise = self.noise_rows(&keys, whole)?;
-        let scored = p_scaled.add(&noise)?;
-        let best = scored.max_axis(-1, true)?;
-        let at = mlx_rs::ops::indexing::argmax_axis(&scored, -1, true)?
-            .as_dtype(Dtype::Int32)?
-            .add(Array::from_slice(&[lo], &[1]))?
-            .as_dtype(Dtype::Float32)?;
+        // Track which rows actually need Gumbel-Max / greedy `best_tok` (bonus/copy/greedy rows; not ratio-draft rows).
+        let need_best: Vec<i32> = if pend_trim() {
+            let mut nb = Vec::with_capacity(blocks.len());
+            let mut row_i = 0i32;
+            for (k, blk) in blocks.iter().enumerate() {
+                let len = blk.len();
+                let m = len - 1;
+                let has_q = draft_log_qs[k].is_some() && samplings[k].temperature > 0.0;
+                for j in 0..len {
+                    if !(j < m && has_q) {
+                        nb.push(row_i);
+                    }
+                    row_i += 1;
+                }
+            }
+            nb
+        } else {
+            Vec::new()
+        };
+        let (best, at) = if !need_best.is_empty() && need_best.len() < r_total {
+            let m_best = need_best.len() as i32;
+            let sub_keys: Vec<Option<u64>> = need_best.iter().map(|&r| keys[r as usize]).collect();
+            let sub_p = p_scaled.take_axis(Array::from_slice(&need_best, &[m_best]), 0)?;
+            let sub_noise = self.noise_rows(&sub_keys, whole)?;
+            let sub_scored = sub_p.add(&sub_noise)?;
+            let sub_best = sub_scored.max_axis(-1, true)?;
+            let sub_at = mlx_rs::ops::indexing::argmax_axis(&sub_scored, -1, true)?
+                .as_dtype(Dtype::Int32)?
+                .add(Array::from_slice(&[lo], &[1]))?
+                .as_dtype(Dtype::Float32)?;
+            let z = Array::zeros::<f32>(&[r_total as i32, 1])?;
+            let best = crate::ffi::scatter_rows(&z, &need_best, &sub_best)?;
+            let at = crate::ffi::scatter_rows(&z, &need_best, &sub_at)?;
+            (best, at)
+        } else {
+            let noise = self.noise_rows(&keys, whole)?;
+            let scored = p_scaled.add(&noise)?;
+            let best = scored.max_axis(-1, true)?;
+            let at = mlx_rs::ops::indexing::argmax_axis(&scored, -1, true)?
+                .as_dtype(Dtype::Int32)?
+                .add(Array::from_slice(&[lo], &[1]))?
+                .as_dtype(Dtype::Float32)?;
+            (best, at)
+        };
         let pack = mlx_rs::ops::concatenate_axis(&[best, at, lse_loc, p_at_d, q_at_d], 1)?; // [R, 5]
         let all = match group {
             Some(g) if !whole && self.ends.vocab_shards > 1 => g.all_gather(&pack)?,
             _ => pack,
         };
         mlx_rs::transforms::async_eval([&all])?;
-        Ok(RatioPending { all, p_scaled, r_total, whole, lo })
+        Ok(RatioPending { all, p_rows: p_scaled, inv_t, raw_logits: false, r_total, whole, lo })
     }
 
     /// Evaluates maximal-coupling ratio acceptance `u <= min(1, p(x_d)/q(x_d))` on every rank identically, and runs
@@ -3392,35 +3824,43 @@ impl RankModel {
             let nr = rejected.len();
             let mut p_rejs = Vec::with_capacity(nr);
             let mut q_rejs = Vec::with_capacity(nr);
+            let mut inv_rejs = Vec::with_capacity(nr);
             let mut lse_rejs = Vec::with_capacity(nr);
             let mut res_keys = Vec::with_capacity(nr);
             for &(k, r, j) in &rejected {
-                p_rejs.push(pending.p_scaled.index((r as i32..r as i32 + 1, ..)));
+                p_rejs.push(pending.p_rows.index((r as i32..r as i32 + 1, ..)));
                 q_rejs.push(draft_log_qs[k].expect("q").index((j as i32..j as i32 + 1, ..)));
+                inv_rejs.push(if pending.raw_logits { pending.inv_t[r] } else { 1.0f32 });
                 lse_rejs.push(lse_p[r]);
                 res_keys.push(Some(samplings[k].key(pos[k] + j as i32 + 1) ^ 0x5A5A_A5A5_8765_4321));
             }
             let p_mat = if nr == 1 { p_rejs.pop().expect("one") } else { mlx_rs::ops::concatenate_axis(&p_rejs, 0)? };
             let q_mat = if nr == 1 { q_rejs.pop().expect("one") } else { mlx_rs::ops::concatenate_axis(&q_rejs, 0)? };
-            let lse_arr = Array::from_slice(&lse_rejs, &[nr as i32, 1]);
-            let p_prob = p_mat.subtract(&lse_arr)?.exp()?;
-            let q_prob = q_mat.exp()?;
-            let zero = Array::from_slice(&[0.0f32], &[1]);
-            let tiny = Array::from_slice(&[1e-30f32], &[1]);
-            let neg_inf = Array::from_slice(&[f32::NEG_INFINITY], &[1]);
-            let diff = mlx_rs::ops::maximum(&p_prob.subtract(&q_prob)?, &zero)?;
-            let g_res = self.noise_rows(&res_keys, pending.whole)?;
-            let res_scored = mlx_rs::ops::r#where(
-                &diff.gt(&zero)?,
-                &mlx_rs::ops::maximum(&diff, &tiny)?.log()?.add(&g_res)?,
-                &neg_inf,
-            )?;
-            let best = res_scored.max_axis(-1, true)?;
-            let at = mlx_rs::ops::indexing::argmax_axis(&res_scored, -1, true)?
-                .as_dtype(Dtype::Int32)?
-                .add(Array::from_slice(&[pending.lo], &[1]))?
-                .as_dtype(Dtype::Float32)?;
-            let pair = mlx_rs::ops::concatenate_axis(&[best, at], 1)?; // [nr, 2]
+            let pair = if ratio_fused_mode() >= 1 && crate::noise::fused() {
+                let lse_vec = Array::from_slice(&lse_rejs, &[nr as i32]);
+                ratio_residual_fused(&p_mat, &q_mat, &inv_rejs, &lse_vec, &res_keys, pending.lo)?
+            } else {
+                let p_sc = if pending.raw_logits { p_mat.multiply(&Array::from_slice(&inv_rejs, &[nr as i32, 1]))? } else { p_mat };
+                let lse_arr = Array::from_slice(&lse_rejs, &[nr as i32, 1]);
+                let p_prob = p_sc.subtract(&lse_arr)?.exp()?;
+                let q_prob = q_mat.exp()?;
+                let zero = Array::from_slice(&[0.0f32], &[1]);
+                let tiny = Array::from_slice(&[1e-30f32], &[1]);
+                let neg_inf = Array::from_slice(&[f32::NEG_INFINITY], &[1]);
+                let diff = mlx_rs::ops::maximum(&p_prob.subtract(&q_prob)?, &zero)?;
+                let g_res = self.noise_rows(&res_keys, pending.whole)?;
+                let res_scored = mlx_rs::ops::r#where(
+                    &diff.gt(&zero)?,
+                    &mlx_rs::ops::maximum(&diff, &tiny)?.log()?.add(&g_res)?,
+                    &neg_inf,
+                )?;
+                let best = res_scored.max_axis(-1, true)?;
+                let at = mlx_rs::ops::indexing::argmax_axis(&res_scored, -1, true)?
+                    .as_dtype(Dtype::Int32)?
+                    .add(Array::from_slice(&[pending.lo], &[1]))?
+                    .as_dtype(Dtype::Float32)?;
+                mlx_rs::ops::concatenate_axis(&[best, at], 1)? // [nr, 2]
+            };
             let all = match group {
                 Some(g) if !pending.whole && self.ends.vocab_shards > 1 => g.all_gather(&pair)?,
                 _ => pair,
@@ -3436,7 +3876,8 @@ impl RankModel {
                     }
                 }
                 let best_val = rv[(b * nr + i) * 2];
-                let tok = if best_val.is_finite() { rv[(b * nr + i) * 2 + 1] as i32 } else { best_tok[r] };
+                let fallback = if pend_trim() || pending.raw_logits { blocks[k][1 + j] } else { best_tok[r] };
+                let tok = if best_val.is_finite() { rv[(b * nr + i) * 2 + 1] as i32 } else { fallback };
                 let mut toks = blocks[k][1..1 + j].to_vec();
                 toks.push(tok);
                 out[k] = (toks, j);
@@ -3702,5 +4143,183 @@ mod tests {
         // Theoretical maximal coupling = sum min(p,q) = 0.70, Gumbel-Max = 0.6667.
         assert!((r_rate - 0.70).abs() < 0.006, "ratio acc {r_rate:.4} should match 0.70");
         assert!(r_rate > g_rate + 0.02, "ratio acc {r_rate:.4} must exceed Gumbel-Max {g_rate:.4}");
+    }
+
+    #[test]
+    fn ratio_residual_fused_matches_unfused_ops() {
+        use mlx_rs::Dtype;
+        let (nr, cols, lo) = (4i32, 32320i32, 32320i32);
+        let mut s = 0xDEAD_BEEF_CAFE_1234u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let pv: Vec<f32> = (0..(nr * cols) as usize).map(|_| ((next() % 10000) as f32 / 1000.0) - 5.0).collect();
+        let qv: Vec<f32> = (0..(nr * cols) as usize).map(|_| ((next() % 10000) as f32 / 1000.0) - 5.0).collect();
+        let p_mat = Array::from_slice(&pv, &[nr, cols]);
+        let q_raw = Array::from_slice(&qv, &[nr, cols]);
+        let lse_p = p_mat.logsumexp_axis(-1, true).unwrap();
+        let lse_q = q_raw.logsumexp_axis(-1, true).unwrap();
+        let q_mat = q_raw.subtract(&lse_q).unwrap();
+        let keys: Vec<Option<u64>> = (0..nr as u64).map(|i| Some(0x1234_5678_9ABC_DEF0u64 ^ i.wrapping_mul(0x9E37_79B9_7F4A_7C15))).collect();
+        // Unfused reference
+        let p_prob = p_mat.subtract(&lse_p).unwrap().exp().unwrap();
+        let q_prob = q_mat.exp().unwrap();
+        let zero = Array::from_slice(&[0.0f32], &[1]);
+        let tiny = Array::from_slice(&[1e-30f32], &[1]);
+        let neg_inf = Array::from_slice(&[f32::NEG_INFINITY], &[1]);
+        let diff = mlx_rs::ops::maximum(&p_prob.subtract(&q_prob).unwrap(), &zero).unwrap();
+        let g_res = crate::noise::rows(&keys, lo, cols).unwrap();
+        let res_scored = mlx_rs::ops::r#where(
+            &diff.gt(&zero).unwrap(),
+            &mlx_rs::ops::maximum(&diff, &tiny).unwrap().log().unwrap().add(&g_res).unwrap(),
+            &neg_inf,
+        )
+        .unwrap();
+        let best = res_scored.max_axis(-1, true).unwrap();
+        let at = mlx_rs::ops::indexing::argmax_axis(&res_scored, -1, true).unwrap().as_dtype(Dtype::Int32).unwrap().add(Array::from_slice(&[lo], &[1])).unwrap().as_dtype(Dtype::Float32).unwrap();
+        let ref_pair = mlx_rs::ops::concatenate_axis(&[best, at], 1).unwrap();
+        // Fused kernel (both pre-scaled inv=1.0 and raw logits with inv != 1.0)
+        let lse_1d = lse_p.reshape(&[nr]).unwrap();
+        let inv_ones = vec![1.0f32; nr as usize];
+        let got_pair = ratio_residual_fused(&p_mat, &q_mat, &inv_ones, &lse_1d, &keys, lo).unwrap();
+        let inv_raw = vec![0.8f32, 1.25, 1.0, 0.5];
+        let raw_mat = p_mat.divide(&Array::from_slice(&inv_raw, &[nr, 1])).unwrap();
+        let got_raw = ratio_residual_fused(&raw_mat, &q_mat, &inv_raw, &lse_1d, &keys, lo).unwrap();
+        ref_pair.eval().unwrap();
+        got_pair.eval().unwrap();
+        got_raw.eval().unwrap();
+        let rv = ref_pair.as_slice::<f32>();
+        let gv = got_pair.as_slice::<f32>();
+        let gr = got_raw.as_slice::<f32>();
+        for r in 0..nr as usize {
+            assert_eq!(rv[2 * r + 1] as i32, gv[2 * r + 1] as i32, "row {r} token mismatch");
+            assert!((rv[2 * r] - gv[2 * r]).abs() < 1e-5, "row {r} score diff: {} vs {}", rv[2 * r], gv[2 * r]);
+            assert_eq!(rv[2 * r + 1] as i32, gr[2 * r + 1] as i32, "raw row {r} token mismatch");
+            assert!((rv[2 * r] - gr[2 * r]).abs() < 1e-4, "raw row {r} score diff: {} vs {}", rv[2 * r], gr[2 * r]);
+        }
+    }
+
+    #[test]
+    fn ratio_prep_fused_matches_ops() {
+        use mlx_rs::Dtype;
+        let (r_total, cols, lo) = (8i32, 32320i32, 64640i32);
+        let mut s = 0x1357_2468_ACE0_BDF1u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let lv: Vec<f32> = (0..(r_total * cols) as usize).map(|_| ((next() % 10000) as f32 / 1000.0) - 5.0).collect();
+        let logits = Array::from_slice(&lv, &[r_total, cols]);
+        let inv_t = vec![1.0f32, 1.0, 1.25, 1.25, 0.8, 0.8, 1.0, 1.0];
+        let need_best = vec![false, true, false, true, false, true, true, true];
+        let keys: Vec<Option<u64>> = (0..r_total as usize)
+            .map(|r| (need_best[r] && r != 7).then(|| 0xCAFE_BABEu64 ^ (r as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+            .collect();
+        let p_idx = vec![123i32, 0, 32319, 0, 1024, 0, 0, 0];
+        let p_own = vec![1.0f32, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+        // Reference ops
+        let p_scaled = logits.multiply(&Array::from_slice(&inv_t, &[r_total, 1])).unwrap();
+        let lse_ref = p_scaled.logsumexp_axis(-1, true).unwrap();
+        let p_at_d_ref = p_scaled
+            .take_along_axis(&Array::from_slice(&p_idx, &[r_total, 1]), 1)
+            .unwrap()
+            .multiply(&Array::from_slice(&p_own, &[r_total, 1]))
+            .unwrap();
+        let noise = crate::noise::rows(&keys, lo, cols).unwrap();
+        let scored = p_scaled.add(&noise).unwrap();
+        let best_ref = scored.max_axis(-1, true).unwrap();
+        let at_ref = mlx_rs::ops::indexing::argmax_axis(&scored, -1, true)
+            .unwrap()
+            .as_dtype(Dtype::Int32)
+            .unwrap()
+            .add(Array::from_slice(&[lo], &[1]))
+            .unwrap()
+            .as_dtype(Dtype::Float32)
+            .unwrap();
+
+        let got = ratio_prep_fused(&logits, &inv_t, &keys, &need_best, &p_idx, &p_own, lo).unwrap();
+        eval([&lse_ref, &p_at_d_ref, &best_ref, &at_ref, &got]).unwrap();
+        let (lr, pr, br, ar, gv) = (
+            lse_ref.as_slice::<f32>(),
+            p_at_d_ref.as_slice::<f32>(),
+            best_ref.as_slice::<f32>(),
+            at_ref.as_slice::<f32>(),
+            got.as_slice::<f32>(),
+        );
+        for r in 0..r_total as usize {
+            if need_best[r] {
+                assert_eq!(ar[r] as i32, gv[4 * r + 1] as i32, "row {r} best tok mismatch");
+                assert!((br[r] - gv[4 * r]).abs() < 1e-5, "row {r} best val mismatch: {} vs {}", br[r], gv[4 * r]);
+            }
+            assert!((lr[r] - gv[4 * r + 2]).abs() < 1e-4, "row {r} lse mismatch: {} vs {}", lr[r], gv[4 * r + 2]);
+            assert!((pr[r] - gv[4 * r + 3]).abs() < 1e-6, "row {r} p_at_d mismatch: {} vs {}", pr[r], gv[4 * r + 3]);
+        }
+    }
+
+    #[test]
+    fn markov_step_reduce_matches_ops() {
+        use mlx_rs::Dtype;
+        let (n, b, cols, lo) = (5i32, 4i32, 32320i32, 32320i32);
+        let mut s = 0x9876_5432_10FE_DCBAu64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let lv: Vec<f32> = (0..(n * b * cols) as usize).map(|_| ((next() % 10000) as f32 / 1000.0) - 5.0).collect();
+        let bv: Vec<f32> = (0..(n * cols) as usize).map(|_| ((next() % 4000) as f32 / 1000.0) - 2.0).collect();
+        let logits = Array::from_slice(&lv, &[n * b, cols]);
+        let bias_bf = Array::from_slice(&bv, &[n, cols]).as_dtype(Dtype::Bfloat16).unwrap();
+        let inv = vec![1.0f32, 1.25, 0.8, 1.0, 0.9];
+        let inv_1d = Array::from_slice(&inv, &[n]);
+        let inv_2d = Array::from_slice(&inv, &[n, 1]);
+        let keys: Vec<Option<u64>> = vec![
+            Some(0x1111_2222_3333_4444),
+            Some(0x5555_6666_7777_8888),
+            None,
+            Some(0x9999_AAAA_BBBB_CCCC),
+            Some(0xDDDD_EEEE_FFFF_0000),
+        ];
+        for step_k in [0i32, 2, 3] {
+            let logits3 = logits.reshape(&[n, b, cols]).unwrap();
+            let raw = logits3.index((.., step_k, ..)).add(&bias_bf.as_dtype(Dtype::Float32).unwrap()).unwrap();
+            let sc_ref = raw.multiply(&inv_2d).unwrap();
+            let nz = crate::noise::rows(&keys, lo, cols).unwrap();
+            let rw = sc_ref.add(&nz).unwrap();
+            let best_ref = rw.max_axis(-1, true).unwrap();
+            let at_ref = mlx_rs::ops::indexing::argmax_axis(&rw, -1, true)
+                .unwrap()
+                .as_dtype(Dtype::Int32)
+                .unwrap()
+                .add(Array::from_slice(&[lo], &[1]))
+                .unwrap()
+                .as_dtype(Dtype::Float32)
+                .unwrap();
+            let lse_ref = sc_ref.logsumexp_axis(-1, true).unwrap();
+
+            let (triple, sc_got) = markov_step_reduce_fused(&logits, &bias_bf, &inv_1d, &keys, b, step_k, lo, true, 0, cols).unwrap();
+            eval([&best_ref, &at_ref, &lse_ref, &sc_ref, &triple, &sc_got]).unwrap();
+            let (br, ar, lr, tv) = (
+                best_ref.as_slice::<f32>(),
+                at_ref.as_slice::<f32>(),
+                lse_ref.as_slice::<f32>(),
+                triple.as_slice::<f32>(),
+            );
+            for r in 0..n as usize {
+                assert_eq!(ar[r] as i32, tv[3 * r + 1] as i32, "k={step_k} row {r} tok mismatch");
+                assert!((br[r] - tv[3 * r]).abs() < 1e-5, "k={step_k} row {r} best mismatch: {} vs {}", br[r], tv[3 * r]);
+                assert!((lr[r] - tv[3 * r + 2]).abs() < 1e-4, "k={step_k} row {r} lse mismatch: {} vs {}", lr[r], tv[3 * r + 2]);
+            }
+            let diff = sc_ref.subtract(&sc_got).unwrap().abs().unwrap().max(None).unwrap();
+            diff.eval().unwrap();
+            assert!(diff.item::<f32>() < 1e-6, "k={step_k} sc_out diff {}", diff.item::<f32>());
+        }
     }
 }

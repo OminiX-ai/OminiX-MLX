@@ -304,6 +304,21 @@ impl Projections {
     pub fn run_at(&self, h: &Array, pre: &Array, positions: &[i32]) -> Result<(crate::attn::Projected, crate::hc::Mixes), Exception> {
         use mlx_rs::ops::{concatenate_axis, indexing::IndexOp};
         let rows = h.shape()[0];
+        if crate::in_proj::use_nax(rows) || crate::wq_b::use_nax(rows) {
+            let a = self.ip.run_any(h, pre)?;
+            let w = self.wq.run_any(&a.qa, &a.kv, &a.z, positions)?;
+            return Ok((
+                crate::attn::Projected {
+                    h: a.h,
+                    q: w.q,
+                    kv_new: w.kv_row,
+                    q_idx: w.q_idx,
+                    iw: a.iw,
+                    comp: a.comp,
+                },
+                crate::hc::Mixes { pre: w.pre, post: w.post, comb: w.comb },
+            ));
+        }
         let tiles = (rows + crate::in_proj::max_rows() - 1) / crate::in_proj::max_rows();
         let mut parts: Vec<(crate::in_proj::Out, crate::wq_b::Out)> = Vec::with_capacity(tiles as usize);
         let mut lo = 0;

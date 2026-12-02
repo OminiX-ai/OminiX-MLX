@@ -15,10 +15,39 @@ use crate::{
 };
 
 const HEADER: &str = concat!(include_str!("kernels/mxfp8_qmv_header.metal"), "\n", include_str!("kernels/dec_in_proj_header.metal"));
+const NAX_HEADER: &str = concat!(include_str!("kernels/dec_in_proj_header.metal"), "\n", include_str!("kernels/dec_nax_header.metal"));
 const INS: [&str; 12] = ["x", "cpre", "attn_w", "eps", "hin", "fn_w", "scale", "base", "wq", "wsc", "wp", "cw"];
 const OUTS: [&str; 6] = ["h", "qa", "kv", "iw", "comp", "z"];
+const NAX_INS: [&str; 10] = ["x", "hin", "fn_w", "scale", "base", "eps", "wq", "wsc", "wp", "cw"];
+const NAX_OUTS: [&str; 5] = ["qa", "kv", "iw", "comp", "z"];
 /// Output rows a threadgroup, and the most rows a launch takes (the kernels stage rows in threadgroup memory).
 const RT: i32 = 4;
+
+/// Single-pass 16-row zero-TG-memory NAX `in_proj` (`in_proj_nax` switch, `DSV41_IN_PROJ_NAX=0|1|2`, default 0):
+/// 0 = tiled scalar `dec_in_proj.metal`, 1 = NAX for R >= 7 (eliminates 2-3x weight re-reads), 2 = NAX for R >= 4.
+pub static IN_PROJ_NAX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+
+pub fn nax_mode() -> u8 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match IN_PROJ_NAX.load(Relaxed) {
+        v @ 0..=2 => v,
+        _ => {
+            let v = std::env::var("DSV41_IN_PROJ_NAX").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(2);
+            IN_PROJ_NAX.store(v, Relaxed);
+            v
+        }
+    }
+}
+
+pub fn use_nax(rows: i32) -> bool {
+    let min_r = match nax_mode() {
+        1 => 7,
+        2 => 4,
+        _ => i32::MAX,
+    };
+    rows >= min_r
+}
+
 /// The most rows a launch takes: the server's decode `max_rows` (6), or `DSV41_DEC_TILE_ROWS` (a lab switch, 1-12: the
 /// `wq_b` launch stages about 2.5 KB of threadgroup memory a row, so 12 is the most that fits 32 KB). `block.rs` tiles
 /// the `in_proj` and `wq_b` launches of a step with it.
@@ -29,6 +58,7 @@ pub fn max_rows() -> i32 {
 
 pub struct InProj {
     main: MetalKernel,
+    nax: MetalKernel,
     stage: MetalKernel,
     /// `wq_a`'s rows then `wkv`'s, as shipped: [nq, dim / 4] words and [nq, dim / 32] scales.
     wq: Array,
@@ -79,6 +109,7 @@ impl InProj {
         let mix = (2 + hc.n) * hc.n;
         Ok(Self {
             main: MetalKernel::new("dsv41_dec_in_proj", &INS, &OUTS, include_str!("kernels/dec_in_proj.metal"), HEADER)?,
+            nax: MetalKernel::new("dsv41_dec_in_proj_nax", &NAX_INS, &NAX_OUTS, include_str!("kernels/dec_in_proj_nax.metal"), NAX_HEADER)?,
             stage: MetalKernel::new("dsv41_dec_in_proj_stage", &["x", "cpre", "w", "eps"], &["h"], include_str!("kernels/dec_in_proj_stage.metal"), HEADER)?,
             wq: own(concatenate_axis(&[wq_a.weight.clone(), wkv.weight.clone()], 0)?)?,
             wsc: own(concatenate_axis(&[wq_a.scales.clone(), wkv.scales.clone()], 0)?)?,
@@ -154,5 +185,159 @@ impl InProj {
             comp: (nc > 0).then(|| out[4].clone()),
             z: out[5].clone(),
         })
+    }
+
+    /// Single-pass 16-row zero-TG-mem NAX `in_proj`: runs `stage` once for `h` [R, D], then 1 launch over all
+    /// `wq_a + wkv` (MXFP8 NAX), `wp`/`cw` (bf16 NAX), and `fn_w` (1 pass over `fn_w` for all R rows).
+    pub fn run_nax(&self, x: &Array, cpre: &Array) -> Result<Out, Exception> {
+        let rows = x.shape()[0];
+        let (nw, nc) = (self.wp.as_ref().map(|a| a.shape()[0]).unwrap_or(0), self.cw.as_ref().map(|a| a.shape()[0]).unwrap_or(0));
+        if !(1..=16).contains(&rows) || x.dtype() != Dtype::Bfloat16 || x.shape()[2] != self.dim || self.dim % 64 != 0 || self.qa % 32 != 0 || self.nq % 32 != 0 || nw % 32 != 0 || nc % 32 != 0 {
+            return Err(Exception::custom("in_proj_nax: expects 1..=16 bf16 rows with 32/64-aligned dims"));
+        }
+        let x = x.contiguous()?;
+        let cpre = cpre.as_dtype(Dtype::Float32)?;
+        let threads = self.dim / 8;
+        let hin = self.stage.apply(
+            &[&x, &cpre, &self.attn_w, &self.eps],
+            &Launch { outputs: &[(&[rows, self.dim], Dtype::Bfloat16)], grid: [rows * threads, 1, 1], threadgroup: [threads, 1, 1], ints: &[("D", self.dim)], dtypes: &[], bools: &[] },
+        )?[0].clone();
+        let ct = if self.comp_f32 { Dtype::Float32 } else { Dtype::Bfloat16 };
+        let mix = self.fn_w.shape()[0];
+        let total_tgs = (self.nq + nw + nc) / 32 + mix;
+        let out = self.nax.apply(
+            &[&x, &hin, &self.fn_w, &self.scale, &self.base, &self.eps, &self.wq, &self.wsc, self.wp.as_ref().unwrap_or(&hin), self.cw.as_ref().unwrap_or(&hin)],
+            &Launch {
+                outputs: &[
+                    (&[rows, self.qa], Dtype::Bfloat16),
+                    (&[rows, self.nq - self.qa], Dtype::Bfloat16),
+                    (&[rows, nw.max(1)], Dtype::Bfloat16),
+                    (&[rows, nc.max(1)], ct),
+                    (&[rows, mix], Dtype::Float32),
+                ],
+                grid: [total_tgs * 32, 1, 1],
+                threadgroup: [32, 1, 1],
+                ints: &[("R", rows), ("D", self.dim), ("QA", self.qa), ("NQ", self.nq), ("NW", nw), ("NC", nc)],
+                dtypes: &[("CT", ct)],
+                bools: &[],
+            },
+        )?;
+        Ok(Out {
+            h: hin,
+            qa: out[0].clone(),
+            kv: out[1].clone(),
+            iw: (nw > 0).then(|| out[2].clone()),
+            comp: (nc > 0).then(|| out[3].clone()),
+            z: out[4].clone(),
+        })
+    }
+
+    /// Runs `run_nax` (tiled at 16 rows when `rows > 16`) when `in_proj_nax` is active for `rows`,
+    /// else tiles `run` at `max_rows()`.
+    pub fn run_any(&self, x: &Array, cpre: &Array) -> Result<Out, Exception> {
+        use mlx_rs::ops::indexing::IndexOp;
+        let rows = x.shape()[0];
+        let nax = use_nax(rows) && x.dtype() == Dtype::Bfloat16;
+        let max_r = if nax { 16 } else { max_rows() };
+        if rows <= max_r {
+            return if nax { self.run_nax(x, cpre) } else { self.run(x, cpre) };
+        }
+        let tiles = (rows + max_r - 1) / max_r;
+        let mut parts = Vec::with_capacity(tiles as usize);
+        let mut lo = 0;
+        for t in 0..tiles {
+            let n = rows / tiles + i32::from(t < rows % tiles);
+            let (xt, ct) = (x.index((lo..lo + n, .., ..)), cpre.index((lo..lo + n, ..)));
+            parts.push(if nax { self.run_nax(&xt, &ct)? } else { self.run(&xt, &ct)? });
+            lo += n;
+        }
+        let join = |f: &dyn Fn(&Out) -> Array| concatenate_axis(&parts.iter().map(f).collect::<Vec<_>>(), 0);
+        Ok(Out {
+            h: join(&|p| p.h.clone())?,
+            qa: join(&|p| p.qa.clone())?,
+            kv: join(&|p| p.kv.clone())?,
+            iw: parts[0].iw.as_ref().map(|_| join(&|p| p.iw.clone().unwrap())).transpose()?,
+            comp: parts[0].comp.as_ref().map(|_| join(&|p| p.comp.clone().unwrap())).transpose()?,
+            z: join(&|p| p.z.clone())?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_proj_nax_matches_scalar() {
+        let (dim, qa, nk, nw, nc, hc_n) = (512i32, 128i32, 64i32, 32i32, 64i32, 4i32);
+        let mut s = 0x2468_ACE0_1357_9BDFu64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let make_mxfp8 = |n: i32, next: &mut dyn FnMut() -> u64| -> Packed {
+            let mut w = Vec::with_capacity((n * (dim / 4)) as usize);
+            for _ in 0..(n * (dim / 4)) as usize {
+                let b = |x: u64| ((x & 0x80) | (((x >> 3) % 14) << 3) | (x & 7)) as u32;
+                let r = next();
+                w.push(b(r) | (b(r >> 8) << 8) | (b(r >> 16) << 16) | (b(r >> 24) << 24));
+            }
+            Packed {
+                weight: Array::from_slice(&w, &[n, dim / 4]),
+                scales: Array::from_slice(&vec![124u8; (n * (dim / 32)) as usize], &[n, dim / 32]),
+                group_size: 32,
+                bits: 8,
+                mode: "mxfp8".into(),
+            }
+        };
+        let wq_a = make_mxfp8(qa, &mut next);
+        let wkv = make_mxfp8(nk, &mut next);
+        let mix = (2 + hc_n) * hc_n;
+        let fn_v: Vec<f32> = (0..(hc_n * dim * mix) as usize).map(|_| ((next() % 2001) as f32 / 1000.0) - 1.0).collect();
+        let hc = HyperConnection {
+            fn_t: Array::from_slice(&fn_v, &[hc_n * dim, mix]),
+            scale: Array::from_slice(&[0.5f32, 0.5, 0.5], &[3]),
+            base: Array::from_slice(&vec![0.1f32; mix as usize], &[mix]),
+            n: hc_n,
+            norm_eps: 1e-6,
+            hc_eps: 1e-6,
+            sinkhorn_iters: 20,
+        };
+        let attn_w = Array::from_slice(&vec![1.0f32; dim as usize], &[dim]).as_dtype(Dtype::Bfloat16).unwrap();
+        let wpv: Vec<f32> = (0..(nw * dim) as usize).map(|_| ((next() % 2001) as f32 / 1000.0) - 1.0).collect();
+        let cwv: Vec<f32> = (0..(nc * dim) as usize).map(|_| ((next() % 2001) as f32 / 1000.0) - 1.0).collect();
+        let wp = Array::from_slice(&wpv, &[nw, dim]).as_dtype(Dtype::Bfloat16).unwrap();
+        let cw = Array::from_slice(&cwv, &[nc, dim]).as_dtype(Dtype::Bfloat16).unwrap();
+        let ip = InProj::new(&wq_a, &wkv, &hc, &attn_w, 1e-6, Some(&wp), Some(&cw), true).unwrap();
+
+        let prev = IN_PROJ_NAX.swap(0, std::sync::atomic::Ordering::Relaxed);
+        for rows in [4i32, 6, 9, 15, 16] {
+            let xv: Vec<f32> = (0..(rows * hc_n * dim) as usize).map(|_| ((next() % 2001) as f32 / 1000.0) - 1.0).collect();
+            let cv: Vec<f32> = (0..(rows * hc_n) as usize).map(|_| 0.25f32).collect();
+            let x = Array::from_slice(&xv, &[rows, hc_n, dim]).as_dtype(Dtype::Bfloat16).unwrap();
+            let cpre = Array::from_slice(&cv, &[rows, hc_n]);
+            IN_PROJ_NAX.store(0, std::sync::atomic::Ordering::Relaxed);
+            let r_ref = ip.run_any(&x, &cpre).unwrap();
+            let r_nax = ip.run_nax(&x, &cpre).unwrap();
+            let chk = |name: &str, a: &Array, b: &Array, tol: f32| {
+                let af = a.as_dtype(Dtype::Float32).unwrap();
+                let bf = b.as_dtype(Dtype::Float32).unwrap();
+                af.eval().unwrap();
+                bf.eval().unwrap();
+                let (as_, bs_) = (af.as_slice::<f32>(), bf.as_slice::<f32>());
+                let err = as_.iter().zip(bs_).map(|(u, v)| (u - v).abs()).fold(0.0f32, f32::max);
+                let mag = as_.iter().map(|u| u.abs()).fold(1.0f32, f32::max);
+                assert!(err / mag < tol, "in_proj_nax rows={rows} {name}: rel err {:.3e} (max {err:.3e})", err / mag);
+            };
+            chk("h", &r_ref.h, &r_nax.h, 1e-6);
+            chk("qa", &r_ref.qa, &r_nax.qa, 1e-2);
+            chk("kv", &r_ref.kv, &r_nax.kv, 1e-2);
+            chk("iw", &r_ref.iw.unwrap(), &r_nax.iw.unwrap(), 1e-2);
+            chk("comp", &r_ref.comp.unwrap(), &r_nax.comp.unwrap(), 1e-4);
+            chk("z", &r_ref.z, &r_nax.z, 1e-4);
+        }
+        IN_PROJ_NAX.store(prev, std::sync::atomic::Ordering::Relaxed);
     }
 }

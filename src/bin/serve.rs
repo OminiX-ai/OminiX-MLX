@@ -67,6 +67,8 @@ struct Job {
     need: Option<(u64, usize)>,
     /// Short requests first: how many times a shorter job behind this one went ahead of it.
     passed: usize,
+    /// Pre-built prompt suffix index (constructed on the HTTP handler thread so admission never stalls decode).
+    copy_history: Option<CopyHistory>,
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -194,17 +196,50 @@ struct Request {
     /// Unlocked after a verified 16-token copy hit (lets `copy_min_match < 16` shorten matches during real edits
     /// without causing false-positive 8-token triggers or extra prompt indexing on prose).
     copy_armed: bool,
+    /// Online EMA of per-verified-row copy survival probability and consecutive full-copy hit streak (`copy_v2`).
+    copy_ema: f32,
+    copy_verified_ema_n: usize,
+    copy_streak: usize,
 }
 
 const COPY_MATCH: usize = 16;
 const COPY_SHORT: usize = 8;
+const COPY_POS_CAP: usize = 4;
+
+/// Fixed-capacity inline ring of the last 4 positions where an n-gram occurred (zero heap allocation per entry).
+#[derive(Clone, Copy, Default)]
+struct CopyPos {
+    len: u8,
+    pos: [u32; COPY_POS_CAP],
+}
+
+impl CopyPos {
+    fn push(&mut self, p: usize) {
+        let p = p as u32;
+        if (self.len as usize) < COPY_POS_CAP {
+            self.pos[self.len as usize] = p;
+            self.len += 1;
+        } else {
+            self.pos.copy_within(1..COPY_POS_CAP, 0);
+            self.pos[COPY_POS_CAP - 1] = p;
+        }
+    }
+
+    fn last(&self) -> usize {
+        self.pos[(self.len - 1) as usize] as usize
+    }
+
+    fn iter_rev(&self) -> impl Iterator<Item = usize> + '_ {
+        self.pos[..self.len as usize].iter().rev().map(|&p| p as usize)
+    }
+}
 
 /// History contains the original prompt and only the committed output of this request.
 #[derive(Default)]
 struct CopyHistory {
     tokens: Vec<i32>,
-    following: HashMap<[i32; COPY_MATCH], usize>,
-    following8: HashMap<[i32; COPY_SHORT], usize>,
+    following: HashMap<[i32; COPY_MATCH], CopyPos>,
+    following8: HashMap<[i32; COPY_SHORT], CopyPos>,
     short_indexed: bool,
 }
 
@@ -227,12 +262,13 @@ impl CopyHistory {
     }
 
     fn push(&mut self, token: i32) {
+        let pos = self.tokens.len();
         if let Some(suffix) = self.suffix().copied() {
-            self.following.insert(suffix, self.tokens.len());
+            self.following.entry(suffix).or_default().push(pos);
         }
         if self.short_indexed {
             if let Some(short) = self.suffix8().copied() {
-                self.following8.insert(short, self.tokens.len());
+                self.following8.entry(short).or_default().push(pos);
             }
         }
         self.tokens.push(token);
@@ -249,7 +285,7 @@ impl CopyHistory {
         self.following8.reserve(self.tokens.len() - COPY_SHORT);
         for i in COPY_SHORT..self.tokens.len() {
             let key: [i32; COPY_SHORT] = self.tokens[i - COPY_SHORT..i].try_into().expect("8");
-            self.following8.insert(key, i);
+            self.following8.entry(key).or_default().push(i);
         }
     }
 
@@ -269,13 +305,14 @@ impl CopyHistory {
     /// Suffix lookup with configurable minimum match length (`COPY_SHORT..=COPY_MATCH`): prefers an exact 16-token
     /// match, then falls back to an 8-token match whose proposal length is scaled to the matched suffix length.
     fn draft_min(&mut self, limit: usize, min_match: usize) -> Option<&[i32]> {
-        if let Some(&start) = self.suffix().and_then(|s| self.following.get(s)) {
+        if let Some(starts) = self.suffix().and_then(|s| self.following.get(s)) {
+            let start = starts.last();
             let len = limit.min(self.tokens.len() - start);
             return (len >= 4).then(|| &self.tokens[start..start + len]);
         }
         if min_match < COPY_MATCH {
             self.ensure_short_index();
-            let &start = self.following8.get(self.suffix8()?)?;
+            let start = self.following8.get(self.suffix8()?)?.last();
             let n = self.tokens.len();
             let mut matched = COPY_SHORT;
             while matched < COPY_MATCH && start > matched && n > matched && self.tokens[start - 1 - matched] == self.tokens[n - 1 - matched] {
@@ -288,11 +325,88 @@ impl CopyHistory {
         }
         None
     }
+
+    /// `copy_v2` suffix lookup: scans up to 4 recent occurrences per match key and selects the occurrence with the
+    /// longest backward match (up to 48 tokens), returning `(draft_tokens, matched_len)` so the caller can calibrate
+    /// both draft width and survival probability.
+    fn draft_v2(&mut self, limit: usize, min_match: usize) -> Option<(&[i32], usize)> {
+        const MAX_BACK: usize = 48;
+        fn backward(tokens: &[i32], start: usize, base: usize) -> usize {
+            let n = tokens.len();
+            let mut m = base;
+            while m < MAX_BACK && start > m && n > m && tokens[start - 1 - m] == tokens[n - 1 - m] {
+                m += 1;
+            }
+            m
+        }
+        let n = self.tokens.len();
+        if let Some(starts) = self.suffix().and_then(|s| self.following.get(s)) {
+            let mut best: Option<(usize, usize)> = None; // (matched, start)
+            for start in starts.iter_rev() {
+                if n - start < 4 {
+                    continue;
+                }
+                let m = backward(&self.tokens, start, COPY_MATCH);
+                if best.is_none_or(|(bm, _)| m > bm) {
+                    best = Some((m, start));
+                    if m >= MAX_BACK {
+                        break;
+                    }
+                }
+            }
+            if let Some((matched, start)) = best {
+                let cap = if matched >= 24 { limit } else { limit.min(6) };
+                let len = cap.min(n - start);
+                return (len >= 4).then(|| (&self.tokens[start..start + len], matched));
+            }
+        }
+        if min_match < COPY_MATCH {
+            self.ensure_short_index();
+            let starts = self.following8.get(self.suffix8()?)?;
+            let mut best: Option<(usize, usize)> = None;
+            for start in starts.iter_rev() {
+                if n - start < 4 {
+                    continue;
+                }
+                let m = backward(&self.tokens, start, COPY_SHORT);
+                if m >= min_match && best.is_none_or(|(bm, _)| m > bm) {
+                    best = Some((m, start));
+                }
+            }
+            if let Some((matched, start)) = best {
+                let cap = limit.min(4);
+                let len = cap.min(matched).min(n - start);
+                return (len >= 4).then(|| (&self.tokens[start..start + len], matched));
+            }
+        }
+        None
+    }
+}
+
+/// Calibrated per-token survival probability for a `copy_v2` proposal based on backward match length and the slot's
+/// observed per-verified-row acceptance EMA.
+fn copy_v2_prob(matched: usize, ema: f32, ema_n: usize) -> f32 {
+    let prior = if matched >= 24 {
+        0.92
+    } else if matched >= 16 {
+        0.86
+    } else if matched >= 12 {
+        0.74
+    } else {
+        0.60
+    };
+    if ema_n >= 8 {
+        (0.5 * prior + 0.5 * ema.clamp(0.30, 0.96)).clamp(0.35, 0.96)
+    } else {
+        prior
+    }
 }
 
 struct Entry {
     tokens: Vec<i32>,
     used: u64,
+    /// True once a longer cache entry was inserted from this entry as its parent (linear conversation ancestor).
+    superseded: bool,
 }
 
 struct Scheduler {
@@ -302,7 +416,12 @@ struct Scheduler {
     /// The cache's budget in tokens summed over its entries.
     budget: usize,
     max_entries: usize,
+    /// When true (`cache_prune` switch), evict superseded linear ancestors before live leaves and cap dead ancestor
+    /// tokens to `SUPERCEDED_CAP` (reclaiming ~35-40 GB/rank on multi-turn agent workloads).
+    prune: bool,
 }
+
+const SUPERSEDED_CAP: usize = 2_000_000;
 
 impl Scheduler {
     /// The cache entry whose tokens are the longest prefix of `prompt[..stable]`.
@@ -310,11 +429,9 @@ impl Scheduler {
         self.entries.iter().filter(|(_, e)| e.tokens.len() <= stable && prompt[..e.tokens.len()] == e.tokens[..]).max_by_key(|(_, e)| e.tokens.len()).map(|(&id, e)| (id, e.tokens.len()))
     }
 
-    /// Room for a new entry of `incoming` tokens: the entries to drop (least recently used first, never `pinned`, the
-    /// entry the request reads from), already removed here; `None` when it cannot fit within the token budget and the
-    /// entry limit (the cache off, an entry larger than the budget, or the pinned parent and the new entry over it),
-    /// and then nothing is dropped and nothing should be kept. (Codex review, 2026-11-28: the loop this replaces
-    /// returned when only the parent was left or the cache was empty, and the caller inserted anyway.)
+    /// Room for a new entry of `incoming` tokens: the entries to drop (least recently used first — or superseded
+    /// linear ancestors first when `prune` is enabled — never `pinned`, the entry the request reads from), already
+    /// removed here; `None` when it cannot fit within the token budget and the entry limit.
     fn make_room(&mut self, incoming: usize, pinned: Option<u64>) -> Option<Vec<u64>> {
         if self.max_entries == 0 || incoming > self.budget {
             return None;
@@ -324,16 +441,32 @@ impl Scheduler {
         if pinned_tokens + incoming > self.budget || usize::from(pinned.is_some()) + 1 > self.max_entries {
             return None;
         }
-        let mut order: Vec<(u64, u64, usize)> = self.entries.iter().filter(|(id, _)| Some(**id) != pinned).map(|(&id, e)| (e.used, id, e.tokens.len())).collect();
+        let prune = self.prune;
+        let mut order: Vec<(bool, u64, u64, usize)> = self
+            .entries
+            .iter()
+            .filter(|(id, _)| Some(**id) != pinned)
+            .map(|(&id, e)| (if prune { !e.superseded } else { false }, e.used, id, e.tokens.len()))
+            .collect();
         order.sort_unstable();
         let (mut total, mut count) = (self.entries.values().map(|e| e.tokens.len()).sum::<usize>(), self.entries.len());
+        let mut sup_total: usize = if prune {
+            self.entries.iter().filter(|(id, e)| Some(**id) != pinned && e.superseded).map(|(_, e)| e.tokens.len()).sum()
+        } else {
+            0
+        };
         let mut out = Vec::new();
-        for (_, id, n) in order {
-            if total + incoming <= self.budget && count < self.max_entries {
+        for (is_leaf, _, id, n) in order {
+            let need_space = total + incoming > self.budget || count >= self.max_entries;
+            let trim_sup = prune && !is_leaf && sup_total > SUPERSEDED_CAP;
+            if !need_space && !trim_sup {
                 break;
             }
             total -= n;
             count -= 1;
+            if !is_leaf {
+                sup_total = sup_total.saturating_sub(n);
+            }
             out.push(id);
         }
         if total + incoming > self.budget || count >= self.max_entries {
@@ -469,14 +602,19 @@ fn keep_entry(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, sc
     for e in evicted {
         run(eng, workers, &Op::Evict { entry: e }, group)?;
     }
+    if let Some(p) = from {
+        if let Some(pe) = sch.entries.get_mut(&p) {
+            pe.superseded = true;
+        }
+    }
     let id = sch.next_entry;
     sch.next_entry += 1;
-    sch.entries.insert(id, Entry { tokens: job.prompt[..stable].to_vec(), used: sch.clock });
+    sch.entries.insert(id, Entry { tokens: job.prompt[..stable].to_vec(), used: sch.clock, superseded: false });
     Ok(Some(id))
 }
 
 /// Runs an admission op and turns its first token into a live request (a failed op fails the request and the server).
-fn admitted(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, tokens: &Tokens, job: Job, slot: i32, op: &Op, start: usize, t: Instant, how: &str) -> Result<Request, Exception> {
+fn admitted(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, tokens: &Tokens, mut job: Job, slot: i32, op: &Op, start: usize, t: Instant, how: &str) -> Result<Request, Exception> {
     let out = match run(eng, workers, op, group) {
         Ok(o) => o,
         Err(e) => {
@@ -485,7 +623,26 @@ fn admitted(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, toke
         }
     };
     log(&format!("admit slot {slot}: prompt {} tokens, {} from the cache, read {} {how}in {:.2} s", job.prompt.len(), start, job.prompt.len() - start, t.elapsed().as_secs_f64()));
-    let mut r = Request { split: ThinkSplit::new(job.thinking), job, slot, detok: Detok::default(), generated: 0, reasoning_tokens: 0, cached: start, held: String::new(), done: None, unindexed: Vec::new(), copy_history: None, copy_proposed: 0, copy_accepted: 0, copy_armed: false };
+    let copy_history = job.copy_history.take();
+    let mut r = Request {
+        split: ThinkSplit::new(job.thinking),
+        job,
+        slot,
+        detok: Detok::default(),
+        generated: 0,
+        reasoning_tokens: 0,
+        cached: start,
+        held: String::new(),
+        done: None,
+        unindexed: Vec::new(),
+        copy_history,
+        copy_proposed: 0,
+        copy_accepted: 0,
+        copy_armed: false,
+        copy_ema: 0.85,
+        copy_verified_ema_n: 0,
+        copy_streak: 0,
+    };
     for (_, toks) in &out {
         for &t in toks {
             emit(&mut r, tokens, t);
@@ -586,6 +743,7 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
         // releasing the experts' duplicate gate/up weights (~45 GB a rank)
         budget: std::env::var("DSV41_CACHE_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(14_000_000),
         max_entries: std::env::var("DSV41_CACHE_ENTRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(384),
+        prune: std::env::var("DSV41_CACHE_PRUNE").map(|v| v != "0").unwrap_or(true),
     };
     // one admission between steps while streams decode (window 55's burst: the longest stall of the decoding streams
     // 2,155 -> 695 ms, first tokens and throughput unchanged); `DSV41_ADMIT_PER_STEP=0` admits all that fit
@@ -620,6 +778,7 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
     let mut copy_width = envu("DSV41_COPY_WIDTH", 8).min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS - 1);
     let mut group_copy_width = envu("DSV41_GROUP_COPY_WIDTH", 8).min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS - 1);
     let mut copy_min_match = envu("DSV41_COPY_MIN_MATCH", COPY_SHORT).clamp(COPY_SHORT, COPY_MATCH);
+    let mut copy_v2 = std::env::var("DSV41_COPY_V2").map(|v| v != "0").unwrap_or(true);
     // short requests first (`DSV41_SHORT_FIRST=1` or the `short_first` switch; off by default until measured, 2026-11-30):
     // a waiting job with at most `short_max` tokens to read (`DSV41_SHORT_MAX`, 4,096) is admitted ahead of longer
     // waiting jobs, each of which goes next once passed `short_bypass` times (`DSV41_SHORT_BYPASS`, 4)
@@ -662,6 +821,10 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
                 group_copy_width = (value.max(0) as usize).min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS - 1);
             } else if name == "copy_min_match" {
                 copy_min_match = (value.max(0) as usize).clamp(COPY_SHORT, COPY_MATCH);
+            } else if name == "copy_v2" {
+                copy_v2 = value != 0;
+            } else if name == "cache_prune" {
+                sch.prune = value != 0;
             } else if name == "short_first" {
                 short_first = value != 0;
             } else if name == "short_max" {
@@ -790,20 +953,52 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
             let r = &mut live[0];
             let history = r.copy_history.get_or_insert_with(|| CopyHistory::from_tokens(&r.job.prompt, r.unindexed.drain(..)));
             let limit = copy_width.min(r.job.max_tokens.saturating_sub(r.generated + 1));
-            let eff_min = if r.copy_armed { copy_min_match } else { COPY_MATCH };
-            if let Some(drafts) = history.draft_min(limit, eff_min) {
+            let long_prompt = r.job.prompt.len() > 32_768;
+            let eff_min = if !r.copy_armed {
+                COPY_MATCH
+            } else if copy_v2 && long_prompt && r.copy_streak < 2 {
+                copy_min_match.max(10)
+            } else {
+                copy_min_match
+            };
+            let matched_draft = if copy_v2 {
+                history.draft_v2(limit, eff_min).map(|(d, _)| d)
+            } else {
+                history.draft_min(limit, eff_min)
+            };
+            if let Some(drafts) = matched_draft {
                 op = Op::CopyStep { slot: r.slot, drafts: drafts.to_vec() };
                 r.copy_proposed += drafts.len();
             }
         } else if group_copy_width > 0 && n_live >= 2 && n_live <= deepseek_v41_mlx::serve::group_max().min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS) {
             let mut copies: Vec<Vec<i32>> = Vec::with_capacity(n_live);
+            let mut probs: Vec<f32> = Vec::with_capacity(n_live);
             let mut any = false;
             group_copy_slots.reserve(n_live);
             for r in &mut live {
                 let history = r.copy_history.get_or_insert_with(|| CopyHistory::from_tokens(&r.job.prompt, r.unindexed.drain(..)));
                 let limit = group_copy_width.min(r.job.max_tokens.saturating_sub(r.generated + 1));
-                let eff_min = if r.copy_armed { copy_min_match } else { COPY_MATCH };
-                if let Some(drafts) = history.draft_min(limit, eff_min) {
+                let long_prompt = r.job.prompt.len() > 32_768;
+                let eff_min = if !r.copy_armed || (copy_v2 && r.copy_verified_ema_n >= 16 && r.copy_ema < 0.40) {
+                    COPY_MATCH
+                } else if copy_v2 && long_prompt && r.copy_streak < 2 {
+                    copy_min_match.max(10)
+                } else {
+                    copy_min_match
+                };
+                if copy_v2 {
+                    if let Some((drafts, mlen)) = history.draft_v2(limit, eff_min) {
+                        let p = copy_v2_prob(mlen, r.copy_ema, r.copy_verified_ema_n);
+                        copies.push(drafts.to_vec());
+                        probs.push(p);
+                        group_copy_slots.push(true);
+                        any = true;
+                    } else {
+                        copies.push(Vec::new());
+                        probs.push(0.0);
+                        group_copy_slots.push(false);
+                    }
+                } else if let Some(drafts) = history.draft_min(limit, eff_min) {
                     r.copy_proposed += drafts.len();
                     copies.push(drafts.to_vec());
                     group_copy_slots.push(true);
@@ -814,27 +1009,46 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
                 }
             }
             if any {
-                op = Op::GroupCopyStep { slots, copies };
+                op = Op::GroupCopyStep { slots, copies, probs };
             }
         }
         let out = run(eng, workers, &op, group)?;
         if matches!(op, Op::CopyStep { .. }) {
             let acc = out.first().map_or(0, |(_, t)| t.len().saturating_sub(1));
+            let proposed = match &op { Op::CopyStep { drafts, .. } => drafts.len(), _ => 0 };
             live[0].copy_accepted += acc;
+            if proposed > 0 {
+                let rate = acc as f32 / proposed as f32;
+                live[0].copy_ema = live[0].copy_ema * 0.8 + rate * 0.2;
+                live[0].copy_verified_ema_n += proposed;
+            }
             if acc >= 2 {
                 live[0].copy_armed = true;
+                live[0].copy_streak += 1;
             } else if acc == 0 {
                 live[0].copy_armed = false;
+                live[0].copy_streak = 0;
             }
         } else if matches!(op, Op::GroupCopyStep { .. }) {
             for (k, (_, t)) in out.iter().enumerate() {
                 if group_copy_slots.get(k).copied().unwrap_or(false) {
                     let acc = t.len().saturating_sub(1);
+                    let ver = eng.last_verified.get(k).copied().unwrap_or(0);
+                    if copy_v2 {
+                        live[k].copy_proposed += ver;
+                    }
                     live[k].copy_accepted += acc;
+                    if ver > 0 {
+                        let rate = acc as f32 / ver as f32;
+                        live[k].copy_ema = live[k].copy_ema * 0.8 + rate * 0.2;
+                        live[k].copy_verified_ema_n += ver;
+                    }
                     if acc >= 2 {
                         live[k].copy_armed = true;
+                        live[k].copy_streak += 1;
                     } else if acc == 0 {
                         live[k].copy_armed = false;
+                        live[k].copy_streak = 0;
                     }
                 }
             }
@@ -972,6 +1186,10 @@ fn is_known_switch(name: &str) -> bool {
         "group_policy_v2", "moe_mapped", "dec_dense", "idx_nax", "attn_wide", "attn_fewest",
         "markov_sharded", "skip_draft_sync", "engram_decode_share", "engram_ram",
         "spec_ratio", "draft_temp_pm", "copy_prob_pm",
+        "wo_a_nax16", "draft_wo_a_tile", "head_nax", "gate_rows", "dec_few_splits",
+        "k4_max_rows", "no_kv16", "pend_trim", "ratio_fused", "markov_fused",
+        "wq_b_nax", "in_proj_nax", "ced_extra",
+        "skip_stable_logits", "group_len_4", "copy_v2", "cache_prune",
     ].contains(&name)
 }
 
@@ -1015,7 +1233,7 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
                 return error(&mut c, 400, &format!("no switch named {name:?}"));
             }
             let (tx, rx) = mpsc::channel();
-            let job = Job { prompt: Vec::new(), stable: 0, sampling: Sampling::greedy(), max_tokens: 0, thinking: false, stop: Vec::new(), events: tx, one_call: false, ignore_eos: false, set: Some((name.to_string(), value)), need: None, passed: 0 };
+            let job = Job { prompt: Vec::new(), stable: 0, sampling: Sampling::greedy(), max_tokens: 0, thinking: false, stop: Vec::new(), events: tx, one_call: false, ignore_eos: false, set: Some((name.to_string(), value)), need: None, passed: 0, copy_history: None };
             if front.jobs.lock().map(|j| j.send(job).is_ok()).unwrap_or(false) {
                 match rx.recv() {
                     Ok(Event::Done { .. }) => respond(&mut c, 200, &json!({"ok": true, "name": name, "value": value})),
@@ -1071,7 +1289,9 @@ fn generate(c: &mut TcpStream, front: &Front, body: &Value, chat: bool) -> Resul
     let (tx, rx) = mpsc::channel();
     let one_call = body.get("x_one_call").and_then(|v| v.as_bool()).unwrap_or(false);
     let ignore_eos = body.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false);
-    let job = Job { prompt, stable, sampling: Sampling { temperature: temperature.max(0.0), seed }, max_tokens, thinking, stop, events: tx, one_call, ignore_eos, set: None, need: None, passed: 0 };
+    // Pre-build prompt suffix index on the HTTP handler thread (off the GPU scheduler loop) so admits never stall decode.
+    let copy_history = Some(CopyHistory::from_tokens(&prompt, std::iter::empty()));
+    let job = Job { prompt, stable, sampling: Sampling { temperature: temperature.max(0.0), seed }, max_tokens, thinking, stop, events: tx, one_call, ignore_eos, set: None, need: None, passed: 0, copy_history };
     front.jobs.lock().map_err(|_| "the scheduler is gone")?.send(job).map_err(|_| "the scheduler is gone")?;
     let id = format!("{}-{}", if chat { "chatcmpl" } else { "cmpl" }, NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let created = now_s();
@@ -1259,9 +1479,9 @@ mod tests {
     fn sch(budget: usize, max_entries: usize, entries: &[(u64, usize, u64)]) -> Scheduler {
         let mut e = HashMap::new();
         for &(id, n, used) in entries {
-            e.insert(id, Entry { tokens: vec![0; n], used });
+            e.insert(id, Entry { tokens: vec![0; n], used, superseded: false });
         }
-        Scheduler { entries: e, next_entry: 100, clock: 10, budget, max_entries }
+        Scheduler { entries: e, next_entry: 100, clock: 10, budget, max_entries, prune: false }
     }
 
     fn total(s: &Scheduler) -> usize {
@@ -1358,7 +1578,7 @@ mod tests {
     fn job(prompt: Vec<i32>) -> super::Job {
         let (tx, _rx) = std::sync::mpsc::channel();
         let stable = prompt.len();
-        super::Job { prompt, stable, sampling: deepseek_v41_mlx::model::Sampling::greedy(), max_tokens: 1, thinking: false, stop: Vec::new(), events: tx, one_call: false, ignore_eos: false, set: None, need: None, passed: 0 }
+        super::Job { prompt, stable, sampling: deepseek_v41_mlx::model::Sampling::greedy(), max_tokens: 1, thinking: false, stop: Vec::new(), events: tx, one_call: false, ignore_eos: false, set: None, need: None, passed: 0, copy_history: None }
     }
 
     /// Short requests first: the first short job goes ahead and the longer ones before it count a pass; a head passed
@@ -1367,7 +1587,7 @@ mod tests {
     fn short_first_order_and_its_cap() {
         use super::{need_of, pick_next};
         let mut s = sch(1_000_000, 8, &[]);
-        s.entries.insert(1, Entry { tokens: vec![7; 1000], used: 1 });
+        s.entries.insert(1, Entry { tokens: vec![7; 1000], used: 1, superseded: false });
         let long = |seed: i32| job((0..10_000).map(|i| seed * 100_000 + i).collect());
         let cached_short = || job([vec![7; 1000], (1..=500).collect()].concat());
         let fresh_short = || job((1..=300).collect());
@@ -1389,7 +1609,7 @@ mod tests {
         assert_eq!(pick_next(&s, &mut w, 4096, 4), 0, "no short job: the order stays");
         let mut j = long(6);
         assert_eq!(need_of(&s, &mut j), 10_000);
-        s.entries.insert(s.next_entry, Entry { tokens: j.prompt[..9_000].to_vec(), used: 2 });
+        s.entries.insert(s.next_entry, Entry { tokens: j.prompt[..9_000].to_vec(), used: 2, superseded: false });
         s.next_entry += 1;
         assert_eq!(need_of(&s, &mut j), 1_000, "found again after the cache changed");
     }
@@ -1408,12 +1628,15 @@ mod tests {
         let op = deepseek_v41_mlx::serve::Op::GroupCopyStep {
             slots: vec![0, 2, 3],
             copies: vec![vec![10, 11, 12, 13], vec![], vec![42, 43, 44, 45]],
+            probs: vec![0.88, 0.0, 0.72],
         };
         let line = op.to_line();
         match deepseek_v41_mlx::serve::Op::from_line(&line).expect("parse group_copy_step") {
-            deepseek_v41_mlx::serve::Op::GroupCopyStep { slots, copies } => {
+            deepseek_v41_mlx::serve::Op::GroupCopyStep { slots, copies, probs } => {
                 assert_eq!(slots, vec![0, 2, 3]);
                 assert_eq!(copies, vec![vec![10, 11, 12, 13], vec![], vec![42, 43, 44, 45]]);
+                assert_eq!(probs.len(), 3);
+                assert!((probs[0] - 0.88).abs() < 1e-4 && (probs[2] - 0.72).abs() < 1e-4);
             }
             other => panic!("unexpected op: {other:?}"),
         }
@@ -1436,14 +1659,54 @@ mod tests {
     }
 
     #[test]
+    fn copy_v2_picks_longest_backward_match_across_occurrences() {
+        let mut h = super::CopyHistory::default();
+        // First occurrence has a 24-token prefix [100..124] followed by [500..508].
+        for t in (100..124).chain(500..508) {
+            h.push(t);
+        }
+        // Second (more recent) occurrence has only the 16-token suffix [108..124] followed by [900..908].
+        for t in (1..9).chain(108..124).chain(900..908) {
+            h.push(t);
+        }
+        // Output now repeats the full 24-token prefix [100..124].
+        for t in 100..124 {
+            h.push(t);
+        }
+        let (drafts, mlen) = h.draft_v2(8, 8).expect("v2 match");
+        assert_eq!(mlen, 24);
+        assert_eq!(drafts, &(500..508).collect::<Vec<_>>()[..]);
+    }
+
+    #[test]
+    fn cache_prune_evicts_superseded_ancestors_before_leaves() {
+        let mut s = sch(200, 10, &[(1, 80, 1), (2, 80, 5), (3, 40, 2)]);
+        s.prune = true;
+        s.entries.get_mut(&2).unwrap().superseded = true;
+        let ev = s.make_room(50, None).expect("room");
+        assert_eq!(ev, vec![2], "superseded entry 2 should be evicted before older leaf entry 1");
+        assert!(s.entries.contains_key(&1) && s.entries.contains_key(&3));
+    }
+
+    #[test]
     fn phase1_switches_are_accepted() {
         for name in [
             "markov_sharded", "skip_draft_sync", "engram_decode_share", "engram_ram",
             "group_copy_width", "copy_min_match", "spec_ratio", "draft_temp_pm", "copy_prob_pm",
+            "wo_a_nax16", "draft_wo_a_tile", "head_nax", "gate_rows", "dec_few_splits",
+            "k4_max_rows", "no_kv16", "pend_trim", "ratio_fused", "markov_fused",
+            "wq_b_nax", "in_proj_nax", "ced_extra",
+            "skip_stable_logits", "group_len_4", "copy_v2", "cache_prune",
         ] {
             assert!(super::is_known_switch(name), "{name} missing from /x/set allowlist");
         }
-        for name in ["markov_sharded", "skip_draft_sync", "engram_decode_share", "spec_ratio", "draft_temp_pm", "copy_prob_pm"] {
+        for name in [
+            "markov_sharded", "skip_draft_sync", "engram_decode_share", "spec_ratio", "draft_temp_pm", "copy_prob_pm",
+            "wo_a_nax16", "draft_wo_a_tile", "head_nax", "gate_rows", "dec_few_splits",
+            "k4_max_rows", "no_kv16", "pend_trim", "ratio_fused", "markov_fused",
+            "wq_b_nax", "in_proj_nax", "ced_extra",
+            "skip_stable_logits", "group_len_4",
+        ] {
             assert!(deepseek_v41_mlx::serve::set_switch(name, 0), "{name} missing from serve::set_switch");
         }
     }
