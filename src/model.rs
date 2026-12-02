@@ -1603,14 +1603,31 @@ thread_local! {
     static TRACE_SUB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Sets a hard process-level MLX memory cap before model load so a process OOMs cleanly instead of starving
+/// macOS `watchdogd` (`DSV41_MLX_MEM_LIMIT_GB`, default: `max_recommended_working_set_size - 16 GiB`, ~220 GiB on 256 GB Macs).
+pub fn apply_early_memory_guard() -> String {
+    let max_rec = unsafe { mlx_sys::mlx_metal_device_info() }.max_recommended_working_set_size;
+    let safe_default = if max_rec > (64usize << 30) { max_rec - (16usize << 30) } else { max_rec };
+    let target = std::env::var("DSV41_MLX_MEM_LIMIT_GB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|gb| gb << 30)
+        .unwrap_or(safe_default);
+    if target == 0 {
+        return "early mem guard skipped (no working-set size)".into();
+    }
+    let mut prev = 0usize;
+    unsafe { mlx_sys::mlx_set_memory_limit(&mut prev, target) };
+    format!("MLX memory limit {} MB (was {} MB)", target >> 20, prev >> 20)
+}
+
 /// MLX's Metal residency set (`mlx_set_wired_limit`), as the production server's `MLX_SERVE_WIRED`: `max` (the
-/// default, as production runs: "[wired] mode=max") gives it the recommended working set, so every buffer the model
-/// makes stays wired; `fit` wires the live set after a cache clear, with 64 MiB to spare (later transients stay
-/// unwired); `off` is MLX's own default, nothing wired, where the driver re-establishes the model's residency for
-/// its command buffers (mlx-serve measured 9-15 ms gaps across a prefill that way). Call it once the model is loaded.
+/// default, capped 16 GiB below `max_rec` so macOS + `watchdogd` always retain >= 32 GiB headroom); `fit` wires
+/// the live set after a cache clear, with 64 MiB to spare (later transients stay unwired); `off` is MLX's default.
 pub fn apply_wired_policy() -> String {
     let mode = std::env::var("DSV41_WIRED").unwrap_or_else(|_| "max".into());
     let max_rec = unsafe { mlx_sys::mlx_metal_device_info() }.max_recommended_working_set_size;
+    let safe_max = if max_rec > (64usize << 30) { max_rec - (16usize << 30) } else { max_rec };
     let mut prev = 0usize;
     match mode.as_str() {
         "off" | "0" => {
@@ -1624,25 +1641,27 @@ pub fn apply_wired_policy() -> String {
                 mlx_sys::mlx_clear_cache();
                 mlx_sys::mlx_get_active_memory(&mut active);
             }
-            if active == 0 || max_rec <= margin {
+            if active == 0 || safe_max <= margin {
                 return "mode=fit declined (no live set or no working-set size)".into();
             }
-            let target = (active + (64 << 20)).min(max_rec - margin);
+            let target = (active + (64 << 20)).min(safe_max - margin);
             // shrink, then grow: the set walks the live buffers again
             unsafe {
                 mlx_sys::mlx_set_wired_limit(&mut prev, 0);
                 mlx_sys::mlx_set_wired_limit(&mut prev, target);
             }
-            format!("mode=fit limit={} MB", target >> 20)
+            if let Some(gb) = std::env::var("DSV41_MLX_CACHE_LIMIT_GB").ok().and_then(|v| v.parse::<usize>().ok()) {
+                let mut old = 0usize;
+                unsafe { mlx_sys::mlx_set_cache_limit(&mut old, gb << 30) };
+            }
+            format!("mode=fit limit={} MB (safe cap {} MB)", target >> 20, safe_max >> 20)
         }
         _ => {
-            if max_rec == 0 {
+            if safe_max == 0 {
                 return "mode=max declined (no working-set size)".into();
             }
-            unsafe { mlx_sys::mlx_set_wired_limit(&mut prev, max_rec) };
-            // `DSV41_MLX_CACHE_LIMIT_GB=n`: MLX parks at most n GB of freed buffers (its default lets them reach the
-            // memory limit: up to 50 GB a rank parked after an AgentX run with a full 14M-token cache beside 150 GB
-            // active, 2026-11-29)
+            unsafe { mlx_sys::mlx_set_wired_limit(&mut prev, safe_max) };
+            // `DSV41_MLX_CACHE_LIMIT_GB=n`: MLX parks at most n GB of freed buffers
             if let Some(gb) = std::env::var("DSV41_MLX_CACHE_LIMIT_GB").ok().and_then(|v| v.parse::<usize>().ok()) {
                 let mut old = 0usize;
                 unsafe { mlx_sys::mlx_set_cache_limit(&mut old, gb << 30) };
@@ -1650,7 +1669,7 @@ pub fn apply_wired_policy() -> String {
             let mut mem_limit = 0usize;
             unsafe { mlx_sys::mlx_get_memory_limit(&mut mem_limit) };
             let cache_note = std::env::var("DSV41_MLX_CACHE_LIMIT_GB").map(|v| format!(", parked buffers at most {v} GB")).unwrap_or_default();
-            format!("mode=max limit={} MB (MLX memory limit {} MB{cache_note})", max_rec >> 20, mem_limit >> 20)
+            format!("mode=max limit={} MB (MLX memory limit {} MB{cache_note})", safe_max >> 20, mem_limit >> 20)
         }
     }
 }
@@ -1757,8 +1776,12 @@ impl RankModel {
             eprintln!("[rank {rank}/{size}] wo_a exact in MXFP8 in {exact} of {} layers", blocks.len());
         }
         if !mode.is_empty() {
-            for block in &blocks {
-                let (mut f, proj) = match block {
+            let release_stock = mode != "ref" && std::env::var("DSV41_KEEP_STOCK_EXPERTS").is_err();
+            let mut freed = 0usize;
+            // Release each layer's duplicate stock gate/up weights immediately after building its fused bank
+            // (avoiding a +75-90 GB transient RAM spike on TP2 when all 40 layers are held in both formats at once).
+            for (li, block) in blocks.iter_mut().enumerate() {
+                let (mut f, proj) = match &*block {
                     Block::Window(b) => (b.fused()?, b.projections()?),
                     Block::Sparse(b) => (b.fused()?, b.projections()?),
                 };
@@ -1770,20 +1793,20 @@ impl RankModel {
                     f.moe.skip_quant = std::env::var("DSV41_MOE_QUANT").is_err();
                 }
                 fused.push(f);
-            }
-            // the fused gate/up banks are copies of the experts' gate and up weights: the originals go, unless a lab
-            // needs the stock path (`DSV41_KEEP_STOCK_EXPERTS=1`; the stock path errs without them)
-            if mode != "ref" && std::env::var("DSV41_KEEP_STOCK_EXPERTS").is_err() {
-                let mut freed = 0usize;
-                for block in blocks.iter_mut() {
+                if release_stock {
                     let moe = match block {
                         Block::Window(b) => &mut b.ffn.moe,
                         Block::Sparse(b) => &mut b.ffn.moe,
                     };
                     freed += moe.release_stock_gate_up()?;
+                    if (li + 1) % 4 == 0 {
+                        unsafe { mlx_sys::mlx_clear_cache() };
+                    }
                 }
+            }
+            if release_stock {
                 unsafe { mlx_sys::mlx_clear_cache() };
-                eprintln!("[rank {rank}/{size}] the experts' stock gate/up weights released ({:.1} GB): the fused banks hold them", freed as f64 / 1e9);
+                eprintln!("[rank {rank}/{size}] the experts' stock gate/up weights released per-layer ({:.1} GB): the fused banks hold them", freed as f64 / 1e9);
             }
         }
         // DSpark's stages (`DSV41_DSPARK=1`, on the fused launches; `DSV41_DSPARK_TARGETS=a,b,c` takes other target

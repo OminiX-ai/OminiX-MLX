@@ -1919,12 +1919,48 @@ fn generate(c: &mut TcpStream, front: &Front, body: &Value, chat: bool) -> Resul
 
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Acquires an exclusive non-blocking process lock on `/tmp/dsv41-serve.lock` so two `dsv41-serve` instances
+/// can never load simultaneously on the same Mac and trigger wired-memory exhaustion / watchdog panic.
+/// Set `DSV41_ALLOW_MULTI=1` only for tiny unit/multi-rank local tests.
+fn acquire_instance_lock() -> Result<Option<std::fs::File>, Exception> {
+    if std::env::var("DSV41_ALLOW_MULTI").map(|v| v == "1").unwrap_or(false) {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+        let path = std::env::var("DSV41_LOCK_FILE").unwrap_or_else(|_| "/tmp/dsv41-serve.lock".into());
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| Exception::custom(format!("open instance lock {path}: {e}")))?;
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc != 0 {
+            return Err(Exception::custom(format!(
+                "another dsv41-serve instance already holds {path}; refusing double-load to protect wired RAM"
+            )));
+        }
+        return Ok(Some(file));
+    }
+    #[cfg(not(unix))]
+    Ok(None)
+}
+
 fn main() -> Result<(), Exception> {
+    let _instance_lock = acquire_instance_lock()?;
     let args: Vec<String> = std::env::args().collect();
     let usage = "usage: dsv41-serve <model_dir> <engram_consts> [--port P] [--key-file F] [--slots N] [--layers N] [--name N] [--alone [--shard-of N]]";
     let (dir, consts) = (args.get(1).expect(usage).clone(), args.get(2).expect(usage).clone());
     let val = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let num = |name: &str, d: usize| val(name).map(|v| v.parse().expect("a number")).unwrap_or(d);
+    eprintln!("[mem] {}", deepseek_v41_mlx::model::apply_early_memory_guard());
     let group = if args.iter().any(|a| a == "--alone") { None } else { Some(Group::init("jaccl")?) };
     // the launchers (rank4.sh, serve4.sh windows) wait for this line from every rank before trusting a start
     if let Some(g) = &group {
@@ -2340,5 +2376,22 @@ mod tests {
         let (ev2, _) = s.trim_disk_to_budget(50, Some("h_a"));
         assert_eq!(ev2, vec!["h_c1".to_string()]);
         assert!(s.disk_entries.contains_key("h_a"), "pinned entry must never be evicted");
+    }
+
+    #[test]
+    fn instance_lock_blocks_second_holder() {
+        let p = std::env::temp_dir().join(format!("dsv41_lock_test_{}.lock", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        std::env::set_var("DSV41_LOCK_FILE", &p);
+        let first = super::acquire_instance_lock().expect("first lock should succeed");
+        assert!(first.is_some());
+        let second = super::acquire_instance_lock();
+        assert!(second.is_err(), "second concurrent lock on same lockfile must fail");
+        drop(first);
+        let third = super::acquire_instance_lock().expect("lock after release should succeed");
+        assert!(third.is_some());
+        drop(third);
+        std::env::remove_var("DSV41_LOCK_FILE");
+        let _ = std::fs::remove_file(&p);
     }
 }
