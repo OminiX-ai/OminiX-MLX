@@ -65,12 +65,24 @@ pub fn disk_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("/Users/Shared/dsv41-kvcache"))
 }
 
+/// Per-rank NVMe disk budget in MiB (`kv_disk_mb` / `kv_disk_gb` switches, `DSV41_KV_DISK_GB`, default 512 GB/Mac = 2.0 TB TP4).
+pub static KV_DISK_MAX_MB: AtomicU64 = AtomicU64::new(0);
+
 pub fn max_disk_bytes() -> u64 {
-    let gb = std::env::var("DSV41_KV_DISK_GB")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(256);
-    gb.saturating_mul(1u64 << 30)
+    let mb = match KV_DISK_MAX_MB.load(Ordering::Relaxed) {
+        0 => {
+            let gb = std::env::var("DSV41_KV_DISK_GB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(512)
+                .max(1);
+            let m = gb.saturating_mul(1024);
+            KV_DISK_MAX_MB.store(m, Ordering::Relaxed);
+            m
+        }
+        v => v,
+    };
+    mb.saturating_mul(1u64 << 20)
 }
 
 pub fn min_tokens() -> usize {
@@ -118,6 +130,20 @@ pub struct DiskSnapshot {
     pub tensors: Vec<(TensorDesc, Array)>,
 }
 
+impl DiskSnapshot {
+    /// Exact on-disk `.kv` file size in bytes (matches `write_snapshot` layout).
+    pub fn estimated_file_bytes(&self) -> u64 {
+        let header: u64 = 8 + 4 + 4 + 4 + 4
+            + (self.history.len() as u64) * 24
+            + 4 + 1 + 4
+            + (self.tokens.len() as u64) * 4
+            + 4
+            + (self.tensors.len() as u64) * 26;
+        let payload: u64 = self.tensors.iter().map(|(d, _)| d.nbytes).sum();
+        header + payload
+    }
+}
+
 pub struct LoadedSnapshot {
     pub position: i32,
     pub num_blocks: u32,
@@ -133,7 +159,7 @@ pub struct HeaderEntry {
     pub position: i32,
     pub tokens: Vec<i32>,
     pub file_bytes: u64,
-    pub mtime_secs: u64,
+    pub mtime_ns: u128,
 }
 
 pub fn dtype_to_code(dt: Dtype) -> Result<u8, Exception> {
@@ -346,6 +372,26 @@ pub fn has_valid_file(dir: &Path, hash: &str) -> bool {
         return false;
     }
     &head[..8] == MAGIC && u32::from_le_bytes([head[8], head[9], head[10], head[11]]) == VERSION
+}
+
+/// On-disk byte length of an existing `.kv` file (0 if missing).
+pub fn file_len(dir: &Path, hash: &str) -> u64 {
+    fs::metadata(kv_path(dir, hash)).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Updates `.kv` file `mtime` to now on a cache hit so true-LRU recency persists across restarts.
+pub fn touch_file(dir: &Path, hash: &str) -> bool {
+    let path = kv_path(dir, hash);
+    match fs::OpenOptions::new().write(true).open(&path) {
+        Ok(f) => f.set_modified(std::time::SystemTime::now()).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Removes a `.kv` file from local NVMe (best-effort; also cleans up any stray `.tmp`).
+pub fn remove_file(dir: &Path, hash: &str) -> bool {
+    let _ = fs::remove_file(dir.join(format!("{hash}.kv.tmp")));
+    fs::remove_file(kv_path(dir, hash)).is_ok()
 }
 
 fn read_u32(r: &mut impl Read) -> std::io::Result<u32> {
@@ -626,6 +672,19 @@ impl DiskPrefetcher {
         g.as_ref().is_some_and(|(h, slot)| h == hash && slot.is_some())
     }
 
+    /// Drops any prefetched entry whose hash was just evicted across the cluster.
+    pub fn invalidate(&self, hashes: &[String]) {
+        if hashes.is_empty() {
+            return;
+        }
+        let (lock, cv) = &*self.state;
+        let mut g = lock.lock().unwrap();
+        if g.as_ref().is_some_and(|(h, _)| hashes.iter().any(|x| x == h)) {
+            *g = None;
+            cv.notify_all();
+        }
+    }
+
     /// Consumes prefetched bytes for `hash` if active (waiting for completion), else falls back to sync read.
     pub fn load_or_take(&self, dir: &Path, hash: &str) -> Result<LoadedSnapshot, Exception> {
         let t0 = std::time::Instant::now();
@@ -666,11 +725,11 @@ pub fn scan_headers(dir: &Path, expected_blocks: u32) -> Vec<HeaderEntry> {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
         let Ok(meta) = entry.metadata() else { continue };
         let file_bytes = meta.len();
-        let mtime_secs = meta
+        let mtime_ns = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
+            .map(|d| d.as_nanos())
             .unwrap_or(0);
         let Ok(mut f) = File::open(&path) else { continue };
         let mut magic = [0u8; 8];
@@ -706,9 +765,9 @@ pub fn scan_headers(dir: &Path, expected_blocks: u32) -> Vec<HeaderEntry> {
         if kv_hash(num_blocks, &tokens) != stem {
             continue;
         }
-        out.push(HeaderEntry { hash: stem.to_string(), position, tokens, file_bytes, mtime_secs });
+        out.push(HeaderEntry { hash: stem.to_string(), position, tokens, file_bytes, mtime_ns });
     }
-    out.sort_by_key(|e| e.mtime_secs);
+    out.sort_by_key(|e| e.mtime_ns);
     out
 }
 
@@ -750,17 +809,25 @@ pub fn enforce_budget(dir: &Path, budget: u64) {
 
 enum WriteCmd {
     Save(DiskSnapshot),
+    Touch(String),
+    Remove(Vec<String>),
     Flush(mpsc::Sender<()>),
 }
 
-/// Non-blocking single-thread background writer so NVMe saves never stall decode or prefill.
+/// Non-blocking single-thread background NVMe I/O worker so saves, mtime touches, and cluster-coordinated
+/// evictions (`Op::EvictDisk`) execute in strict FIFO order without ever stalling GPU decode or prefill.
 pub struct DiskWriter {
-    tx: SyncSender<WriteCmd>,
+    tx: mpsc::Sender<WriteCmd>,
+    pending_saves: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
+const MAX_PENDING_SAVES: usize = 4;
+
 impl DiskWriter {
-    pub fn spawn(dir: PathBuf, max_bytes: u64) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<WriteCmd>(4);
+    pub fn spawn(dir: PathBuf, _max_bytes: u64) -> Self {
+        let (tx, rx) = mpsc::channel::<WriteCmd>();
+        let pending_saves = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ps = pending_saves.clone();
         std::thread::Builder::new()
             .name("dsv41-kv-disk".into())
             .spawn(move || {
@@ -769,8 +836,15 @@ impl DiskWriter {
                         WriteCmd::Save(snap) => {
                             if let Err(e) = write_snapshot(&dir, &snap) {
                                 eprintln!("[kv-disk] save {} failed: {e}", snap.hash);
-                            } else {
-                                enforce_budget(&dir, max_bytes);
+                            }
+                            ps.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        WriteCmd::Touch(hash) => {
+                            let _ = touch_file(&dir, &hash);
+                        }
+                        WriteCmd::Remove(hashes) => {
+                            for h in &hashes {
+                                let _ = remove_file(&dir, h);
                             }
                         }
                         WriteCmd::Flush(ack) => {
@@ -780,15 +854,37 @@ impl DiskWriter {
                 }
             })
             .expect("spawn dsv41-kv-disk thread");
-        Self { tx }
+        Self { tx, pending_saves }
     }
 
-    /// Best-effort async enqueue: drops the save if the background queue is full rather than stalling serving.
+    /// Best-effort async enqueue: drops the save if 4 saves are already queued rather than stalling serving.
     pub fn try_save(&self, snap: DiskSnapshot) -> bool {
-        self.tx.try_send(WriteCmd::Save(snap)).is_ok()
+        let prev = self.pending_saves.fetch_add(1, Ordering::Relaxed);
+        if prev >= MAX_PENDING_SAVES {
+            self.pending_saves.fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        if self.tx.send(WriteCmd::Save(snap)).is_ok() {
+            true
+        } else {
+            self.pending_saves.fetch_sub(1, Ordering::Relaxed);
+            false
+        }
     }
 
-    /// Blocks until all previously enqueued saves have completed (used in tests / clean shutdown).
+    /// Async mtime touch on cache hit (strictly ordered after any prior save; never dropped).
+    pub fn touch(&self, hash: String) {
+        let _ = self.tx.send(WriteCmd::Touch(hash));
+    }
+
+    /// Async cluster-synchronized file removal (`Op::EvictDisk`, strictly ordered after prior saves; never dropped).
+    pub fn remove(&self, hashes: Vec<String>) {
+        if !hashes.is_empty() {
+            let _ = self.tx.send(WriteCmd::Remove(hashes));
+        }
+    }
+
+    /// Blocks until all previously enqueued saves, touches, and removals have completed.
     pub fn flush(&self) {
         let (ack_tx, ack_rx) = mpsc::channel();
         if self.tx.send(WriteCmd::Flush(ack_tx)).is_ok() {
@@ -908,6 +1004,59 @@ mod tests {
             diff.eval().unwrap();
             assert_eq!(diff.item::<f32>(), 0.0, "sliced view must round-trip bit-exact (is_contiguous={})", orig.is_contiguous());
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn touch_and_ordered_evict_preserve_lru_across_restart() {
+        let dir = std::env::temp_dir().join(format!("dsv41_kv_disk_lru_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mk = |toks: &[i32]| {
+            let a = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[1, 4]).as_dtype(Dtype::Bfloat16).unwrap();
+            a.eval().unwrap();
+            let h = kv_hash(40, toks);
+            DiskSnapshot {
+                hash: h,
+                position: toks.len() as i32,
+                num_blocks: 40,
+                history: vec![],
+                main_pos: 0,
+                has_main: false,
+                tokens: toks.to_vec(),
+                tensors: vec![(desc_of(TAG_WINDOW_KV, 0, &a).unwrap(), a)],
+            }
+        };
+        let s1 = mk(&[10, 20, 30, 40]);
+        let s2 = mk(&[50, 60, 70, 80]);
+        let (h1, est1) = (s1.hash.clone(), s1.estimated_file_bytes());
+        let h2 = s2.hash.clone();
+
+        let writer = DiskWriter::spawn(dir.clone(), 1 << 30);
+        assert!(writer.try_save(s1));
+        writer.flush();
+        assert_eq!(file_len(&dir, &h1), est1, "estimated_file_bytes must match actual file length");
+
+        // Set h1's mtime artificially old (100s ago), write h2 at now, then touch h1 -> h1 must sort AFTER h2!
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+        fs::OpenOptions::new().write(true).open(kv_path(&dir, &h1)).unwrap().set_modified(old_time).unwrap();
+        assert!(writer.try_save(s2));
+        writer.flush();
+
+        let before = scan_headers(&dir, 40);
+        assert_eq!(before.iter().map(|e| e.hash.as_str()).collect::<Vec<_>>(), vec![h1.as_str(), h2.as_str()]);
+
+        // Touch h1 -> now h1 is MRU (newer mtime than h2)
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        writer.touch(h1.clone());
+        writer.flush();
+        let after = scan_headers(&dir, 40);
+        assert_eq!(after.last().unwrap().hash, h1, "touched file must become MRU in header scan");
+
+        // Ordered FIFO remove after enqueue
+        writer.remove(vec![h2.clone()]);
+        writer.flush();
+        assert!(has_valid_file(&dir, &h1));
+        assert!(!has_valid_file(&dir, &h2));
         let _ = fs::remove_dir_all(&dir);
     }
 }

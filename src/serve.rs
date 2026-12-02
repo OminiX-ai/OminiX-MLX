@@ -65,6 +65,8 @@ pub enum Op {
     LoadDisk { entry: u64, hash: String },
     /// Begin non-blocking background NVMe read of snapshot `hash` into host RAM while active sessions decode.
     PrefetchDisk { hash: String },
+    /// Cluster-synchronized NVMe eviction: delete the exact `hashes` on every rank in FIFO order after prior saves.
+    EvictDisk { hashes: Vec<String> },
     /// The shapes a server meets compiled before it serves (prompt widths with and without row groups, the drafter's
     /// verify widths, batched steps of every width).
     Warm,
@@ -98,6 +100,7 @@ impl Op {
             Op::SaveDisk { entry, hash } => json!({"op": "save_disk", "entry": entry, "hash": hash}),
             Op::LoadDisk { entry, hash } => json!({"op": "load_disk", "entry": entry, "hash": hash}),
             Op::PrefetchDisk { hash } => json!({"op": "prefetch_disk", "hash": hash}),
+            Op::EvictDisk { hashes } => json!({"op": "evict_disk", "hashes": hashes}),
             Op::Warm => json!({"op": "warm"}),
             Op::Set { name, value } => json!({"op": "set", "name": name, "value": value}),
             Op::Quit => json!({"op": "quit"}),
@@ -164,6 +167,14 @@ impl Op {
             },
             "prefetch_disk" => Op::PrefetchDisk {
                 hash: v["hash"].as_str().ok_or("hash")?.to_string(),
+            },
+            "evict_disk" => Op::EvictDisk {
+                hashes: v["hashes"]
+                    .as_array()
+                    .ok_or("hashes: not a list")?
+                    .iter()
+                    .map(|x| x.as_str().map(str::to_string).ok_or("hashes: not a string".to_string()))
+                    .collect::<Result<_, _>>()?,
             },
             "warm" => Op::Warm,
             "set" => Op::Set { name: v["name"].as_str().ok_or("name")?.to_string(), value: v["value"].as_i64().ok_or("value")? },
@@ -294,6 +305,8 @@ pub fn set_switch(name: &str, value: i64) -> bool {
         "skip_stable_logits" => crate::model::SKIP_STABLE_LOGITS.store((value != 0) as u8, Relaxed),
         "group_len_4" => crate::model::GROUP_LEN_4.store(value.clamp(0, 5) as i32, Relaxed),
         "kv_disk" => crate::kv_disk::KV_DISK.store((value != 0) as u8, Relaxed),
+        "kv_disk_mb" => crate::kv_disk::KV_DISK_MAX_MB.store(value.max(1) as u64, Relaxed),
+        "kv_disk_gb" => crate::kv_disk::KV_DISK_MAX_MB.store((value.max(1) as u64).saturating_mul(1024), Relaxed),
         "kv_disk_threads" => crate::kv_disk::KV_DISK_THREADS.store(value.clamp(1, 8) as u8, Relaxed),
         "kv_disk_prefetch" => crate::kv_disk::KV_DISK_PREFETCH.store((value != 0) as u8, Relaxed),
         "kv_disk_evict_save" => crate::kv_disk::KV_DISK_EVICT_SAVE.store((value != 0) as u8, Relaxed),
@@ -367,17 +380,28 @@ impl<'m> Engine<'m> {
     }
 
     /// Snapshots cached `entry` on the calling thread and hands it to the background NVMe writer.
-    pub fn save_disk_local(&mut self, entry: u64, hash: String, tokens: Vec<i32>) -> Result<bool, Exception> {
-        let Some(sess) = self.cache.get(&entry) else { return Ok(false) };
+    /// Returns `Some(file_bytes)` when saved (or already present on disk), `None` if skipped/queue full.
+    pub fn save_disk_local(&mut self, entry: u64, hash: String, tokens: Vec<i32>) -> Result<Option<u64>, Exception> {
+        let Some(sess) = self.cache.get(&entry) else { return Ok(None) };
         let dir = crate::kv_disk::disk_dir();
         if crate::kv_disk::has_valid_file(&dir, &hash) {
-            return Ok(true);
+            return Ok(Some(crate::kv_disk::file_len(&dir, &hash)));
         }
         let snap = sess.to_disk_snapshot(hash, tokens)?;
+        let bytes = snap.estimated_file_bytes();
         let writer = self.disk_writer.get_or_insert_with(|| {
             crate::kv_disk::DiskWriter::spawn(dir, crate::kv_disk::max_disk_bytes())
         });
-        Ok(writer.try_save(snap))
+        Ok(writer.try_save(snap).then_some(bytes))
+    }
+
+    /// Asynchronously bumps `.kv` file `mtime` on cache hit so true-LRU recency survives restarts.
+    pub fn touch_disk_local(&mut self, hash: String) {
+        let dir = crate::kv_disk::disk_dir();
+        let writer = self.disk_writer.get_or_insert_with(|| {
+            crate::kv_disk::DiskWriter::spawn(dir, crate::kv_disk::max_disk_bytes())
+        });
+        writer.touch(hash);
     }
 
     pub fn slots(&self) -> usize {
@@ -554,6 +578,17 @@ impl<'m> Engine<'m> {
                 }
                 Ok(Vec::new())
             }
+            Op::EvictDisk { hashes } => {
+                if let Some(pf) = &self.disk_prefetcher {
+                    pf.invalidate(hashes);
+                }
+                let dir = crate::kv_disk::disk_dir();
+                let writer = self.disk_writer.get_or_insert_with(|| {
+                    crate::kv_disk::DiskWriter::spawn(dir, crate::kv_disk::max_disk_bytes())
+                });
+                writer.remove(hashes.clone());
+                Ok(Vec::new())
+            }
             Op::LoadDisk { entry, hash } => {
                 let dir = crate::kv_disk::disk_dir();
                 let local_ok = i32::from(crate::kv_disk::has_valid_file(&dir, hash));
@@ -599,6 +634,7 @@ impl<'m> Engine<'m> {
                         );
                     }
                     self.cache.insert(*entry, sess);
+                    self.touch_disk_local(hash.clone());
                     Ok(vec![(1, vec![1])])
                 } else {
                     if let Err(e) = loaded {
