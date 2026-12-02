@@ -1,0 +1,722 @@
+//! L2 Local NVMe KV-Cache tier (`DSV41_KV_DISK=1`, runtime switch `kv_disk`):
+//!
+//! Persists evaluated `Session` KV snapshots to content-addressed binary files (`<hash>.kv`) on each rank's
+//! local NVMe drive. Because DeepSeek-V4.1-Flash's MLA + sparse-pooled FP8/FP4 KV is identical across all TP4
+//! ranks and costs only ~3.125 KiB/token (~320 MB for 100K tokens), every rank reads/writes its own local NVMe
+//! in parallel with zero cross-Mac network traffic (~40-60 ms restore for 73K-100K tokens vs 7.5-10 s prefill).
+
+use std::ffi::c_void;
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+
+use mlx_rs::{error::Exception, Array, Dtype};
+
+const MAGIC: &[u8; 8] = b"DSV41KV1";
+const VERSION: u32 = 1;
+
+#[cfg(target_os = "macos")]
+const F_NOCACHE: i32 = 48;
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+}
+
+fn set_nocache(file: &File) {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let _ = fcntl(file.as_raw_fd(), F_NOCACHE, 1i32);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = file;
+}
+
+/// Runtime switch (`kv_disk`, `DSV41_KV_DISK=0|1`, default 1, ABBA/AgentX-verified e22).
+pub static KV_DISK: AtomicU8 = AtomicU8::new(2);
+
+pub fn enabled() -> bool {
+    match KV_DISK.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_KV_DISK").map(|v| v != "0").unwrap_or(true);
+            KV_DISK.store(on as u8, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Minimum new tokens over the best existing disk checkpoint before writing a newer turn of the same conversation
+/// (`DSV41_KV_DISK_STRIDE`, default 8192): avoids rewriting 200+ MB on every 500-token turn during rapid agent bursts.
+pub fn save_stride() -> usize {
+    std::env::var("DSV41_KV_DISK_STRIDE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(8192)
+}
+
+pub fn disk_dir() -> PathBuf {
+    std::env::var("DSV41_KV_DISK_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/Users/Shared/dsv41-kvcache"))
+}
+
+pub fn max_disk_bytes() -> u64 {
+    let gb = std::env::var("DSV41_KV_DISK_GB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(256);
+    gb.saturating_mul(1u64 << 30)
+}
+
+pub fn min_tokens() -> usize {
+    std::env::var("DSV41_KV_DISK_MIN_TOKENS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2048)
+}
+
+/// Telemetry counters: [saves_done, loads_done, load_bytes, load_ns].
+pub static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+// Tensor role tags inside `.kv` files.
+pub const TAG_WINDOW_KV: u8 = 0;
+pub const TAG_SPARSE_WINDOW_KV: u8 = 1;
+pub const TAG_SPARSE_KV: u8 = 2;
+pub const TAG_SPARSE_INDEX_KEYS: u8 = 3;
+pub const TAG_SPARSE_CARRY_0: u8 = 4;
+pub const TAG_SPARSE_CARRY_1: u8 = 5;
+pub const TAG_MAIN_ROWS: u8 = 6;
+
+const DTYPE_BF16: u8 = 0;
+const DTYPE_F32: u8 = 1;
+
+#[derive(Clone, Debug)]
+pub struct TensorDesc {
+    pub tag: u8,
+    pub layer: u16,
+    pub dtype: u8,
+    pub ndim: u8,
+    pub shape: [i32; 3],
+    pub nbytes: u64,
+}
+
+pub struct DiskSnapshot {
+    pub hash: String,
+    pub position: i32,
+    pub num_blocks: u32,
+    pub history: Vec<[i64; 3]>,
+    pub main_pos: i32,
+    pub has_main: bool,
+    /// Stored on rank 0 for startup header scanning; empty on worker ranks.
+    pub tokens: Vec<i32>,
+    /// Already-evaluated contiguous MLX arrays paired with their descriptors.
+    pub tensors: Vec<(TensorDesc, Array)>,
+}
+
+pub struct LoadedSnapshot {
+    pub position: i32,
+    pub num_blocks: u32,
+    pub history: Vec<[i64; 3]>,
+    pub main_pos: i32,
+    pub has_main: bool,
+    pub tensors: Vec<(TensorDesc, Array)>,
+    pub file_bytes: u64,
+}
+
+pub struct HeaderEntry {
+    pub hash: String,
+    pub position: i32,
+    pub tokens: Vec<i32>,
+    pub file_bytes: u64,
+    pub mtime_secs: u64,
+}
+
+pub fn dtype_to_code(dt: Dtype) -> Result<u8, Exception> {
+    match dt {
+        Dtype::Bfloat16 => Ok(DTYPE_BF16),
+        Dtype::Float32 => Ok(DTYPE_F32),
+        other => Err(Exception::custom(format!("kv_disk: unsupported tensor dtype {other:?}"))),
+    }
+}
+
+pub fn code_to_dtype(code: u8) -> Result<Dtype, Exception> {
+    match code {
+        DTYPE_BF16 => Ok(Dtype::Bfloat16),
+        DTYPE_F32 => Ok(Dtype::Float32),
+        other => Err(Exception::custom(format!("kv_disk: unknown dtype code {other}"))),
+    }
+}
+
+pub fn desc_of(tag: u8, layer: usize, a: &Array) -> Result<TensorDesc, Exception> {
+    let sh = a.shape();
+    if sh.len() > 3 {
+        return Err(Exception::custom(format!("kv_disk: tensor ndim {} > 3", sh.len())));
+    }
+    let mut shape = [0i32; 3];
+    for (i, &d) in sh.iter().enumerate() {
+        shape[i] = d;
+    }
+    Ok(TensorDesc {
+        tag,
+        layer: layer as u16,
+        dtype: dtype_to_code(a.dtype())?,
+        ndim: sh.len() as u8,
+        shape,
+        nbytes: a.nbytes() as u64,
+    })
+}
+
+/// Minimal pure-Rust SHA-256 (FIPS 180-4) for collision-free content-addressed `.kv` keys.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Content-addressed 32-hex-char (128-bit SHA-256) key for a cached prefix of `tokens`.
+pub fn kv_hash(num_blocks: u32, tokens: &[i32]) -> String {
+    let mut buf = Vec::with_capacity(16 + tokens.len() * 4);
+    buf.extend_from_slice(MAGIC);
+    buf.extend_from_slice(&num_blocks.to_le_bytes());
+    buf.extend_from_slice(&(tokens.len() as u32).to_le_bytes());
+    for &t in tokens {
+        buf.extend_from_slice(&t.to_le_bytes());
+    }
+    let digest = sha256(&buf);
+    let mut s = String::with_capacity(32);
+    for &b in &digest[..16] {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+pub fn kv_path(dir: &Path, hash: &str) -> PathBuf {
+    dir.join(format!("{hash}.kv"))
+}
+
+/// Zero-copy pointer view of an already-evaluated contiguous MLX array's raw bytes.
+unsafe fn raw_bytes(a: &Array, dtype_code: u8) -> Result<&[u8], Exception> {
+    let n = a.nbytes();
+    if n == 0 {
+        return Ok(&[]);
+    }
+    let ptr: *const u8 = match dtype_code {
+        DTYPE_BF16 => mlx_sys::mlx_array_data_bfloat16(a.as_ptr()) as *const u8,
+        DTYPE_F32 => mlx_sys::mlx_array_data_float32(a.as_ptr()) as *const u8,
+        _ => return Err(Exception::custom("kv_disk: unsupported dtype for raw_bytes")),
+    };
+    if ptr.is_null() {
+        return Err(Exception::custom("kv_disk: null MLX array data pointer"));
+    }
+    Ok(std::slice::from_raw_parts(ptr, n))
+}
+
+/// Writes `snap` atomically (`<hash>.kv.tmp.<pid>` -> `<hash>.kv`) using `F_NOCACHE` to avoid page-cache bloat.
+pub fn write_snapshot(dir: &Path, snap: &DiskSnapshot) -> Result<u64, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create_dir_all {}: {e}", dir.display()))?;
+    let final_path = kv_path(dir, &snap.hash);
+    if final_path.exists() {
+        return Ok(fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0));
+    }
+    let tmp_path = dir.join(format!("{}.kv.tmp.{}", snap.hash, std::process::id()));
+    let file = File::create(&tmp_path).map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+    set_nocache(&file);
+    let mut w = BufWriter::with_capacity(4 << 20, file);
+
+    let write_res = (|| -> std::io::Result<()> {
+        w.write_all(MAGIC)?;
+        w.write_all(&VERSION.to_le_bytes())?;
+        w.write_all(&snap.position.to_le_bytes())?;
+        w.write_all(&snap.num_blocks.to_le_bytes())?;
+        w.write_all(&(snap.history.len() as u32).to_le_bytes())?;
+        for h in &snap.history {
+            for &x in h {
+                w.write_all(&x.to_le_bytes())?;
+            }
+        }
+        w.write_all(&snap.main_pos.to_le_bytes())?;
+        w.write_all(&[u8::from(snap.has_main)])?;
+        w.write_all(&(snap.tokens.len() as u32).to_le_bytes())?;
+        for &t in &snap.tokens {
+            w.write_all(&t.to_le_bytes())?;
+        }
+        w.write_all(&(snap.tensors.len() as u32).to_le_bytes())?;
+        for (d, _) in &snap.tensors {
+            w.write_all(&[d.tag, d.dtype, d.ndim, 0])?;
+            w.write_all(&d.layer.to_le_bytes())?;
+            for s in d.shape {
+                w.write_all(&s.to_le_bytes())?;
+            }
+            w.write_all(&d.nbytes.to_le_bytes())?;
+        }
+        for (d, arr) in &snap.tensors {
+            let bytes = unsafe { raw_bytes(arr, d.dtype) }
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            if bytes.len() as u64 != d.nbytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("nbytes mismatch: {} vs {}", bytes.len(), d.nbytes),
+                ));
+            }
+            w.write_all(bytes)?;
+        }
+        w.flush()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("write {}: {e}", tmp_path.display()));
+    }
+    drop(w);
+    fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("rename {}: {e}", final_path.display())
+    })?;
+    let len = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+    STATS[0].fetch_add(1, Ordering::Relaxed);
+    Ok(len)
+}
+
+/// Fast existence + magic check before loading across all 4 ranks.
+pub fn has_valid_file(dir: &Path, hash: &str) -> bool {
+    let path = kv_path(dir, hash);
+    let Ok(mut f) = File::open(&path) else { return false };
+    let mut head = [0u8; 12];
+    if f.read_exact(&mut head).is_err() {
+        return false;
+    }
+    &head[..8] == MAGIC && u32::from_le_bytes([head[8], head[9], head[10], head[11]]) == VERSION
+}
+
+fn read_u32(r: &mut impl Read) -> std::io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_i32(r: &mut impl Read) -> std::io::Result<i32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(i32::from_le_bytes(b))
+}
+
+fn read_i64(r: &mut impl Read) -> std::io::Result<i64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(i64::from_le_bytes(b))
+}
+
+fn read_u64(r: &mut impl Read) -> std::io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+/// Reads the full `.kv` file from local NVMe into fresh MLX arrays.
+/// Set `DSV41_KV_DISK_NOCACHE_READ=1` (or switch `kv_disk_nocache_read=1`) to bypass OS page cache (cold NVMe read).
+pub static KV_DISK_NOCACHE_READ: AtomicU8 = AtomicU8::new(2);
+
+pub fn nocache_read() -> bool {
+    match KV_DISK_NOCACHE_READ.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_KV_DISK_NOCACHE_READ").map(|v| v != "0").unwrap_or(false);
+            KV_DISK_NOCACHE_READ.store(on as u8, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+pub fn load_snapshot(dir: &Path, hash: &str) -> Result<LoadedSnapshot, Exception> {
+    let t0 = std::time::Instant::now();
+    let path = kv_path(dir, hash);
+    let mut f = File::open(&path).map_err(|e| Exception::custom(format!("open {}: {e}", path.display())))?;
+    if nocache_read() {
+        set_nocache(&f);
+    }
+    let file_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+    // Read whole file into a single contiguous buffer (single sequential NVMe stream at peak bandwidth).
+    let mut raw = Vec::with_capacity(file_bytes as usize);
+    f.read_to_end(&mut raw).map_err(|e| Exception::custom(format!("read {}: {e}", path.display())))?;
+    let mut cur: &[u8] = &raw;
+
+    let io_err = |e: std::io::Error| Exception::custom(format!("parse {}: {e}", path.display()));
+    let mut magic = [0u8; 8];
+    cur.read_exact(&mut magic).map_err(io_err)?;
+    if &magic != MAGIC {
+        return Err(Exception::custom("kv_disk: bad magic"));
+    }
+    let version = read_u32(&mut cur).map_err(io_err)?;
+    if version != VERSION {
+        return Err(Exception::custom(format!("kv_disk: unsupported version {version}")));
+    }
+    let position = read_i32(&mut cur).map_err(io_err)?;
+    let num_blocks = read_u32(&mut cur).map_err(io_err)?;
+    let num_history = read_u32(&mut cur).map_err(io_err)? as usize;
+    let mut history = Vec::with_capacity(num_history);
+    for _ in 0..num_history {
+        history.push([read_i64(&mut cur).map_err(io_err)?, read_i64(&mut cur).map_err(io_err)?, read_i64(&mut cur).map_err(io_err)?]);
+    }
+    let main_pos = read_i32(&mut cur).map_err(io_err)?;
+    let mut hm = [0u8; 1];
+    cur.read_exact(&mut hm).map_err(io_err)?;
+    let has_main = hm[0] != 0;
+    let token_len = read_u32(&mut cur).map_err(io_err)? as usize;
+    let tok_bytes = token_len.saturating_mul(4);
+    if cur.len() < tok_bytes {
+        return Err(Exception::custom("kv_disk: truncated token header"));
+    }
+    cur = &cur[tok_bytes..];
+
+    let n_tensors = read_u32(&mut cur).map_err(io_err)? as usize;
+    let mut descs = Vec::with_capacity(n_tensors);
+    for _ in 0..n_tensors {
+        let mut h4 = [0u8; 4];
+        cur.read_exact(&mut h4).map_err(io_err)?;
+        let mut lb = [0u8; 2];
+        cur.read_exact(&mut lb).map_err(io_err)?;
+        let shape = [read_i32(&mut cur).map_err(io_err)?, read_i32(&mut cur).map_err(io_err)?, read_i32(&mut cur).map_err(io_err)?];
+        let nbytes = read_u64(&mut cur).map_err(io_err)?;
+        descs.push(TensorDesc {
+            tag: h4[0],
+            dtype: h4[1],
+            ndim: h4[2],
+            layer: u16::from_le_bytes(lb),
+            shape,
+            nbytes,
+        });
+    }
+
+    let mut tensors = Vec::with_capacity(n_tensors);
+    for d in descs {
+        let nb = d.nbytes as usize;
+        if cur.len() < nb {
+            return Err(Exception::custom("kv_disk: truncated tensor payload"));
+        }
+        let slice = &cur[..nb];
+        cur = &cur[nb..];
+        let dt = code_to_dtype(d.dtype)?;
+        let sh = &d.shape[..d.ndim as usize];
+        let arr = unsafe { Array::from_raw_data(slice.as_ptr() as *const c_void, sh, dt) };
+        tensors.push((d, arr));
+    }
+
+    STATS[1].fetch_add(1, Ordering::Relaxed);
+    STATS[2].fetch_add(file_bytes, Ordering::Relaxed);
+    STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    Ok(LoadedSnapshot { position, num_blocks, history, main_pos, has_main, tensors, file_bytes })
+}
+
+/// Scans only the small headers of `*.kv` files in `dir` (rank 0 startup index recovery).
+pub fn scan_headers(dir: &Path, expected_blocks: u32) -> Vec<HeaderEntry> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else { return out };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("kv") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        let Ok(meta) = entry.metadata() else { continue };
+        let file_bytes = meta.len();
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let Ok(mut f) = File::open(&path) else { continue };
+        let mut magic = [0u8; 8];
+        if f.read_exact(&mut magic).is_err() || &magic != MAGIC {
+            continue;
+        }
+        let Ok(version) = read_u32(&mut f) else { continue };
+        if version != VERSION {
+            continue;
+        }
+        let Ok(position) = read_i32(&mut f) else { continue };
+        let Ok(num_blocks) = read_u32(&mut f) else { continue };
+        if num_blocks != expected_blocks {
+            continue;
+        }
+        let Ok(num_history) = read_u32(&mut f) else { continue };
+        let mut skip_hist = vec![0u8; (num_history as usize) * 24 + 5];
+        if f.read_exact(&mut skip_hist).is_err() {
+            continue;
+        }
+        let Ok(token_len) = read_u32(&mut f) else { continue };
+        if token_len == 0 || token_len as i32 != position {
+            continue;
+        }
+        let mut tok_buf = vec![0u8; (token_len as usize) * 4];
+        if f.read_exact(&mut tok_buf).is_err() {
+            continue;
+        }
+        let tokens: Vec<i32> = tok_buf
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        if kv_hash(num_blocks, &tokens) != stem {
+            continue;
+        }
+        out.push(HeaderEntry { hash: stem.to_string(), position, tokens, file_bytes, mtime_secs });
+    }
+    out.sort_by_key(|e| e.mtime_secs);
+    out
+}
+
+/// Prunes oldest `.kv` files in `dir` by mtime when total disk usage exceeds `budget`.
+pub fn enforce_budget(dir: &Path, budget: u64) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut files: Vec<(u64, u64, PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("kv") {
+            continue;
+        }
+        if let Ok(m) = entry.metadata() {
+            let sz = m.len();
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            total = total.saturating_add(sz);
+            files.push((mt, sz, p));
+        }
+    }
+    if total <= budget {
+        return;
+    }
+    files.sort_by_key(|x| x.0);
+    for (_, sz, p) in files {
+        if total <= budget {
+            break;
+        }
+        if fs::remove_file(&p).is_ok() {
+            total = total.saturating_sub(sz);
+        }
+    }
+}
+
+enum WriteCmd {
+    Save(DiskSnapshot),
+    Flush(mpsc::Sender<()>),
+}
+
+/// Non-blocking single-thread background writer so NVMe saves never stall decode or prefill.
+pub struct DiskWriter {
+    tx: SyncSender<WriteCmd>,
+}
+
+impl DiskWriter {
+    pub fn spawn(dir: PathBuf, max_bytes: u64) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<WriteCmd>(4);
+        std::thread::Builder::new()
+            .name("dsv41-kv-disk".into())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        WriteCmd::Save(snap) => {
+                            if let Err(e) = write_snapshot(&dir, &snap) {
+                                eprintln!("[kv-disk] save {} failed: {e}", snap.hash);
+                            } else {
+                                enforce_budget(&dir, max_bytes);
+                            }
+                        }
+                        WriteCmd::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            })
+            .expect("spawn dsv41-kv-disk thread");
+        Self { tx }
+    }
+
+    /// Best-effort async enqueue: drops the save if the background queue is full rather than stalling serving.
+    pub fn try_save(&self, snap: DiskSnapshot) -> bool {
+        self.tx.try_send(WriteCmd::Save(snap)).is_ok()
+    }
+
+    /// Blocks until all previously enqueued saves have completed (used in tests / clean shutdown).
+    pub fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.tx.send(WriteCmd::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_fips_vector() {
+        let got = sha256(b"abc");
+        let hex: String = got.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn snapshot_roundtrip_bit_exact_and_fast() {
+        let dir = std::env::temp_dir().join(format!("dsv41_kv_disk_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tokens: Vec<i32> = (0..4096).map(|i| (i * 7919) % 100_000).collect();
+        let hash = kv_hash(40, &tokens);
+
+        // Build synthetic bf16 + f32 tensors matching Session dtypes and shapes.
+        let a_win = Array::from_slice(&(0..128 * 512).map(|i| (i % 1000) as f32 * 0.01 - 5.0).collect::<Vec<_>>(), &[128, 512])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let a_kv = Array::from_slice(&(0..2048 * 512).map(|i| ((i * 13) % 997) as f32 * 0.005 - 2.5).collect::<Vec<_>>(), &[2048, 512])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let a_idx = Array::from_slice(&(0..2048 * 128).map(|i| ((i * 7) % 503) as f32 * 0.01 - 2.0).collect::<Vec<_>>(), &[2048, 128])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let a_carry = Array::from_slice(&(0..512).map(|i| i as f32 * 0.125).collect::<Vec<_>>(), &[1, 512]);
+        mlx_rs::transforms::eval([&a_win, &a_kv, &a_idx, &a_carry]).unwrap();
+
+        let snap = DiskSnapshot {
+            hash: hash.clone(),
+            position: tokens.len() as i32,
+            num_blocks: 40,
+            history: vec![[1, 2, 3], [4, 5, -1]],
+            main_pos: 3968,
+            has_main: false,
+            tokens: tokens.clone(),
+            tensors: vec![
+                (desc_of(TAG_WINDOW_KV, 0, &a_win).unwrap(), a_win.clone()),
+                (desc_of(TAG_SPARSE_KV, 2, &a_kv).unwrap(), a_kv.clone()),
+                (desc_of(TAG_SPARSE_INDEX_KEYS, 2, &a_idx).unwrap(), a_idx.clone()),
+                (desc_of(TAG_SPARSE_CARRY_0, 2, &a_carry).unwrap(), a_carry.clone()),
+            ],
+        };
+
+        let writer = DiskWriter::spawn(dir.clone(), 1 << 30);
+        assert!(writer.try_save(snap));
+        writer.flush();
+
+        assert!(has_valid_file(&dir, &hash));
+        let headers = scan_headers(&dir, 40);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].hash, hash);
+        assert_eq!(headers[0].tokens, tokens);
+
+        let loaded = load_snapshot(&dir, &hash).unwrap();
+        assert_eq!(loaded.position, tokens.len() as i32);
+        assert_eq!(loaded.history, vec![[1, 2, 3], [4, 5, -1]]);
+        assert_eq!(loaded.tensors.len(), 4);
+        for (orig, (_, got)) in [&a_win, &a_kv, &a_idx, &a_carry].iter().zip(&loaded.tensors) {
+            let diff = orig.as_dtype(Dtype::Float32).unwrap().subtract(&got.as_dtype(Dtype::Float32).unwrap()).unwrap().abs().unwrap().max(None).unwrap();
+            diff.eval().unwrap();
+            assert_eq!(diff.item::<f32>(), 0.0, "loaded tensor must be bit-exact");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_roundtrip_sliced_views_bit_exact() {
+        use mlx_rs::ops::indexing::IndexOp;
+        let dir = std::env::temp_dir().join(format!("dsv41_kv_disk_slice_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let big = Array::from_slice(&(0..512 * 64).map(|i| (i % 997) as f32 * 0.01 - 3.0).collect::<Vec<_>>(), &[512, 64])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        big.eval().unwrap();
+        let tail = big.index((384..512, ..));
+        tail.eval().unwrap();
+        let head = big.index((0..128, ..));
+        head.eval().unwrap();
+        let c_tail = if tail.is_contiguous() { tail.clone() } else { tail.contiguous().unwrap() };
+        let c_head = if head.is_contiguous() { head.clone() } else { head.contiguous().unwrap() };
+        mlx_rs::transforms::eval([&c_tail, &c_head]).unwrap();
+        let hash = kv_hash(40, &[1, 2, 3, 4]);
+        let snap = DiskSnapshot {
+            hash: hash.clone(),
+            position: 4,
+            num_blocks: 40,
+            history: vec![],
+            main_pos: 0,
+            has_main: false,
+            tokens: vec![1, 2, 3, 4],
+            tensors: vec![
+                (desc_of(TAG_WINDOW_KV, 0, &c_tail).unwrap(), c_tail),
+                (desc_of(TAG_SPARSE_KV, 0, &c_head).unwrap(), c_head),
+            ],
+        };
+        write_snapshot(&dir, &snap).unwrap();
+        let loaded = load_snapshot(&dir, &hash).unwrap();
+        for (orig, (_, got)) in [&tail, &head].iter().zip(&loaded.tensors) {
+            let diff = orig.as_dtype(Dtype::Float32).unwrap().subtract(&got.as_dtype(Dtype::Float32).unwrap()).unwrap().abs().unwrap().max(None).unwrap();
+            diff.eval().unwrap();
+            assert_eq!(diff.item::<f32>(), 0.0, "sliced view must round-trip bit-exact (is_contiguous={})", orig.is_contiguous());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

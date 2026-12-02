@@ -26,7 +26,22 @@ const MAX_EPT: i64 = 64;
 const ROUTE_EPT: i64 = 16;
 /// Blocks a thread holds in a whole-row launch: more when it makes the candidate blocks.
 const WHOLE_BPT_CAND: i64 = 16;
-const WHOLE_BPT_PICKS: i64 = 4;
+
+/// Runtime switch for whole-row top-k picks BPT (`topk_whole_bpt`, `DSV41_TOPK_WHOLE_BPT`, default 8, ABBA-verified e22).
+/// Raising from 4 to 8 keeps 65K-131K ratio-2 index layers single-launch instead of 2-launch chunk+merge.
+pub static TOPK_WHOLE_BPT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub fn whole_bpt_picks() -> i64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match TOPK_WHOLE_BPT.load(Relaxed) {
+        0 => {
+            let v = std::env::var("DSV41_TOPK_WHOLE_BPT").ok().and_then(|s| s.parse::<i32>().ok()).unwrap_or(8).clamp(4, 16);
+            TOPK_WHOLE_BPT.store(v, Relaxed);
+            v as i64
+        }
+        v => v.clamp(4, 16) as i64,
+    }
+}
 /// Blocks a chunk covers when it selects the KB best; the picks' route cuts a row in `MAX_CHUNKS` chunks at most.
 const CHUNK_BLOCKS_CAND: i64 = 16384;
 /// Chunks a row may have.
@@ -186,7 +201,7 @@ fn pick_plan(g: Geom, tg: i64, rows: i64, n: i64, gather: bool) -> Option<Plan> 
 
 /// The blocks a whole-row launch of `kbl` best blocks covers.
 fn whole_blocks(kbl: i64, tg: i64) -> i64 {
-    (if kbl >= 1024 { WHOLE_BPT_CAND } else { WHOLE_BPT_PICKS }) * tg
+    (if kbl >= 1024 { WHOLE_BPT_CAND } else { whole_bpt_picks() }) * tg
 }
 
 /// A row of up to `whole_blocks`: the `kbl` best blocks and the picks in one threadgroup.

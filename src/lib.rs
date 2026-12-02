@@ -21,6 +21,7 @@ pub mod hc;
 pub mod idx_score;
 pub mod in_proj;
 pub mod keyed;
+pub mod kv_disk;
 pub mod model;
 pub mod moe;
 pub mod moe_fused;

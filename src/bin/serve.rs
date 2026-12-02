@@ -411,6 +411,8 @@ struct Entry {
 
 struct Scheduler {
     entries: HashMap<u64, Entry>,
+    /// L2 NVMe disk index on rank 0: content hash -> full prefix tokens (rebuilt from `.kv` headers on startup).
+    disk_entries: HashMap<String, Vec<i32>>,
     next_entry: u64,
     clock: u64,
     /// The cache's budget in tokens summed over its entries.
@@ -427,6 +429,62 @@ impl Scheduler {
     /// The cache entry whose tokens are the longest prefix of `prompt[..stable]`.
     fn best(&self, prompt: &[i32], stable: usize) -> Option<(u64, usize)> {
         self.entries.iter().filter(|(_, e)| e.tokens.len() <= stable && prompt[..e.tokens.len()] == e.tokens[..]).max_by_key(|(_, e)| e.tokens.len()).map(|(&id, e)| (id, e.tokens.len()))
+    }
+
+    /// Longest matching prefix held on local NVMe (`kv_disk`).
+    fn best_disk(&self, prompt: &[i32], stable: usize) -> Option<(String, usize)> {
+        self.disk_entries
+            .iter()
+            .filter(|(_, toks)| toks.len() <= stable && prompt[..toks.len()] == toks[..])
+            .max_by_key(|(_, toks)| toks.len())
+            .map(|(h, toks)| (h.clone(), toks.len()))
+    }
+
+    /// Rebuilds rank 0's disk prefix index by reading only the small headers of `*.kv` files.
+    fn load_disk_index(&mut self, num_blocks: u32) {
+        let dir = deepseek_v41_mlx::kv_disk::disk_dir();
+        let headers = deepseek_v41_mlx::kv_disk::scan_headers(&dir, num_blocks);
+        let mut toks_sum = 0usize;
+        let mut bytes_sum = 0u64;
+        for h in headers {
+            toks_sum += h.tokens.len();
+            bytes_sum += h.file_bytes;
+            self.disk_entries.insert(h.hash, h.tokens);
+        }
+        if !self.disk_entries.is_empty() {
+            log(&format!(
+                "kv-disk index: {} entries ({} tokens, {:.2} GB on disk at {})",
+                self.disk_entries.len(),
+                toks_sum,
+                bytes_sum as f64 / 1e9,
+                dir.display()
+            ));
+        }
+    }
+
+    /// Evicts oldest RAM entries until total tokens <= `self.budget` (used when `cache_budget` shrinks at runtime).
+    fn trim_to_budget(&mut self) -> Vec<u64> {
+        let mut total: usize = self.entries.values().map(|e| e.tokens.len()).sum();
+        if total <= self.budget {
+            return Vec::new();
+        }
+        let prune = self.prune;
+        let mut order: Vec<(bool, u64, u64, usize)> = self
+            .entries
+            .iter()
+            .map(|(&id, e)| (if prune { !e.superseded } else { false }, e.used, id, e.tokens.len()))
+            .collect();
+        order.sort_unstable();
+        let mut out = Vec::new();
+        for (_, _, id, n) in order {
+            if total <= self.budget {
+                break;
+            }
+            total -= n;
+            self.entries.remove(&id);
+            out.push(id);
+        }
+        out
     }
 
     /// Room for a new entry of `incoming` tokens: the entries to drop (least recently used first — or superseded
@@ -560,6 +618,71 @@ fn plan_read(sch: &mut Scheduler, job: &Job) -> (usize, Option<u64>, usize) {
     (stable, from, start)
 }
 
+/// `plan_read` plus L2 local NVMe restore (`kv_disk=1`): if disk holds a meaningfully longer prefix than RAM
+/// (>256 extra tokens), restores it into RAM in lockstep across all ranks before admission.
+fn plan_read_with_disk(
+    eng: &mut Engine,
+    workers: &mut Workers,
+    group: Option<&Group>,
+    sch: &mut Scheduler,
+    job: &Job,
+) -> Result<(usize, Option<u64>, usize), Exception> {
+    let (stable, ram_from, ram_start) = plan_read(sch, job);
+    if job.one_call || !deepseek_v41_mlx::kv_disk::enabled() {
+        return Ok((stable, ram_from, ram_start));
+    }
+    let Some((hash, disk_len)) = sch.best_disk(&job.prompt, stable) else {
+        return Ok((stable, ram_from, ram_start));
+    };
+    if disk_len <= ram_start + 256 {
+        return Ok((stable, ram_from, ram_start));
+    }
+    let Some(evicted) = sch.make_room(disk_len, None) else {
+        return Ok((stable, ram_from, ram_start));
+    };
+    for e in evicted {
+        run(eng, workers, &Op::Evict { entry: e }, group)?;
+    }
+    let id = sch.next_entry;
+    sch.next_entry += 1;
+    let t0 = Instant::now();
+    let res = run(eng, workers, &Op::LoadDisk { entry: id, hash: hash.clone() }, group)?;
+    let loaded = res.first().map_or(false, |(ok, _)| *ok == 1);
+    if loaded {
+        sch.clock += 1;
+        sch.entries.insert(id, Entry { tokens: job.prompt[..disk_len].to_vec(), used: sch.clock, superseded: false });
+        log(&format!("kv-disk hit: restored {} tokens ({hash}) into entry {id} in {:.1} ms", disk_len, t0.elapsed().as_secs_f64() * 1e3));
+        Ok((stable, Some(id), disk_len))
+    } else {
+        sch.disk_entries.remove(&hash);
+        Ok((stable, ram_from, ram_start))
+    }
+}
+
+/// Asynchronously persists a newly kept RAM cache entry to local NVMe on all ranks when `kv_disk=1`.
+fn maybe_save_disk(eng: &mut Engine, workers: &mut Workers, sch: &mut Scheduler, keep: Option<u64>, stable: usize, prompt: &[i32]) -> Result<(), Exception> {
+    let Some(id) = keep else { return Ok(()) };
+    if !deepseek_v41_mlx::kv_disk::enabled() || stable < deepseek_v41_mlx::kv_disk::min_tokens() {
+        return Ok(());
+    }
+    let prefix = &prompt[..stable];
+    let prev_disk = sch.best_disk(prefix, stable).map_or(0, |(_, n)| n);
+    if prev_disk > 0 && stable < prev_disk + deepseek_v41_mlx::kv_disk::save_stride() {
+        return Ok(());
+    }
+    let hash = deepseek_v41_mlx::kv_disk::kv_hash(eng.num_blocks(), prefix);
+    if sch.disk_entries.contains_key(&hash) {
+        return Ok(());
+    }
+    workers
+        .send(&Op::SaveDisk { entry: id, hash: hash.clone() })
+        .map_err(|e| Exception::custom(format!("the control channel: {e}")))?;
+    if eng.save_disk_local(id, hash.clone(), prefix.to_vec())? {
+        sch.disk_entries.insert(hash, prefix.to_vec());
+    }
+    Ok(())
+}
+
 /// The tokens a waiting job has to read (its prompt beyond the best cache entry), found again only after the cache has
 /// changed: `next_entry` moves with every entry kept, and entries are dropped only to make room for one.
 fn need_of(sch: &Scheduler, j: &mut Job) -> usize {
@@ -660,7 +783,9 @@ fn admit_now(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, sch
     // ~97 ms admissions of window 45)
     let (st_part, sfx) = if keep.is_some() { (job.prompt[start..stable].to_vec(), job.prompt[stable..].to_vec()) } else { (Vec::new(), job.prompt[start..].to_vec()) };
     let op = Op::Admit { slot, from, stable: st_part, suffix: sfx, keep, sampling: job.sampling };
-    admitted(eng, workers, group, tokens, job, slot, &op, start, Instant::now(), "")
+    let req = admitted(eng, workers, group, tokens, job, slot, &op, start, Instant::now(), "")?;
+    maybe_save_disk(eng, workers, sch, keep, stable, &req.job.prompt)?;
+    Ok(req)
 }
 
 /// The next part (one call) of a long read.
@@ -726,13 +851,16 @@ fn finish_read(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, s
     sch.clock += 1;
     let keep = keep_entry(eng, workers, group, sch, &job, from, start, stable)?;
     let op = Op::Admit { slot, from: None, stable: Vec::new(), suffix: job.prompt[stable..].to_vec(), keep, sampling: job.sampling };
-    admitted(eng, workers, group, tokens, job, slot, &op, start, t0, &format!("in {} parts ", widths.len()))
+    let req = admitted(eng, workers, group, tokens, job, slot, &op, start, t0, &format!("in {} parts ", widths.len()))?;
+    maybe_save_disk(eng, workers, sch, keep, stable, &req.job.prompt)?;
+    Ok(req)
 }
 
 fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, tokens: &Tokens, group: Option<&Group>) -> Result<(), Exception> {
     let n_slots = eng.slots();
     let mut sch = Scheduler {
         entries: HashMap::new(),
+        disk_entries: HashMap::new(),
         next_entry: 1,
         clock: 0,
         // a cache entry costs ~3.7 KB a token on each rank (measured 2026-11-29: 213 MB for 57K tokens, 409 MB for
@@ -745,6 +873,9 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
         max_entries: std::env::var("DSV41_CACHE_ENTRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(384),
         prune: std::env::var("DSV41_CACHE_PRUNE").map(|v| v != "0").unwrap_or(true),
     };
+    if deepseek_v41_mlx::kv_disk::enabled() {
+        sch.load_disk_index(eng.num_blocks());
+    }
     // one admission between steps while streams decode (window 55's burst: the longest stall of the decoding streams
     // 2,155 -> 695 ms, first tokens and throughput unchanged); `DSV41_ADMIT_PER_STEP=0` admits all that fit
     let mut admit_cap: usize = std::env::var("DSV41_ADMIT_PER_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
@@ -825,6 +956,19 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
                 copy_v2 = value != 0;
             } else if name == "cache_prune" {
                 sch.prune = value != 0;
+            } else if name == "cache_budget" {
+                sch.budget = value.max(0) as usize;
+                for e in sch.trim_to_budget() {
+                    run(eng, workers, &Op::Evict { entry: e }, group)?;
+                }
+            } else if name == "kv_disk" {
+                if let Err(e) = run(eng, workers, &Op::Set { name: name.clone(), value }, group) {
+                    let _ = j.events.send(Event::Failed(e.to_string()));
+                    return Err(e);
+                }
+                if value != 0 {
+                    sch.load_disk_index(eng.num_blocks());
+                }
             } else if name == "short_first" {
                 short_first = value != 0;
             } else if name == "short_max" {
@@ -849,7 +993,7 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
                 let mut i = 0usize;
                 while (read_share_pct == 0 || rd.next < rd.widths.len()) && n < bmax && i < waiting.len() {
                     let Some(slot) = (0..n_slots as i32).find(|k| !live.iter().any(|r| r.slot == *k) && *k != rd.slot) else { break };
-                    let (stable, from, start) = plan_read(&mut sch, &waiting[i]);
+                    let (stable, from, start) = plan_read_with_disk(eng, workers, group, &mut sch, &waiting[i])?;
                     if waiting[i].prompt.len() - start > btail {
                         i += 1;
                         continue;
@@ -887,7 +1031,7 @@ fn scheduler(eng: &mut Engine, workers: &mut Workers, jobs: Receiver<Job>, token
                 }
                 admitted += 1;
                 let slot = (0..n_slots as i32).find(|k| !live.iter().any(|r| r.slot == *k)).expect("a free slot");
-                let (stable, from, start) = plan_read(&mut sch, &job);
+                let (stable, from, start) = plan_read_with_disk(eng, workers, group, &mut sch, &job)?;
                 if boundary && !job.one_call && stable > start && stable - start > long_read {
                     // a long read: its stable part in parts, the first one now (it copies the cache entry it starts
                     // from before anything else can evict it)
@@ -1190,6 +1334,8 @@ fn is_known_switch(name: &str) -> bool {
         "k4_max_rows", "no_kv16", "pend_trim", "ratio_fused", "markov_fused",
         "wq_b_nax", "in_proj_nax", "ced_extra",
         "skip_stable_logits", "group_len_4", "copy_v2", "cache_prune",
+        "kv_disk", "kv_disk_flush", "kv_disk_nocache_read", "cache_budget",
+        "wo_b_nax", "moe_no_post", "moe_dedup", "topk_whole_bpt",
     ].contains(&name)
 }
 
@@ -1481,7 +1627,7 @@ mod tests {
         for &(id, n, used) in entries {
             e.insert(id, Entry { tokens: vec![0; n], used, superseded: false });
         }
-        Scheduler { entries: e, next_entry: 100, clock: 10, budget, max_entries, prune: false }
+        Scheduler { entries: e, disk_entries: HashMap::new(), next_entry: 100, clock: 10, budget, max_entries, prune: false }
     }
 
     fn total(s: &Scheduler) -> usize {
@@ -1697,6 +1843,8 @@ mod tests {
             "k4_max_rows", "no_kv16", "pend_trim", "ratio_fused", "markov_fused",
             "wq_b_nax", "in_proj_nax", "ced_extra",
             "skip_stable_logits", "group_len_4", "copy_v2", "cache_prune",
+            "kv_disk", "kv_disk_flush", "kv_disk_nocache_read", "cache_budget",
+            "wo_b_nax", "moe_no_post", "moe_dedup", "topk_whole_bpt",
         ] {
             assert!(super::is_known_switch(name), "{name} missing from /x/set allowlist");
         }
@@ -1705,7 +1853,8 @@ mod tests {
             "wo_a_nax16", "draft_wo_a_tile", "head_nax", "gate_rows", "dec_few_splits",
             "k4_max_rows", "no_kv16", "pend_trim", "ratio_fused", "markov_fused",
             "wq_b_nax", "in_proj_nax", "ced_extra",
-            "skip_stable_logits", "group_len_4",
+            "skip_stable_logits", "group_len_4", "kv_disk", "kv_disk_nocache_read",
+            "wo_b_nax", "moe_no_post", "moe_dedup", "topk_whole_bpt",
         ] {
             assert!(deepseek_v41_mlx::serve::set_switch(name, 0), "{name} missing from serve::set_switch");
         }

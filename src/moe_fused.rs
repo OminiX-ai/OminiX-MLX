@@ -29,31 +29,71 @@ const QUANT_HEADER: &str = include_str!("kernels/fp8_header.metal");
 /// row count as a template argument and serve more in one launch, which `dsv41-overlap-lab --one-launch` times against tiles.
 pub const MAX_ROWS: i32 = 32;
 
-/// Multi-row router gate kernel (`gate_rows` switch, `DSV41_GATE_ROWS=0|1|2`, default 0):
-/// 0 = `gate.metal` (1 pass per row), 1 = `head_rows.metal` (1 pass over `gate_w` for up to 10 rows, bit-exact),
-/// 2 = `head_rows_nax.metal` (single-pass NAX for 2..=16 rows, `NSG = 1`).
-pub static GATE_ROWS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+/// Multi-row router gate kernel (`gate_rows` switch, `DSV41_GATE_ROWS=0|1|2|3`, default 3, ABBA-verified e22):
+/// 0 = `gate.metal` (1 pass per row), 1 = `head_rows.metal` (up to 10 rows),
+/// 2 = `head_rows_nax.metal` (NSG=1), 3 = Split-K NAX `gate_nax_sk.metal` (96 TGs trunk / 64 TGs DSpark, reduced in route).
+pub static GATE_ROWS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(4);
 
 pub fn gate_rows_mode() -> u8 {
     use std::sync::atomic::Ordering::Relaxed;
     match GATE_ROWS.load(Relaxed) {
-        v @ 0..=2 => v,
+        v @ 0..=3 => v,
         _ => {
-            let v = std::env::var("DSV41_GATE_ROWS").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(2);
+            let v = std::env::var("DSV41_GATE_ROWS").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(3).min(3);
             GATE_ROWS.store(v, Relaxed);
             v
         }
     }
 }
 
+/// Skip dummy zero-residual allocation and post-expand reads in TP4 `FusedMoe::forward` (`moe_no_post` switch,
+/// `DSV41_MOE_NO_POST=1`, default 0).
+pub static MOE_NO_POST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn moe_no_post() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match MOE_NO_POST.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_MOE_NO_POST").map(|v| v != "0").unwrap_or(false);
+            MOE_NO_POST.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
+/// GPU expert-deduplicated `dec_moe_fp4_up` (`moe_dedup` switch, `DSV41_MOE_DEDUP=1`, default 0):
+/// groups duplicate routed expert picks across rows into <=4-row buckets on GPU, reading & unpacking each active
+/// expert's MXFP4 weights once per bucket (100% bit-exact).
+pub static MOE_DEDUP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn moe_dedup() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match MOE_DEDUP.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_MOE_DEDUP").map(|v| v != "0").unwrap_or(false);
+            MOE_DEDUP.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
 pub struct FusedMoe {
     up: MetalKernel,
+    up_dedup: MetalKernel,
+    route_dedup: MetalKernel,
     down: MetalKernel,
     gate: MetalKernel,
     gate_multi: MetalKernel,
     gate_nax: MetalKernel,
+    gate_nax_sk: MetalKernel,
     route: MetalKernel,
     quant: MetalKernel,
+    /// 1-element dummy bf16 buffer passed as `res` when `DO_POST == false`.
+    dummy_bf16: Array,
     /// The router weight as shipped, [experts, dim] bf16, its selection bias [1, experts] and the routed scale.
     gate_w: Array,
     gate_bias: Array,
@@ -101,6 +141,20 @@ impl FusedMoe {
         let text = |var: &str, builtin: &str| -> String { std::env::var(var).ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| builtin.to_string()) };
         let (up_source, down_source, header) = (text("DSV41_UP_SOURCE", UP_SOURCE), text("DSV41_DOWN_SOURCE", DOWN_SOURCE), text("DSV41_MOE_HEADER", UP_HEADER));
         let up = MetalKernel::new("dsv41_dec_moe_fp4_up", &["x", "w", "scales", "sw", "sscales", "inds", "wts", "lim"], &["out"], &up_source, &header)?;
+        let up_dedup = MetalKernel::new(
+            "dsv41_dec_moe_fp4_up_dedup",
+            &["x", "w", "scales", "sw", "sscales", "uniq_exp", "uniq_len", "uniq_slots", "uniq_cnt", "wts", "lim"],
+            &["out"],
+            include_str!("kernels/dec_moe_fp4_up_dedup.metal"),
+            &header,
+        )?;
+        let route_dedup = MetalKernel::new(
+            "dsv41_route_dedup",
+            &["inds"],
+            &["uniq_exp", "uniq_len", "uniq_slots", "uniq_cnt"],
+            include_str!("kernels/route_dedup.metal"),
+            "",
+        )?;
         let down = MetalKernel::new(
             "dsv41_dec_moe_fp4_down",
             &["x", "w", "scales", "sw", "sscales", "inds", "res", "post", "comb"],
@@ -111,6 +165,13 @@ impl FusedMoe {
         let gate = MetalKernel::new("dsv41_gate", &["x", "w"], &["logits"], GATE_SOURCE, "")?;
         let gate_multi = MetalKernel::new("dsv41_head_rows", &["x", "w"], &["logits"], include_str!("kernels/head_rows.metal"), "")?;
         let gate_nax = crate::ends::head_nax_kernel()?;
+        let gate_nax_sk = MetalKernel::new(
+            "dsv41_gate_nax_sk",
+            &["x", "w"],
+            &["logits"],
+            include_str!("kernels/gate_nax_sk.metal"),
+            include_str!("kernels/mpp_tensor_ops.metal"),
+        )?;
         // DSV41_ROUTE_SOURCE=<file>: another body for the route kernel with the same inputs (the lab's variants).
         let route_source = match std::env::var("DSV41_ROUTE_SOURCE") {
             Ok(path) => std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("DSV41_ROUTE_SOURCE={path}: {e}")),
@@ -121,12 +182,16 @@ impl FusedMoe {
         let experts = layer.gate_wt.shape()[1];
         Ok(Self {
             up,
+            up_dedup,
+            route_dedup,
             down,
             gate,
             gate_multi,
             gate_nax,
+            gate_nax_sk,
             route,
             quant,
+            dummy_bf16: own(Array::zeros::<f32>(&[1])?.as_dtype(Dtype::Bfloat16)?)?,
             gate_w: own(layer.gate_wt.t().as_dtype(Dtype::Bfloat16)?)?,
             gate_bias: own(layer.gate_bias.reshape(&[1, experts])?.as_dtype(Dtype::Float32)?)?,
             route_scale: Array::from_slice(&[layer.route_scale], &[1]),
@@ -152,6 +217,27 @@ impl FusedMoe {
     /// normalised and scaled). The logits are summed in another order than MLX's matmul, so a weight can differ in
     /// its last bits and a near tie can pick the other expert.
     pub fn route(&self, x: &Array, k: i32) -> Result<(Array, Array), Exception> {
+        let rows = x.shape()[0];
+        let experts = self.gate_w.shape()[0];
+        let dim = self.gate_w.shape()[1];
+        if gate_rows_mode() == 3 && (2..=16).contains(&rows) && x.dtype() == Dtype::Bfloat16 && experts % 32 == 0 && dim % 64 == 0 {
+            let nch = dim / 64;
+            let sk = if experts <= 128 && nch % 16 == 0 { 16 } else if nch % 8 == 0 { 8 } else if nch % 4 == 0 { 4 } else { 1 };
+            let tiles = experts / 32;
+            let x_c = x.contiguous()?;
+            let parts = self.gate_nax_sk.apply(
+                &[&x_c, &self.gate_w],
+                &Launch {
+                    outputs: &[(&[sk * rows, experts], Dtype::Float32)],
+                    grid: [tiles * 32, sk, 1],
+                    threadgroup: [32, 1, 1],
+                    ints: &[("SK", sk)],
+                    dtypes: &[],
+                    bools: &[],
+                },
+            )?;
+            return self.route_from_sk(&parts[0], k, sk);
+        }
         let logits = self.gate_logits(x)?;
         self.route_from(&logits, k)
     }
@@ -217,7 +303,11 @@ impl FusedMoe {
 
     /// The router's second launch alone: the `k` best experts of each row of `logits` and their weights.
     pub fn route_from(&self, logits: &Array, k: i32) -> Result<(Array, Array), Exception> {
-        let (rows, experts) = (logits.shape()[0], logits.shape()[1]);
+        self.route_from_sk(logits, k, 1)
+    }
+
+    fn route_from_sk(&self, logits: &Array, k: i32, sk: i32) -> Result<(Array, Array), Exception> {
+        let (rows, experts) = (logits.shape()[0] / sk, logits.shape()[1]);
         let tg = (experts + 31) / 32 * 32;
         let mut out = self.route.apply(
             &[logits, &self.gate_bias, &self.route_scale],
@@ -225,7 +315,7 @@ impl FusedMoe {
                 outputs: &[(&[rows, k], Dtype::Uint32), (&[rows, k], Dtype::Float32)],
                 grid: [tg, rows, 1],
                 threadgroup: [tg, 1, 1],
-                ints: &[("K", k)],
+                ints: &[("K", k), ("SK", sk)],
                 dtypes: &[],
                 bools: &[("NORM", true)],
             },
@@ -252,8 +342,12 @@ impl FusedMoe {
     /// The layer output for rows `x` ([rows, dim], bf16), rows <= [`MAX_ROWS`]: [rows, dim], bf16.
     pub fn forward(&self, layer: &MoeLayer, x: &Array) -> Result<Array, Exception> {
         let rows = x.shape()[0];
+        if moe_no_post() {
+            let y = self.launch(layer, x, &self.dummy_bf16, &self.post, &self.comb, 1, false)?;
+            return y.reshape(&[rows, self.dim]);
+        }
         let res = Array::zeros::<f32>(&[rows, 1, self.dim])?.as_dtype(Dtype::Bfloat16)?;
-        let y = self.launch(layer, x, &res, &self.post.index_rows(rows)?, &self.comb.index_rows(rows)?, 1)?;
+        let y = self.launch(layer, x, &res, &self.post.index_rows(rows)?, &self.comb.index_rows(rows)?, 1, true)?;
         y.reshape(&[rows, self.dim])
     }
 
@@ -261,10 +355,11 @@ impl FusedMoe {
     /// bf16, `post` [rows, n] and `comb` [rows, n, n] float32; returns the new stream [rows, n, dim].
     pub fn forward_post(&self, layer: &MoeLayer, x: &Array, residual: &Array, post: &Array, comb: &Array) -> Result<Array, Exception> {
         let copies = residual.shape()[1];
-        self.launch(layer, x, residual, post, comb, copies)
+        self.launch(layer, x, residual, post, comb, copies, true)
     }
 
-    fn launch(&self, layer: &MoeLayer, x: &Array, res: &Array, post: &Array, comb: &Array, copies: i32) -> Result<Array, Exception> {
+    #[allow(clippy::too_many_arguments)]
+    fn launch(&self, layer: &MoeLayer, x: &Array, res: &Array, post: &Array, comb: &Array, copies: i32, do_post: bool) -> Result<Array, Exception> {
         let rows = x.shape()[0];
         let k = layer.top_k;
         if rows < 1 || rows > MAX_ROWS || x.shape()[1] != self.dim || x.dtype() != Dtype::Bfloat16 || res.dtype() != Dtype::Bfloat16 {
@@ -281,7 +376,7 @@ impl FusedMoe {
             self.route(x, k)?
         };
         crate::moe::dump_routes(layer as *const MoeLayer as u64, &idx, k)?;
-        self.launch_routed(layer, x, &idx, &wts, res, post, comb, copies)
+        self.launch_routed(layer, x, &idx, &wts, res, post, comb, copies, do_post)
     }
 
     /// The layer output for rows that are routed already (`idx` [rows, k] uint32, `wts` [rows, k] float32): the up
@@ -289,13 +384,17 @@ impl FusedMoe {
     /// once and tiles only these two launches). [rows, dim], bf16.
     pub fn forward_routed(&self, layer: &MoeLayer, x: &Array, idx: &Array, wts: &Array) -> Result<Array, Exception> {
         let rows = x.shape()[0];
+        if moe_no_post() {
+            let y = self.launch_routed(layer, x, idx, wts, &self.dummy_bf16, &self.post, &self.comb, 1, false)?;
+            return y.reshape(&[rows, self.dim]);
+        }
         let res = Array::zeros::<f32>(&[rows, 1, self.dim])?.as_dtype(Dtype::Bfloat16)?;
-        let y = self.launch_routed(layer, x, idx, wts, &res, &self.post.index_rows(rows)?, &self.comb.index_rows(rows)?, 1)?;
+        let y = self.launch_routed(layer, x, idx, wts, &res, &self.post.index_rows(rows)?, &self.comb.index_rows(rows)?, 1, true)?;
         y.reshape(&[rows, self.dim])
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn launch_routed(&self, layer: &MoeLayer, x: &Array, idx: &Array, wts: &Array, res: &Array, post: &Array, comb: &Array, copies: i32) -> Result<Array, Exception> {
+    fn launch_routed(&self, layer: &MoeLayer, x: &Array, idx: &Array, wts: &Array, res: &Array, post: &Array, comb: &Array, copies: i32, do_post: bool) -> Result<Array, Exception> {
         let rows = x.shape()[0];
         let k = layer.top_k;
         if rows < 1 || rows > MAX_ROWS || idx.shape() != [rows, k] || wts.shape() != [rows, k] {
@@ -313,17 +412,48 @@ impl FusedMoe {
         static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let one = if *ONE.get_or_init(|| std::env::var("DSV41_UP_ONE_EXPERT").is_ok()) { Some(Array::zeros::<u32>(idx.shape())?) } else { None };
         let idx_up = one.as_ref().unwrap_or(idx);
-        let act = self.up.apply(
-            &[&xq, &self.gu.0, &self.gu.1, &self.shared_gu.0, &self.shared_gu.1, idx_up, wts, &self.lim],
-            &Launch {
-                outputs: &[(&[rows, k + 1, self.n], Dtype::Bfloat16)],
-                grid: [32 * self.n * (k * rows + 1), 1, 1],
-                threadgroup: [64, 1, 1],
-                ints: &[("R", rows), ("K", self.dim), ("N", self.n), ("TOPK", k)],
-                dtypes: &[("T", Dtype::Bfloat16)],
-                bools: &[],
-            },
-        )?;
+        let act = if moe_dedup() && rows >= 2 && rows <= 16 && k <= 16 {
+            let total = rows * k;
+            let dd = self.route_dedup.apply(
+                &[idx_up],
+                &Launch {
+                    outputs: &[
+                        (&[total], Dtype::Uint32),
+                        (&[total], Dtype::Uint32),
+                        (&[total, 4], Dtype::Uint32),
+                        (&[1], Dtype::Uint32),
+                    ],
+                    grid: [32, 1, 1],
+                    threadgroup: [32, 1, 1],
+                    ints: &[("R", rows), ("TOPK", k)],
+                    dtypes: &[],
+                    bools: &[],
+                },
+            )?;
+            self.up_dedup.apply(
+                &[&xq, &self.gu.0, &self.gu.1, &self.shared_gu.0, &self.shared_gu.1, &dd[0], &dd[1], &dd[2], &dd[3], wts, &self.lim],
+                &Launch {
+                    outputs: &[(&[rows, k + 1, self.n], Dtype::Bfloat16)],
+                    grid: [32 * self.n * (k * rows + 1), 1, 1],
+                    threadgroup: [64, 1, 1],
+                    ints: &[("R", rows), ("K", self.dim), ("N", self.n), ("TOPK", k)],
+                    dtypes: &[("T", Dtype::Bfloat16)],
+                    bools: &[],
+                },
+            )?
+        } else {
+            self.up.apply(
+                &[&xq, &self.gu.0, &self.gu.1, &self.shared_gu.0, &self.shared_gu.1, idx_up, wts, &self.lim],
+                &Launch {
+                    outputs: &[(&[rows, k + 1, self.n], Dtype::Bfloat16)],
+                    grid: [32 * self.n * (k * rows + 1), 1, 1],
+                    threadgroup: [64, 1, 1],
+                    ints: &[("R", rows), ("K", self.dim), ("N", self.n), ("TOPK", k)],
+                    dtypes: &[("T", Dtype::Bfloat16)],
+                    bools: &[],
+                },
+            )?
+        };
         // The reference rounds the activation to FP8 in front of the down projection.
         let actq = if self.skip_quant {
             act[0].clone()
@@ -341,15 +471,17 @@ impl FusedMoe {
             return Err(Exception::custom("fused MoE: the down launch does not tile this width"));
         }
         let tg = 32 * (k + 2);
+        let post_f32 = if do_post { post.as_dtype(Dtype::Float32)? } else { self.post.clone() };
+        let comb_f32 = if do_post { comb.as_dtype(Dtype::Float32)? } else { self.comb.clone() };
         let y = self.down.apply(
-            &[&actq, &w2.weight, &w2.scales, &s2.weight, &s2.scales, idx, res, &post.as_dtype(Dtype::Float32)?, &comb.as_dtype(Dtype::Float32)?],
+            &[&actq, &w2.weight, &w2.scales, &s2.weight, &s2.scales, idx, res, &post_f32, &comb_f32],
             &Launch {
                 outputs: &[(&[rows, copies, self.dim], Dtype::Bfloat16)],
                 grid: [self.dim / (2 * nc) * rows * tg, 1, 1],
                 threadgroup: [tg, 1, 1],
                 ints: &[("K", self.n), ("N", self.dim), ("TOPK", k), ("HC", copies), ("NC", nc), ("R", rows)],
                 dtypes: &[("T", Dtype::Bfloat16)],
-                bools: &[],
+                bools: &[("DO_POST", do_post)],
             },
         )?;
         Ok(y[0].clone())
@@ -364,5 +496,111 @@ impl Rows for Array {
     fn index_rows(&self, rows: i32) -> Result<Array, Exception> {
         use mlx_rs::ops::indexing::IndexOp;
         Ok(self.index(..rows))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::moe::{MoeLayer, Packed};
+
+    #[test]
+    fn gate_sk_and_moe_dedup_and_no_post_match_baseline() {
+        let (experts, dim, n, top_k) = (64i32, 1024i32, 64i32, 6i32);
+        let mut s = 0xBEEF_CAFE_1357_2468u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let make_fp4 = |shape_w: &[i32], shape_s: &[i32], next: &mut dyn FnMut() -> u64| -> Packed {
+            let nw: usize = shape_w.iter().map(|&d| d as usize).product();
+            let ns: usize = shape_s.iter().map(|&d| d as usize).product();
+            let w: Vec<u32> = (0..nw).map(|_| next() as u32).collect();
+            let sc: Vec<u8> = (0..ns).map(|_| 124 + (next() % 5) as u8).collect();
+            Packed { weight: Array::from_slice(&w, shape_w), scales: Array::from_slice(&sc, shape_s), group_size: 32, bits: 4, mode: "mxfp4".into() }
+        };
+        let make_fp8 = |shape_w: &[i32], shape_s: &[i32], next: &mut dyn FnMut() -> u64| -> Packed {
+            let nw: usize = shape_w.iter().map(|&d| d as usize).product();
+            let ns: usize = shape_s.iter().map(|&d| d as usize).product();
+            let mut w = Vec::with_capacity(nw);
+            for _ in 0..nw {
+                let mut word = 0u32;
+                for b in 0..4 {
+                    let sign = ((next() & 1) as u32) << 7;
+                    let exp = (5 + (next() % 5) as u32) << 3;
+                    let man = (next() & 7) as u32;
+                    word |= (sign | exp | man) << (8 * b);
+                }
+                w.push(word);
+            }
+            let sc: Vec<u8> = (0..ns).map(|_| 124 + (next() % 5) as u8).collect();
+            Packed { weight: Array::from_slice(&w, shape_w), scales: Array::from_slice(&sc, shape_s), group_size: 32, bits: 8, mode: "mxfp8".into() }
+        };
+        let gw_v: Vec<f32> = (0..(dim * experts) as usize).map(|_| ((next() % 2001) as f32 / 1000.0) - 1.0).collect();
+        let gb_v: Vec<f32> = (0..experts as usize).map(|_| ((next() % 401) as f32 / 1000.0) - 0.2).collect();
+        let layer = MoeLayer {
+            gate_wt: Array::from_slice(&gw_v, &[dim, experts]).as_dtype(Dtype::Bfloat16).unwrap(),
+            gate_bias: Array::from_slice(&gb_v, &[experts]),
+            routed: [
+                make_fp4(&[experts, n, dim / 8], &[experts, n, dim / 32], &mut next),
+                make_fp4(&[experts, n, dim / 8], &[experts, n, dim / 32], &mut next),
+                make_fp4(&[experts, dim, n / 8], &[experts, dim, n / 32], &mut next),
+            ],
+            shared: [
+                make_fp8(&[n, dim / 4], &[n, dim / 32], &mut next),
+                make_fp8(&[n, dim / 4], &[n, dim / 32], &mut next),
+                make_fp8(&[dim, n / 4], &[dim, n / 32], &mut next),
+            ],
+            top_k,
+            route_scale: 1.0,
+            swiglu_limit: 7.0,
+        };
+        let mut fm = FusedMoe::new(&layer).unwrap();
+        fm.skip_quant = true;
+
+        for rows in [4i32, 12, 16] {
+            let xv: Vec<f32> = (0..(rows * dim) as usize).map(|_| ((next() % 2001) as f32 / 1000.0) - 1.0).collect();
+            let x = Array::from_slice(&xv, &[rows, dim]).as_dtype(Dtype::Bfloat16).unwrap();
+
+            // 1. Test Split-K NAX gate (gate_rows=3) vs stock gate (gate_rows=0)
+            GATE_ROWS.store(0, std::sync::atomic::Ordering::Relaxed);
+            let (i0, w0) = fm.route(&x, top_k).unwrap();
+            GATE_ROWS.store(3, std::sync::atomic::Ordering::Relaxed);
+            let (i3, w3) = fm.route(&x, top_k).unwrap();
+            GATE_ROWS.store(0, std::sync::atomic::Ordering::Relaxed);
+            mlx_rs::transforms::eval([&i0, &w0, &i3, &w3]).unwrap();
+            assert_eq!(i0.as_slice::<u32>(), i3.as_slice::<u32>(), "gate_rows=3 idx mismatch at R={rows}");
+            let wd = w0.subtract(&w3).unwrap().abs().unwrap().max(None).unwrap();
+            wd.eval().unwrap();
+            assert!(wd.item::<f32>() < 1e-4, "gate_rows=3 wts diff {} at R={rows}", wd.item::<f32>());
+
+            // 2. Test moe_dedup=1 + moe_no_post=1 with heavy expert overlap (>4 rows sharing expert 3!)
+            let mut ids = Vec::with_capacity((rows * top_k) as usize);
+            let mut wts = Vec::with_capacity((rows * top_k) as usize);
+            for r in 0..rows {
+                // Force heavy sharing (expert 3 on every row -> tests >4-row multi-bucket split!)
+                ids.extend_from_slice(&[3u32, (r % 3) as u32, (5 + (r % 2)) as u32, (10 + r) as u32, 20, 21]);
+                wts.extend_from_slice(&[0.25f32, 0.2, 0.15, 0.15, 0.15, 0.1]);
+            }
+            let idx_a = Array::from_slice(&ids, &[rows, top_k]);
+            let wts_a = Array::from_slice(&wts, &[rows, top_k]);
+
+            MOE_DEDUP.store(0, std::sync::atomic::Ordering::Relaxed);
+            MOE_NO_POST.store(0, std::sync::atomic::Ordering::Relaxed);
+            let y_ref = fm.forward_routed(&layer, &x, &idx_a, &wts_a).unwrap();
+
+            MOE_DEDUP.store(1, std::sync::atomic::Ordering::Relaxed);
+            MOE_NO_POST.store(1, std::sync::atomic::Ordering::Relaxed);
+            let y_new = fm.forward_routed(&layer, &x, &idx_a, &wts_a).unwrap();
+            MOE_DEDUP.store(0, std::sync::atomic::Ordering::Relaxed);
+            MOE_NO_POST.store(0, std::sync::atomic::Ordering::Relaxed);
+
+            mlx_rs::transforms::eval([&y_ref, &y_new]).unwrap();
+            let diff = y_ref.as_dtype(Dtype::Float32).unwrap().subtract(&y_new.as_dtype(Dtype::Float32).unwrap()).unwrap().abs().unwrap().max(None).unwrap();
+            diff.eval().unwrap();
+            assert_eq!(diff.item::<f32>(), 0.0, "moe_dedup + moe_no_post must be bit-exact at R={rows}");
+        }
     }
 }

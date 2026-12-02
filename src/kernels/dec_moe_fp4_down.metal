@@ -36,7 +36,11 @@ for (uint i = sgi * 32 + lane; i < uint(2 * NC * HC); i += 32 * (TOPK + 2)) {
   float s = 0.0f;
   for (int j = 0; j <= TOPK; ++j) s += part[cc * (TOPK + 1) + j];
   const float y = float(T(s));
-  float a = 0.0f;
-  for (int j = 0; j < HC; ++j) a = metal::fma(comb[(r * HC + j) * HC + h], float(res[(r * HC + j) * N + d]), a);
-  out[(r * HC + h) * N + d] = T(metal::fma(post[r * HC + h], y, a));
+  if constexpr (DO_POST) {
+    float a = 0.0f;
+    for (int j = 0; j < HC; ++j) a = metal::fma(comb[(r * HC + j) * HC + h], float(res[(r * HC + j) * N + d]), a);
+    out[(r * HC + h) * N + d] = T(metal::fma(post[r * HC + h], y, a));
+  } else {
+    out[r * N + d] = T(y);
+  }
 }

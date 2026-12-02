@@ -59,6 +59,10 @@ pub enum Op {
     Free { slot: i32 },
     /// Cache entry `entry` is dropped.
     Evict { entry: u64 },
+    /// Persist RAM cache entry `entry` asynchronously to local NVMe under content hash `hash`.
+    SaveDisk { entry: u64, hash: String },
+    /// Load local NVMe snapshot `hash` into RAM cache slot `entry` iff every rank holds the valid file.
+    LoadDisk { entry: u64, hash: String },
     /// The shapes a server meets compiled before it serves (prompt widths with and without row groups, the drafter's
     /// verify widths, batched steps of every width).
     Warm,
@@ -89,6 +93,8 @@ impl Op {
             }
             Op::Free { slot } => json!({"op": "free", "slot": slot}),
             Op::Evict { entry } => json!({"op": "evict", "entry": entry}),
+            Op::SaveDisk { entry, hash } => json!({"op": "save_disk", "entry": entry, "hash": hash}),
+            Op::LoadDisk { entry, hash } => json!({"op": "load_disk", "entry": entry, "hash": hash}),
             Op::Warm => json!({"op": "warm"}),
             Op::Set { name, value } => json!({"op": "set", "name": name, "value": value}),
             Op::Quit => json!({"op": "quit"}),
@@ -145,6 +151,14 @@ impl Op {
             }
             "free" => Op::Free { slot: int("slot")? },
             "evict" => Op::Evict { entry: v["entry"].as_u64().ok_or("entry")? },
+            "save_disk" => Op::SaveDisk {
+                entry: v["entry"].as_u64().ok_or("entry")?,
+                hash: v["hash"].as_str().ok_or("hash")?.to_string(),
+            },
+            "load_disk" => Op::LoadDisk {
+                entry: v["entry"].as_u64().ok_or("entry")?,
+                hash: v["hash"].as_str().ok_or("hash")?.to_string(),
+            },
             "warm" => Op::Warm,
             "set" => Op::Set { name: v["name"].as_str().ok_or("name")?.to_string(), value: v["value"].as_i64().ok_or("value")? },
             "quit" => Op::Quit,
@@ -187,6 +201,8 @@ pub struct Engine<'m> {
     pub gpol: RoundPolicy,
     /// Verified draft counts per slot from the most recent `GroupCopyStep` / group round (for accurate copy stats).
     pub last_verified: Vec<usize>,
+    /// Lazy background L2 NVMe KV writer (`kv_disk.rs`).
+    disk_writer: Option<crate::kv_disk::DiskWriter>,
 }
 
 /// Whether several sessions decoding together take DSpark group rounds (`RankModel::dspark_group_round`: one stage
@@ -251,7 +267,12 @@ pub fn set_switch(name: &str, value: i64) -> bool {
         "wo_a_nax16" => crate::wo_a::NAX16.store((value != 0) as u8, Relaxed),
         "draft_wo_a_tile" => crate::attn::DRAFT_WO_A_TILE.store((value != 0) as u8, Relaxed),
         "head_nax" => crate::ends::HEAD_NAX.store(value.clamp(0, 3) as u8, Relaxed),
-        "gate_rows" => crate::moe_fused::GATE_ROWS.store(value.clamp(0, 2) as u8, Relaxed),
+        "gate_rows" => crate::moe_fused::GATE_ROWS.store(value.clamp(0, 3) as u8, Relaxed),
+        "wo_b_nax" => crate::moe::WO_B_NAX.store(value.clamp(0, 2) as u8, Relaxed),
+        "moe_no_post" => crate::moe_fused::MOE_NO_POST.store((value != 0) as u8, Relaxed),
+        "moe_dedup" => crate::moe_fused::MOE_DEDUP.store((value != 0) as u8, Relaxed),
+        "topk_whole_bpt" => crate::dec_topk::TOPK_WHOLE_BPT.store(value.clamp(4, 16) as i32, Relaxed),
+        "kv_disk_nocache_read" => crate::kv_disk::KV_DISK_NOCACHE_READ.store((value != 0) as u8, Relaxed),
         "dec_few_splits" => crate::attn::DEC_FEW_SPLITS.store((value != 0) as u8, Relaxed),
         "k4_max_rows" => crate::idx_score::K4_MAX_ROWS.store(value.clamp(1, crate::idx_score::MAX_ROWS as i64) as i32, Relaxed),
         "no_kv16" => crate::attn::NO_KV16.store((value != 0) as u8, Relaxed),
@@ -263,6 +284,7 @@ pub fn set_switch(name: &str, value: i64) -> bool {
         "ced_extra" => crate::model::CED_EXTRA.store(value.clamp(16, 1024) as i32, Relaxed),
         "skip_stable_logits" => crate::model::SKIP_STABLE_LOGITS.store((value != 0) as u8, Relaxed),
         "group_len_4" => crate::model::GROUP_LEN_4.store(value.clamp(0, 5) as i32, Relaxed),
+        "kv_disk" => crate::kv_disk::KV_DISK.store((value != 0) as u8, Relaxed),
         _ => return false,
     }
     true
@@ -298,6 +320,10 @@ impl<'m> Engine<'m> {
         self.model.engram_reads()
     }
 
+    pub fn num_blocks(&self) -> u32 {
+        self.model.num_blocks()
+    }
+
     pub fn new(model: &'m RankModel, slots: i32) -> Result<Self, Exception> {
         Ok(Self {
             model,
@@ -310,7 +336,22 @@ impl<'m> Engine<'m> {
             pol: RoundPolicy::default(),
             gpol: RoundPolicy::default(),
             last_verified: Vec::new(),
+            disk_writer: None,
         })
+    }
+
+    /// Snapshots cached `entry` on the calling thread and hands it to the background NVMe writer.
+    pub fn save_disk_local(&mut self, entry: u64, hash: String, tokens: Vec<i32>) -> Result<bool, Exception> {
+        let Some(sess) = self.cache.get(&entry) else { return Ok(false) };
+        let dir = crate::kv_disk::disk_dir();
+        if crate::kv_disk::has_valid_file(&dir, &hash) {
+            return Ok(true);
+        }
+        let snap = sess.to_disk_snapshot(hash, tokens)?;
+        let writer = self.disk_writer.get_or_insert_with(|| {
+            crate::kv_disk::DiskWriter::spawn(dir, crate::kv_disk::max_disk_bytes())
+        });
+        Ok(writer.try_save(snap))
     }
 
     pub fn slots(&self) -> usize {
@@ -475,11 +516,80 @@ impl<'m> Engine<'m> {
                 self.cache.remove(entry);
                 Ok(Vec::new())
             }
+            Op::SaveDisk { entry, hash } => {
+                let _ = self.save_disk_local(*entry, hash.clone(), Vec::new())?;
+                Ok(Vec::new())
+            }
+            Op::LoadDisk { entry, hash } => {
+                let dir = crate::kv_disk::disk_dir();
+                let local_ok = i32::from(crate::kv_disk::has_valid_file(&dir, hash));
+                let all_have = match group {
+                    Some(g) if g.size() > 1 => {
+                        let s = g.all_sum(&mlx_rs::Array::from_slice(&[local_ok], &[1]))?;
+                        s.eval()?;
+                        s.item::<i32>() == g.size()
+                    }
+                    _ => local_ok == 1,
+                };
+                if !all_have {
+                    return Ok(vec![(0, vec![0])]);
+                }
+                let t0 = std::time::Instant::now();
+                let loaded = crate::kv_disk::load_snapshot(&dir, hash).and_then(Session::from_disk_snapshot);
+                let ok_load = i32::from(loaded.is_ok());
+                let all_loaded = match group {
+                    Some(g) if g.size() > 1 => {
+                        let s = g.all_sum(&mlx_rs::Array::from_slice(&[ok_load], &[1]))?;
+                        s.eval()?;
+                        s.item::<i32>() == g.size()
+                    }
+                    _ => ok_load == 1,
+                };
+                if all_loaded {
+                    let sess = loaded.expect("all_loaded implies ok");
+                    if timed() {
+                        let ms = t0.elapsed().as_secs_f64() * 1e3;
+                        let mb = sess.nbytes() as f64 / 1e6;
+                        eprintln!(
+                            "[kv-disk] loaded {} ({} tokens, {:.1} MB) into entry {} in {:.1} ms ({:.2} GB/s)",
+                            hash,
+                            sess.position,
+                            mb,
+                            entry,
+                            ms,
+                            mb / ms.max(0.01)
+                        );
+                    }
+                    self.cache.insert(*entry, sess);
+                    Ok(vec![(1, vec![1])])
+                } else {
+                    if let Err(e) = loaded {
+                        eprintln!("[kv-disk] load {} failed: {e}", hash);
+                    }
+                    Ok(vec![(0, vec![0])])
+                }
+            }
             Op::Warm => {
                 self.warm(group)?;
                 Ok(Vec::new())
             }
             Op::Set { name, value } => {
+                if name == "kv_disk_flush" {
+                    if let Some(w) = &self.disk_writer {
+                        w.flush();
+                    }
+                    if let Some(g) = group.filter(|g| g.size() > 1) {
+                        let barrier = mlx_rs::Array::from_slice(&[1i32], &[1]);
+                        g.all_sum(&barrier)?.eval()?;
+                    }
+                    let saves = crate::kv_disk::STATS[0].load(std::sync::atomic::Ordering::Relaxed);
+                    let loads = crate::kv_disk::STATS[1].load(std::sync::atomic::Ordering::Relaxed);
+                    let bytes = crate::kv_disk::STATS[2].load(std::sync::atomic::Ordering::Relaxed);
+                    let ns = crate::kv_disk::STATS[3].load(std::sync::atomic::Ordering::Relaxed);
+                    let gb_s = if ns > 0 { (bytes as f64 / 1e9) / (ns as f64 / 1e9) } else { 0.0 };
+                    eprintln!("[kv-disk] flushed: saves={saves} loads={loads} read={:.1} MB ({gb_s:.2} GB/s)", bytes as f64 / 1e6);
+                    return Ok(Vec::new());
+                }
                 if name == "group_stats" {
                     // a snapshot of the group policy's counters (no change): the RSI loop's before / after a run
                     use std::sync::atomic::Ordering::Relaxed;

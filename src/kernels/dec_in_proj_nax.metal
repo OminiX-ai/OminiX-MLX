@@ -1,38 +1,51 @@
-// Zero-TG-memory 16-row single-pass NAX attention input projection (`in_proj`):
-// 1 simdgroup (32 threads) per threadgroup; TGs in order:
-//   [0, NQ/32)                 : MXFP8 wq_a + wkv -> qa, kv (56 TGs)
-//   [NQ/32, NQ/32 + NW/32)     : bf16 weights_proj -> iw (0 or 1 TG)
-//   [..., + NC/32)             : bf16 comp_wkv -> comp (0 or 32 TGs)
-//   [last 24 TGs]              : float32 fn_w -> z (reads fn_w ONCE across all R rows!)
-// Total 80-113 TGs across 80 M5 Ultra GPU cores, 0 B threadgroup memory, 1 pass over all weights for R <= 16.
+// High-occupancy Split-K 16-row single-pass NAX attention input projection (`in_proj` v2):
+// Runs SK simdgroups/TG (SK = 8 -> 256 threads/TG, 640-904 active SGs across 80 M5 Ultra GPU cores!)
+// using ONLY 8 KB TG mem (two-half reduction for R > 8) and precomputed inv_rms_x[r] from stage_rms:
+//   [0, NQ/32)             : MXFP8 wq_a + wkv -> qa, kv (56 TGs x 8 SGs = 448 SGs)
+//   [NQ/32, +NW/32)        : bf16 weights_proj -> iw (0 or 1 TG x 8 SGs)
+//   [..., +NC/32)          : bf16 comp_wkv -> comp (0 or 32 TGs x 8 SGs = 256 SGs)
+//   [last 24 TGs]          : float32 fn_w -> z (24 TGs x 8 SGs = 192 SGs, 10 iters/thread, no sq[R])
 constexpr int HC = 4, NMIX = (2 + HC) * HC;
 constexpr int NGQ = NQ / 32, NGW = NW / 32, NGC = NC / 32;
+constexpr int NCH_SG = (D / 64) / SK;
+const int R = x_shape[0];
 const uint lane = thread_index_in_simdgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint tid = thread_index_in_threadgroup;
 const int tg = int(threadgroup_position_in_grid.x);
+
+threadgroup float part[SK * 256]; // 8 KB for SK=8
 
 if (tg >= NGQ + NGW + NGC) {
   const int m = tg - (NGQ + NGW + NGC);
   if (m >= NMIX) return;
   const device float* fr = fn_w + size_t(m) * size_t(HC * D);
-  float dd[R], sq[R];
-  for (int r = 0; r < R; ++r) { dd[r] = 0.0f; sq[r] = 0.0f; }
-  // Each lane handles 8 consecutive elements per step of 256 (80 iterations over 20,480)
-  for (int k = int(lane) * 8; k < HC * D; k += 256) {
+  float dd[RM];
+  for (int r = 0; r < RM; ++r) dd[r] = 0.0f;
+  for (int k = int(tid) * 8; k < HC * D; k += SK * 256) {
     const float4 f0 = *(const device float4*)(fr + k);
     const float4 f1 = *(const device float4*)(fr + k + 4);
-    for (int r = 0; r < R; ++r) {
-      const uint4 xv = *(const device uint4*)(x + size_t(r) * size_t(HC * D) + k);
-      const float2 u0 = dsv41_bf2(xv.x), u1 = dsv41_bf2(xv.y), u2 = dsv41_bf2(xv.z), u3 = dsv41_bf2(xv.w);
-      dd[r] += u0.x * f0.x + u0.y * f0.y + u1.x * f0.z + u1.y * f0.w
-             + u2.x * f1.x + u2.y * f1.y + u3.x * f1.z + u3.y * f1.w;
-      sq[r] += u0.x * u0.x + u0.y * u0.y + u1.x * u1.x + u1.y * u1.y
-             + u2.x * u2.x + u2.y * u2.y + u3.x * u3.x + u3.y * u3.y;
+    for (int r = 0; r < RM; ++r) {
+      if (r < R) {
+        const uint4 xv = *(const device uint4*)(x + size_t(r) * size_t(HC * D) + k);
+        const float2 u0 = dsv41_bf2(xv.x), u1 = dsv41_bf2(xv.y), u2 = dsv41_bf2(xv.z), u3 = dsv41_bf2(xv.w);
+        dd[r] += u0.x * f0.x + u0.y * f0.y + u1.x * f0.z + u1.y * f0.w
+               + u2.x * f1.x + u2.y * f1.y + u3.x * f1.z + u3.y * f1.w;
+      }
     }
   }
-  for (int r = 0; r < R; ++r) {
-    const float a = metal::simd_sum(dd[r]);
-    const float b = metal::simd_sum(sq[r]);
-    if (lane == 0u) z[r * NMIX + m] = a * metal::precise::rsqrt(b / float(HC * D) + eps[0]) * scale[m] + base[m];
+  for (int r = 0; r < RM; ++r) {
+    if (r < R) {
+      const float a = metal::simd_sum(dd[r]);
+      if (lane == 0u) part[int(sg) * RM + r] = a;
+    }
+  }
+  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+  if (int(tid) < R) {
+    const int r = int(tid);
+    float tot = 0.0f;
+    for (int s = 0; s < SK; ++s) tot += part[s * RM + r];
+    z[r * NMIX + m] = tot * inv_rms_x[r] * scale[m] + base[m];
   }
   return;
 }
@@ -42,49 +55,59 @@ const short fm = (qid & 4) | short((lane >> 1) & 3);
 const short f4 = (qid & 2) | short(lane & 1);
 const bool live0 = int(fm) < R;
 const bool live1 = int(fm) + 8 < R;
+const int c0 = int(sg) * NCH_SG;
 
-const device uint4* x0 = (const device uint4*)(hin + size_t(live0 ? int(fm) : 0) * D) + f4 * 2;
-const device uint4* x1 = (const device uint4*)(hin + size_t(live1 ? int(fm) + 8 : 0) * D) + f4 * 2;
+const device uint4* x0 = (const device uint4*)(hin + size_t(live0 ? int(fm) : 0) * D) + c0 * 8 + f4 * 2;
+const device uint4* x1 = (const device uint4*)(hin + size_t(live1 ? int(fm) + 8 : 0) * D) + c0 * 8 + f4 * 2;
+
+float acc[16];
+for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
 
 if (tg < NGQ) {
   const uint row0 = uint(tg) * 32u;
   dsv41_nax_rows rows;
   for (int j = 0; j < 4; ++j) {
     const uint rw = row0 + uint(fm) + 8u * uint(j);
-    rows.w[j] = (const device uint4*)wq + rw * (D / 16) + f4;
-    rows.s[j] = wsc + rw * (D / 32) + (f4 >> 1);
+    rows.w[j] = (const device uint4*)wq + size_t(rw) * (D / 16) + c0 * 4 + f4;
+    rows.s[j] = wsc + size_t(rw) * (D / 32) + c0 * 2 + (f4 >> 1);
   }
   const dsv41_nax_first first = dsv41_nax_head(rows);
-  float acc[16];
-  for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
-  if constexpr (R > 8) {
-    dsv41_nax_mxfp8_16<D / 64, 4, 2, 8>(acc, rows, first, x0, x1, live0, live1);
+  if constexpr (RM > 8) {
+    dsv41_nax_mxfp8_16<NCH_SG, 4, 2, 8>(acc, rows, first, x0, x1, live0, live1);
   } else {
-    dsv41_nax_mxfp8<D / 64, 4, 2, 8>(acc, rows, first, x0, live0);
+    dsv41_nax_mxfp8<NCH_SG, 4, 2, 8>(acc, rows, first, x0, live0);
   }
-  const int col = int(row0) + int(f4) * 4;
-  if (int(row0) < QA) {
-    if (live0) {
-      device bfloat16_t* o = qa + size_t(fm) * QA + col;
-      for (int i = 0; i < 4; ++i) { o[i] = bfloat16_t(acc[i]); o[16 + i] = bfloat16_t(acc[8 + i]); }
+
+  // Half 0: rows 0..min(R, 8)-1
+  const int c4 = int(f4) * 4;
+  if (live0) {
+    const int base0 = (int(sg) * 8 + int(fm)) * 32 + c4;
+    for (int i = 0; i < 4; ++i) { part[base0 + i] = acc[i]; part[base0 + 16 + i] = acc[8 + i]; }
+  }
+  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+  const int r0_n = R < 8 ? R : 8;
+  const bool is_qa = int(row0) < QA;
+  for (int it = int(tid); it < r0_n * 32; it += SK * 32) {
+    const int r = it >> 5, c = it & 31;
+    float s = 0.0f;
+    for (int k = 0; k < SK; ++k) s += part[(k * 8 + r) * 32 + c];
+    if (is_qa) qa[size_t(r) * QA + row0 + uint(c)] = bfloat16_t(s);
+    else kv[size_t(r) * (NQ - QA) + (row0 - uint(QA)) + uint(c)] = bfloat16_t(s);
+  }
+  if constexpr (RM > 8) {
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    if (live1) {
+      const int base1 = (int(sg) * 8 + int(fm)) * 32 + c4;
+      for (int i = 0; i < 4; ++i) { part[base1 + i] = acc[4 + i]; part[base1 + 16 + i] = acc[12 + i]; }
     }
-    if constexpr (R > 8) {
-      if (live1) {
-        device bfloat16_t* o = qa + size_t(int(fm) + 8) * QA + col;
-        for (int i = 0; i < 4; ++i) { o[i] = bfloat16_t(acc[4 + i]); o[16 + i] = bfloat16_t(acc[12 + i]); }
-      }
-    }
-  } else {
-    const int kcol = col - QA;
-    if (live0) {
-      device bfloat16_t* o = kv + size_t(fm) * (NQ - QA) + kcol;
-      for (int i = 0; i < 4; ++i) { o[i] = bfloat16_t(acc[i]); o[16 + i] = bfloat16_t(acc[8 + i]); }
-    }
-    if constexpr (R > 8) {
-      if (live1) {
-        device bfloat16_t* o = kv + size_t(int(fm) + 8) * (NQ - QA) + kcol;
-        for (int i = 0; i < 4; ++i) { o[i] = bfloat16_t(acc[4 + i]); o[16 + i] = bfloat16_t(acc[12 + i]); }
-      }
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    const int r1_n = R - 8;
+    for (int it = int(tid); it < r1_n * 32; it += SK * 32) {
+      const int r = it >> 5, c = it & 31;
+      float s = 0.0f;
+      for (int k = 0; k < SK; ++k) s += part[(k * 8 + r) * 32 + c];
+      if (is_qa) qa[size_t(r + 8) * QA + row0 + uint(c)] = bfloat16_t(s);
+      else kv[size_t(r + 8) * (NQ - QA) + (row0 - uint(QA)) + uint(c)] = bfloat16_t(s);
     }
   }
   return;
@@ -94,10 +117,9 @@ if (tg < NGQ) {
 const bool is_w = tg < NGQ + NGW;
 const uint row0 = uint(is_w ? (tg - NGQ) : (tg - NGQ - NGW)) * 32u;
 const device bfloat16_t* wr = is_w ? wp : cw;
-const int nch = D / 64;
 const device uint4* wpt[4];
 for (int j = 0; j < 4; ++j) {
-  wpt[j] = (const device uint4*)(wr + size_t(row0 + uint(fm) + 8u * uint(j)) * D) + f4 * 2;
+  wpt[j] = (const device uint4*)(wr + size_t(row0 + uint(fm) + 8u * uint(j)) * D) + c0 * 8 + f4 * 2;
 }
 
 constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
@@ -112,9 +134,9 @@ uint4 w0[4], w1[4], xv0[2], xv1[2];
 for (int j = 0; j < 4; ++j) { w0[j] = wpt[j][0]; w1[j] = wpt[j][1]; }
 xv0[0] = x0[0]; xv0[1] = x0[1];
 xv1[0] = x1[0]; xv1[1] = x1[1];
-for (int c = 0; c < nch; ++c) {
+for (int c = 0; c < NCH_SG; ++c) {
   uint4 wn0[4], wn1[4], xn0[2], xn1[2];
-  if (c + 1 < nch) {
+  if (c + 1 < NCH_SG) {
     const int off = (c + 1) * 8;
     for (int j = 0; j < 4; ++j) { wn0[j] = wpt[j][off]; wn1[j] = wpt[j][off + 1]; }
     xn0[0] = x0[off]; xn0[1] = x0[off + 1];
@@ -147,34 +169,40 @@ for (int c = 0; c < nch; ++c) {
     }
     op.run(ct_a, ct_b, ct_c);
   }
-  if (c + 1 < nch) {
+  if (c + 1 < NCH_SG) {
     for (int j = 0; j < 4; ++j) { w0[j] = wn0[j]; w1[j] = wn1[j]; }
     xv0[0] = xn0[0]; xv0[1] = xn0[1];
     xv1[0] = xn1[0]; xv1[1] = xn1[1];
   }
 }
 
-const int col = int(row0) + int(f4) * 4;
-if (is_w) {
-  if (live0) {
-    device bfloat16_t* o = iw + size_t(fm) * NW + col;
-    for (int i = 0; i < 4; ++i) { o[i] = bfloat16_t(ct_c[i]); o[16 + i] = bfloat16_t(ct_c[8 + i]); }
+const int c4 = int(f4) * 4;
+if (live0) {
+  const int base0 = (int(sg) * 8 + int(fm)) * 32 + c4;
+  for (int i = 0; i < 4; ++i) { part[base0 + i] = ct_c[i]; part[base0 + 16 + i] = ct_c[8 + i]; }
+}
+threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+const int r0_n = R < 8 ? R : 8;
+for (int it = int(tid); it < r0_n * 32; it += SK * 32) {
+  const int r = it >> 5, c = it & 31;
+  float s = 0.0f;
+  for (int k = 0; k < SK; ++k) s += part[(k * 8 + r) * 32 + c];
+  if (is_w) iw[size_t(r) * NW + row0 + uint(c)] = bfloat16_t(s);
+  else comp[size_t(r) * NC + row0 + uint(c)] = CT(s);
+}
+if constexpr (RM > 8) {
+  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+  if (live1) {
+    const int base1 = (int(sg) * 8 + int(fm)) * 32 + c4;
+    for (int i = 0; i < 4; ++i) { part[base1 + i] = ct_c[4 + i]; part[base1 + 16 + i] = ct_c[12 + i]; }
   }
-  if constexpr (R > 8) {
-    if (live1) {
-      device bfloat16_t* o = iw + size_t(int(fm) + 8) * NW + col;
-      for (int i = 0; i < 4; ++i) { o[i] = bfloat16_t(ct_c[4 + i]); o[16 + i] = bfloat16_t(ct_c[12 + i]); }
-    }
-  }
-} else {
-  if (live0) {
-    device CT* o = comp + size_t(fm) * NC + col;
-    for (int i = 0; i < 4; ++i) { o[i] = CT(ct_c[i]); o[16 + i] = CT(ct_c[8 + i]); }
-  }
-  if constexpr (R > 8) {
-    if (live1) {
-      device CT* o = comp + size_t(int(fm) + 8) * NC + col;
-      for (int i = 0; i < 4; ++i) { o[i] = CT(ct_c[4 + i]); o[16 + i] = CT(ct_c[12 + i]); }
-    }
+  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+  const int r1_n = R - 8;
+  for (int it = int(tid); it < r1_n * 32; it += SK * 32) {
+    const int r = it >> 5, c = it & 31;
+    float s = 0.0f;
+    for (int k = 0; k < SK; ++k) s += part[(k * 8 + r) * 32 + c];
+    if (is_w) iw[size_t(r + 8) * NW + row0 + uint(c)] = bfloat16_t(s);
+    else comp[size_t(r + 8) * NC + row0 + uint(c)] = CT(s);
   }
 }

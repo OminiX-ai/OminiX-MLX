@@ -18,12 +18,12 @@ const HEADER: &str = concat!(include_str!("kernels/mxfp8_qmv_header.metal"), "\n
 const NAX_HEADER: &str = concat!(include_str!("kernels/dec_in_proj_header.metal"), "\n", include_str!("kernels/dec_nax_header.metal"));
 const INS: [&str; 12] = ["x", "cpre", "attn_w", "eps", "hin", "fn_w", "scale", "base", "wq", "wsc", "wp", "cw"];
 const OUTS: [&str; 6] = ["h", "qa", "kv", "iw", "comp", "z"];
-const NAX_INS: [&str; 10] = ["x", "hin", "fn_w", "scale", "base", "eps", "wq", "wsc", "wp", "cw"];
+const NAX_INS: [&str; 11] = ["x", "hin", "inv_rms_x", "fn_w", "scale", "base", "eps", "wq", "wsc", "wp", "cw"];
 const NAX_OUTS: [&str; 5] = ["qa", "kv", "iw", "comp", "z"];
 /// Output rows a threadgroup, and the most rows a launch takes (the kernels stage rows in threadgroup memory).
 const RT: i32 = 4;
 
-/// Single-pass 16-row zero-TG-memory NAX `in_proj` (`in_proj_nax` switch, `DSV41_IN_PROJ_NAX=0|1|2`, default 0):
+/// Single-pass 16-row Split-K NAX `in_proj` (`in_proj_nax` switch, `DSV41_IN_PROJ_NAX=0|1|2`, default 1, ABBA-verified e22):
 /// 0 = tiled scalar `dec_in_proj.metal`, 1 = NAX for R >= 7 (eliminates 2-3x weight re-reads), 2 = NAX for R >= 4.
 pub static IN_PROJ_NAX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
 
@@ -32,7 +32,7 @@ pub fn nax_mode() -> u8 {
     match IN_PROJ_NAX.load(Relaxed) {
         v @ 0..=2 => v,
         _ => {
-            let v = std::env::var("DSV41_IN_PROJ_NAX").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(2);
+            let v = std::env::var("DSV41_IN_PROJ_NAX").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(1).min(2);
             IN_PROJ_NAX.store(v, Relaxed);
             v
         }
@@ -60,6 +60,7 @@ pub struct InProj {
     main: MetalKernel,
     nax: MetalKernel,
     stage: MetalKernel,
+    stage_rms: MetalKernel,
     /// `wq_a`'s rows then `wkv`'s, as shipped: [nq, dim / 4] words and [nq, dim / 32] scales.
     wq: Array,
     wsc: Array,
@@ -111,6 +112,7 @@ impl InProj {
             main: MetalKernel::new("dsv41_dec_in_proj", &INS, &OUTS, include_str!("kernels/dec_in_proj.metal"), HEADER)?,
             nax: MetalKernel::new("dsv41_dec_in_proj_nax", &NAX_INS, &NAX_OUTS, include_str!("kernels/dec_in_proj_nax.metal"), NAX_HEADER)?,
             stage: MetalKernel::new("dsv41_dec_in_proj_stage", &["x", "cpre", "w", "eps"], &["h"], include_str!("kernels/dec_in_proj_stage.metal"), HEADER)?,
+            stage_rms: MetalKernel::new("dsv41_dec_in_proj_stage_rms", &["x", "cpre", "w", "eps"], &["h", "inv_rms_x"], include_str!("kernels/dec_in_proj_stage_rms.metal"), HEADER)?,
             wq: own(concatenate_axis(&[wq_a.weight.clone(), wkv.weight.clone()], 0)?)?,
             wsc: own(concatenate_axis(&[wq_a.scales.clone(), wkv.scales.clone()], 0)?)?,
             qa,
@@ -198,15 +200,27 @@ impl InProj {
         let x = x.contiguous()?;
         let cpre = cpre.as_dtype(Dtype::Float32)?;
         let threads = self.dim / 8;
-        let hin = self.stage.apply(
+        let st = self.stage_rms.apply(
             &[&x, &cpre, &self.attn_w, &self.eps],
-            &Launch { outputs: &[(&[rows, self.dim], Dtype::Bfloat16)], grid: [rows * threads, 1, 1], threadgroup: [threads, 1, 1], ints: &[("D", self.dim)], dtypes: &[], bools: &[] },
-        )?[0].clone();
+            &Launch {
+                outputs: &[(&[rows, self.dim], Dtype::Bfloat16), (&[rows], Dtype::Float32)],
+                grid: [rows * threads, 1, 1],
+                threadgroup: [threads, 1, 1],
+                ints: &[("D", self.dim)],
+                dtypes: &[],
+                bools: &[],
+            },
+        )?;
+        let hin = st[0].clone();
+        let inv_rms_x = st[1].clone();
         let ct = if self.comp_f32 { Dtype::Float32 } else { Dtype::Bfloat16 };
         let mix = self.fn_w.shape()[0];
         let total_tgs = (self.nq + nw + nc) / 32 + mix;
+        let nch = self.dim / 64;
+        let sk = if nch % 8 == 0 { 8 } else if nch % 4 == 0 { 4 } else if nch % 2 == 0 { 2 } else { 1 };
+        let rm = if rows <= 8 { 8 } else { 16 };
         let out = self.nax.apply(
-            &[&x, &hin, &self.fn_w, &self.scale, &self.base, &self.eps, &self.wq, &self.wsc, self.wp.as_ref().unwrap_or(&hin), self.cw.as_ref().unwrap_or(&hin)],
+            &[&x, &hin, &inv_rms_x, &self.fn_w, &self.scale, &self.base, &self.eps, &self.wq, &self.wsc, self.wp.as_ref().unwrap_or(&hin), self.cw.as_ref().unwrap_or(&hin)],
             &Launch {
                 outputs: &[
                     (&[rows, self.qa], Dtype::Bfloat16),
@@ -215,9 +229,9 @@ impl InProj {
                     (&[rows, nc.max(1)], ct),
                     (&[rows, mix], Dtype::Float32),
                 ],
-                grid: [total_tgs * 32, 1, 1],
-                threadgroup: [32, 1, 1],
-                ints: &[("R", rows), ("D", self.dim), ("QA", self.qa), ("NQ", self.nq), ("NW", nw), ("NC", nc)],
+                grid: [total_tgs * sk * 32, 1, 1],
+                threadgroup: [sk * 32, 1, 1],
+                ints: &[("RM", rm), ("D", self.dim), ("QA", self.qa), ("NQ", self.nq), ("NW", nw), ("NC", nc), ("SK", sk)],
                 dtypes: &[("CT", ct)],
                 bools: &[],
             },

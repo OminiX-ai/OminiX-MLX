@@ -65,9 +65,19 @@ impl Packed {
             static WHY: std::sync::Once = std::sync::Once::new();
             WHY.call_once(|| eprintln!("[dec-dense] first call: bits {} mode {} weight {:?} x {:?} {:?}", self.bits, self.mode, self.weight.shape(), x.shape(), x.dtype()));
         }
-        if self.bits == 8 && self.mode == "mxfp8" && self.weight.ndim() == 2 && x.ndim() == 2 && x.dtype() == mlx_rs::Dtype::Bfloat16 && dec_dense() {
+        if self.bits == 8 && self.mode == "mxfp8" && self.weight.ndim() == 2 && x.ndim() == 2 && x.dtype() == mlx_rs::Dtype::Bfloat16 {
             let r = x.shape()[0];
-            if r >= dec_dense_min() && r <= 16 {
+            let n = self.weight.shape()[0];
+            let k = x.shape()[1];
+            let nax_min = match wo_b_nax_mode() {
+                1 => 4,
+                2 => 2,
+                _ => i32::MAX,
+            };
+            if r >= nax_min && r <= 32 && n % 32 == 0 && k % 64 == 0 {
+                return self.project_dec_nax(x);
+            }
+            if dec_dense() && r >= dec_dense_min() && r <= 16 {
                 if dec_dense_log() {
                     static SEEN: std::sync::Mutex<[bool; 17]> = std::sync::Mutex::new([false; 17]);
                     if let Ok(mut seen) = SEEN.lock() {
@@ -88,12 +98,83 @@ impl Packed {
         }
         self.project(x)
     }
+
+    fn project_dec_nax(&self, x: &Array) -> Result<Array, Exception> {
+        use mlx_rs::{ops::indexing::IndexOp, Dtype};
+        let rows = x.shape()[0];
+        if rows > 16 {
+            let tiles = (rows + 15) / 16;
+            let mut parts = Vec::with_capacity(tiles as usize);
+            let mut lo = 0;
+            for t in 0..tiles {
+                let nr = rows / tiles + i32::from(t < rows % tiles);
+                parts.push(self.project_dec_nax(&x.index((lo..lo + nr, ..)))?);
+                lo += nr;
+            }
+            return mlx_rs::ops::concatenate_axis(&parts, 0);
+        }
+        let x_c = x.contiguous()?;
+        let n = self.weight.shape()[0];
+        let k = x_c.shape()[1];
+        let sk = if k % 256 == 0 { 4 } else if k % 128 == 0 { 2 } else { 1 };
+        let tiles = n / 32;
+        WO_B_NAX_KERNEL.with(|cell| {
+            let kern = cell.get_or_init(|| {
+                crate::fastk::MetalKernel::new(
+                    "dsv41_dec_wo_b_nax",
+                    &["x", "w", "scales"],
+                    &["out"],
+                    include_str!("kernels/dec_wo_b_nax.metal"),
+                    include_str!("kernels/dec_nax_header.metal"),
+                )
+                .map_err(|e| e.what().to_string())
+            });
+            match kern {
+                Ok(kernel) => {
+                        let rm = if rows <= 8 { 8 } else { 16 };
+                        let out = kernel.apply(
+                            &[&x_c, &self.weight, &self.scales],
+                            &crate::fastk::Launch {
+                                outputs: &[(&[rows, n], Dtype::Bfloat16)],
+                                grid: [tiles * sk * 32, 1, 1],
+                                threadgroup: [sk * 32, 1, 1],
+                                ints: &[("RM", rm), ("K", k), ("N", n), ("SK", sk)],
+                                dtypes: &[],
+                                bools: &[],
+                            },
+                        )?;
+                    Ok(out[0].clone())
+                }
+                Err(e) => Err(Exception::custom(e.clone())),
+            }
+        })
+    }
     pub fn project_selected(&self, x: &Array, indices: &Array, sorted: bool) -> Result<Array, Exception> {
         ffi::gather_qmm(x, &self.weight, &self.scales, indices, self.group_size, self.bits, self.mode, sorted)
     }
     pub fn nbytes(&self) -> usize {
         self.weight.nbytes() + self.scales.nbytes()
     }
+}
+
+/// Single-pass 16-row MXFP8 NAX `wo_b` (`wo_b_nax` switch, `DSV41_WO_B_NAX=0|1|2`, default 1, ABBA-verified e22):
+/// 0 = MLX `ffi::qmm`, 1 = NAX for R >= 4, 2 = NAX for R >= 2.
+pub static WO_B_NAX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+
+pub fn wo_b_nax_mode() -> u8 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match WO_B_NAX.load(Relaxed) {
+        v @ 0..=2 => v,
+        _ => {
+            let v = std::env::var("DSV41_WO_B_NAX").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(1).min(2);
+            WO_B_NAX.store(v, Relaxed);
+            v
+        }
+    }
+}
+
+thread_local! {
+    static WO_B_NAX_KERNEL: std::cell::OnceCell<Result<crate::fastk::MetalKernel, String>> = const { std::cell::OnceCell::new() };
 }
 
 /// Decode-width dense products for MXFP8 weights (Codex item 4, mlx-serve's `DEC_DENSE`; `Packed::project_dec`, used
@@ -570,5 +651,53 @@ impl MoeLayer {
     pub fn expert_bytes(&self) -> usize {
         let experts = self.routed[0].weight.shape()[0] as usize;
         self.routed.iter().map(Packed::nbytes).sum::<usize>() / experts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wo_b_nax_matches_qmm() {
+        let (n, k) = (256i32, 512i32);
+        let mut s = 0xCAFE_1234_5678_9ABCu64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut w = Vec::with_capacity((n * (k / 4)) as usize);
+        for _ in 0..(n * (k / 4)) {
+            let mut word = 0u32;
+            for b in 0..4 {
+                let sign = ((next() & 1) as u32) << 7;
+                let exp = (5 + (next() % 5) as u32) << 3;
+                let man = (next() & 7) as u32;
+                word |= (sign | exp | man) << (8 * b);
+            }
+            w.push(word);
+        }
+        let sc: Vec<u8> = (0..(n * (k / 32)) as usize).map(|_| 124 + (next() % 5) as u8).collect();
+        let p = Packed {
+            weight: Array::from_slice(&w, &[n, k / 4]),
+            scales: Array::from_slice(&sc, &[n, k / 32]),
+            group_size: 32,
+            bits: 8,
+            mode: "mxfp8".into(),
+        };
+        for rows in [2i32, 4, 8, 12, 16, 20] {
+            let xv: Vec<f32> = (0..(rows * k) as usize).map(|_| ((next() % 2001) as f32 / 1000.0) - 1.0).collect();
+            let x = Array::from_slice(&xv, &[rows, k]).as_dtype(Dtype::Bfloat16).unwrap();
+            let ref_y = p.project(&x).unwrap();
+            let got_y = p.project_dec_nax(&x).unwrap();
+            mlx_rs::transforms::eval([&ref_y, &got_y]).unwrap();
+            let diff = ref_y.as_dtype(Dtype::Float32).unwrap().subtract(&got_y.as_dtype(Dtype::Float32).unwrap()).unwrap().abs().unwrap().max(None).unwrap();
+            let mag = ref_y.as_dtype(Dtype::Float32).unwrap().abs().unwrap().max(None).unwrap();
+            mlx_rs::transforms::eval([&diff, &mag]).unwrap();
+            let rel = diff.item::<f32>() / mag.item::<f32>().max(1e-6);
+            assert!(rel < 2e-2, "wo_b_nax rows={rows}: rel err {rel:.3e}");
+        }
     }
 }

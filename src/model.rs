@@ -79,6 +79,111 @@ impl Session {
         }
         v
     }
+
+    /// Extracts evaluated, contiguous tensors for L2 NVMe KV persistence (`kv_disk.rs`), trimming `Rows` to `used`
+    /// and `main_rows` to at most the last 128 rows (lossless for `Batch::commit_main`).
+    pub fn to_disk_snapshot(&self, hash: String, tokens: Vec<i32>) -> Result<crate::kv_disk::DiskSnapshot, Exception> {
+        use crate::kv_disk::*;
+        let mut tensors: Vec<(TensorDesc, Array)> = Vec::new();
+        let mut push_arr = |tag: u8, layer: usize, a: &Array| -> Result<(), Exception> {
+            if a.size() == 0 {
+                return Ok(());
+            }
+            let c = if a.is_contiguous() { a.clone() } else { a.contiguous()? };
+            let desc = desc_of(tag, layer, &c)?;
+            tensors.push((desc, c));
+            Ok(())
+        };
+        for (l, w) in self.windows.iter().enumerate() {
+            if let Some(a) = &w.kv {
+                push_arr(TAG_WINDOW_KV, l, a)?;
+            }
+        }
+        for (l, sp) in self.sparse.iter().enumerate() {
+            if let Some(a) = &sp.window.kv {
+                push_arr(TAG_SPARSE_WINDOW_KV, l, a)?;
+            }
+            if let Some(a) = sp.kv.view() {
+                push_arr(TAG_SPARSE_KV, l, &a)?;
+            }
+            if let Some(a) = sp.index_keys.view() {
+                push_arr(TAG_SPARSE_INDEX_KEYS, l, &a)?;
+            }
+            if let Some((c0, c1)) = &sp.carry.0 {
+                if c0.shape()[0] > 0 && c1.shape()[0] > 0 {
+                    push_arr(TAG_SPARSE_CARRY_0, l, c0)?;
+                    push_arr(TAG_SPARSE_CARRY_1, l, c1)?;
+                }
+            }
+        }
+        let (mut main_pos, mut has_main) = (0i32, false);
+        if let Some((pos0, a)) = &self.main_rows {
+            let n = a.shape()[0];
+            if n > 0 {
+                let keep = n.min(128);
+                let trimmed = if n > keep { a.index((n - keep.., ..)) } else { a.clone() };
+                main_pos = pos0 + (n - keep);
+                has_main = true;
+                push_arr(TAG_MAIN_ROWS, 0, &trimmed)?;
+            }
+        }
+        // Evaluate all contiguous arrays on the main Metal thread so the background writer only reads immutable pointers.
+        eval(tensors.iter().map(|(_, a)| a))?;
+        Ok(DiskSnapshot {
+            hash,
+            position: self.position,
+            num_blocks: self.windows.len() as u32,
+            history: self.history.clone(),
+            main_pos,
+            has_main,
+            tokens,
+            tensors,
+        })
+    }
+
+    /// Reconstructs a `Session` from a loaded L2 NVMe snapshot (bit-exact; `kv16` left empty).
+    pub fn from_disk_snapshot(loaded: crate::kv_disk::LoadedSnapshot) -> Result<Self, Exception> {
+        use crate::attn::{Carry, Rows};
+        use crate::kv_disk::*;
+        let nb = loaded.num_blocks as usize;
+        let mut windows = vec![WindowState::default(); nb];
+        let mut sparse = vec![SparseState::default(); nb];
+        let mut carry0: Vec<Option<Array>> = vec![None; nb];
+        let mut carry1: Vec<Option<Array>> = vec![None; nb];
+        let mut main_arr: Option<Array> = None;
+
+        for (desc, arr) in loaded.tensors {
+            let l = desc.layer as usize;
+            match desc.tag {
+                TAG_WINDOW_KV if l < nb => windows[l].kv = Some(arr),
+                TAG_SPARSE_WINDOW_KV if l < nb => sparse[l].window.kv = Some(arr),
+                TAG_SPARSE_KV if l < nb => sparse[l].kv = Rows::of(Some(arr)),
+                TAG_SPARSE_INDEX_KEYS if l < nb => sparse[l].index_keys = Rows::of(Some(arr)),
+                TAG_SPARSE_CARRY_0 if l < nb => carry0[l] = Some(arr),
+                TAG_SPARSE_CARRY_1 if l < nb => carry1[l] = Some(arr),
+                TAG_MAIN_ROWS => main_arr = Some(arr),
+                _ => return Err(Exception::custom(format!("kv_disk: invalid tag {} layer {}", desc.tag, l))),
+            }
+        }
+        for l in 0..nb {
+            if let (Some(c0), Some(c1)) = (carry0[l].take(), carry1[l].take()) {
+                sparse[l].carry = Carry(Some((c0, c1)));
+            }
+        }
+        let main_rows = if loaded.has_main {
+            main_arr.map(|a| (loaded.main_pos, a))
+        } else {
+            None
+        };
+        Ok(Session {
+            windows,
+            sparse,
+            history: loaded.history,
+            main_rows,
+            position: loaded.position,
+            all_logits: false,
+        })
+    }
 }
 
 /// Host time of decode-width steps, in nanoseconds: the engram hash lookups, the engram layers' own evaluation, building
@@ -2621,6 +2726,10 @@ impl RankModel {
     pub fn engram_reads(&self) -> (u64, u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
         self.engrams.iter().filter_map(|(_, _, e)| e.reader.as_ref()).fold((0, 0, 0), |a, r| (a.0 + r.stats.distinct.load(Relaxed), a.1 + r.stats.from_drive.load(Relaxed), a.2 + r.stats.drive_us.load(Relaxed)))
+    }
+
+    pub fn num_blocks(&self) -> u32 {
+        self.blocks.len() as u32
     }
 
     pub fn session(&self) -> Session {
