@@ -513,9 +513,40 @@ impl<'m> Engine<'m> {
     }
 
     pub fn new(model: &'m RankModel, slots: i32) -> Result<Self, Exception> {
-        let peer_pool = crate::kv_peer::PeerKvPool::new(
+        Self::new_with_group(model, slots, None)
+    }
+
+    pub fn new_with_group(
+        model: &'m RankModel,
+        slots: i32,
+        group: Option<&Group>,
+    ) -> Result<Self, Exception> {
+        let local_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1)
+            .wrapping_mul(1_000_000)
+            .wrapping_add(std::process::id() as u64);
+        let pair_epoch = match group {
+            Some(g) if g.size() > 1 => {
+                // Synchronize rank 0's epoch across all ranks in the TP group so cross-pair
+                // OP_QUERY_PREFIX (rank 0) and OP_GET_STRIPE (ranks 0..world-1) share one fence.
+                let (hi, lo) = if g.rank() == 0 {
+                    ((local_epoch >> 32) as u32 as i32, (local_epoch & 0xffff_ffff) as u32 as i32)
+                } else {
+                    (0i32, 0i32)
+                };
+                let summed = g.all_sum(&mlx_rs::Array::from_slice(&[hi, lo], &[2]))?;
+                summed.eval()?;
+                let sl = summed.as_slice::<i32>();
+                (((sl[0] as u32) as u64) << 32) | ((sl[1] as u32) as u64)
+            }
+            _ => local_epoch,
+        };
+        let peer_pool = crate::kv_peer::PeerKvPool::with_epoch(
             crate::kv_disk::disk_dir(),
             crate::kv_disk::max_ram_stripe_bytes(),
+            pair_epoch,
         );
         let peer_server = crate::kv_peer::configured_listen_addr().and_then(|addr| {
             match crate::kv_peer::KvPeerServer::spawn(&addr, peer_pool.clone()) {

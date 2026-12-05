@@ -4167,7 +4167,7 @@ fn main() -> Result<(), Exception> {
     let model = RankModel::open(&dir, &consts, rank, size, num("--layers", 40))?;
     eprintln!("[wired] {}", deepseek_v41_mlx::model::apply_wired_policy());
     log(&format!("rank {rank}/{size} resident in {:.1} s", t.elapsed().as_secs_f64()));
-    let mut eng = Engine::new(&model, num("--slots", 8) as i32)?;
+    let mut eng = Engine::new_with_group(&model, num("--slots", 8) as i32, group.as_ref())?;
     let ctl = std::env::var("DSV41_CTL").unwrap_or_else(|_| "127.0.0.1:59500".into());
     let n_workers = if group.is_some() { size as usize - 1 } else { 0 };
     if rank != 0 {
