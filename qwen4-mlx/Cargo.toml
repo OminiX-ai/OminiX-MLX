@@ -1,0 +1,19 @@
+[package]
+name = "qwen4-mlx"
+version = "0.1.0"
+edition = "2021"
+description = "Qwen4-35B-A3B (qwen4_moe) hybrid Gated DeltaNet + QSA + 4-branch Hyper-Connections + SwitchGLU MoE inference on Apple Silicon with MLX"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+mlx-rs = { path = "../mlx-rs", features = ["metal", "accelerate"] }
+mlx-sys = { path = "../mlx-rs/mlx-sys" }
+mlx-rs-core = { path = "../mlx-rs-core" }
+qwen4-ple-mtp = { path = "../qwen4-ple-mtp" }
+qwen4-vision = { path = "../qwen4-vision" }
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokenizers = "0.21"
+libc = "0.2"
+

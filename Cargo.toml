@@ -50,10 +50,13 @@ members = [
     "qwen3-asr-mlx",
     "qwen3-tts-mlx",
     "qwen3.5-35B-mlx",
+    "qwen4-mlx",
     "deepseek-ocr2-mlx",
     "paddleocr-vl-mlx",
     "qwen3-vl-mlx",
+    "qwen4-vision",
     "gemma4-mlx",
+    "qwen4-ple-mtp",
     "xtask",
 ]
 
