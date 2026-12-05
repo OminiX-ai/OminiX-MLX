@@ -18,7 +18,7 @@ use mlx_rs::{
     },
     Array,
 };
-use mlx_rs_core::cache::{KVCache, KeyValueCache};
+use mlx_rs_core::cache::KeyValueCache;
 
 use crate::config::{LayerType, Qwen4TextConfig};
 
@@ -37,6 +37,8 @@ pub struct PleLayerCache {
     pub conv_state: Option<Array>,
     /// Previous `ngram_size - 1` token IDs for causal n-gram hashing.
     pub ngram_context: Option<Array>,
+    /// Native `qwen4-ple-mtp` recurrent + speculative rollback state used by [`crate::WiredPleHook`].
+    pub ple_state: Option<qwen4_ple_mtp::PleCache>,
 }
 
 impl PleLayerCache {
@@ -47,12 +49,28 @@ impl PleLayerCache {
     pub fn reset(&mut self) {
         self.conv_state = None;
         self.ngram_context = None;
+        if let Some(st) = &mut self.ple_state {
+            st.reset();
+        }
     }
 }
 
 // ============================================================================
 // Gated DeltaNet Recurrent Cache
 // ============================================================================
+
+/// Snapshot captured during a speculative verify window so [`DeltaNetCache`] can roll back
+/// cleanly to any accepted draft count `accepted in 0..window` (retaining `accepted + 1` tokens).
+#[derive(Debug, Clone)]
+pub struct DeltaNetSpeculativeSnapshot {
+    /// Concatenated `[prev_conv_state, new_qkv_cf]` (`[B, conv_dim, state_len + window]`).
+    pub conv_combined: Array,
+    pub conv_state_len: i32,
+    /// Per-step recurrent state `[B, num_v_heads, K, V]` after each token `0..window`.
+    pub step_states: Vec<Array>,
+    /// `DeltaNetCache::step` immediately before the verify window.
+    pub prev_step: i32,
+}
 
 /// Fixed-size recurrent cache for a Gated DeltaNet linear attention layer.
 #[derive(Debug, Clone, Default)]
@@ -65,6 +83,8 @@ pub struct DeltaNetCache {
     pub ple: Option<PleLayerCache>,
     /// Total tokens processed so far.
     pub step: i32,
+    /// Optional snapshot captured during MTP speculative verification.
+    pub speculative_snapshot: Option<DeltaNetSpeculativeSnapshot>,
 }
 
 impl DeltaNetCache {
@@ -78,6 +98,7 @@ impl DeltaNetCache {
                 None
             },
             step: 0,
+            speculative_snapshot: None,
         }
     }
 
@@ -88,17 +109,51 @@ impl DeltaNetCache {
             ple.reset();
         }
         self.step = 0;
+        self.speculative_snapshot = None;
     }
 
     /// Ensure a [`PleLayerCache`] exists and return a mutable reference to it.
     pub fn ple_mut(&mut self) -> &mut PleLayerCache {
         self.ple.get_or_insert_with(PleLayerCache::new)
     }
+
+    /// Roll back DeltaNet recurrent & conv state after accepting `accepted` draft tokens
+    /// out of a verify window of length `window` (retaining `accepted + 1` tokens).
+    pub fn rollback(&mut self, accepted: usize) -> Result<(), Exception> {
+        let snap = self.speculative_snapshot.take().ok_or_else(|| {
+            Exception::custom("DeltaNetCache::rollback called without active speculative snapshot")
+        })?;
+        if accepted >= snap.step_states.len() {
+            return Err(Exception::custom(format!(
+                "DeltaNetCache::rollback accepted ({accepted}) >= verify window ({})",
+                snap.step_states.len()
+            )));
+        }
+        let retained = (accepted + 1) as i32;
+        self.state = Some(snap.step_states[accepted].clone());
+        self.conv_state = Some(
+            snap.conv_combined
+                .index((.., .., retained..(retained + snap.conv_state_len))),
+        );
+        self.step = snap.prev_step + retained;
+        Ok(())
+    }
 }
 
 // ============================================================================
 // QSA Lightning Indexer Cache + Full QSA Layer Cache
 // ============================================================================
+
+/// Snapshot captured during a speculative verify window so [`QsaIndexerCache`] can roll back
+/// cleanly even across `compress_ratio = 4` block boundaries.
+#[derive(Debug, Clone)]
+pub struct QsaIndexerSpeculativeSnapshot {
+    pub prev_block_count: i32,
+    pub prev_tail: Option<Array>,
+    pub prev_total_len: i32,
+    /// Raw pre-norm, pre-RoPE indexer keys `[B, window, indexer_head_dim]` from the verify window.
+    pub raw_k_window: Array,
+}
 
 /// Step-allocated compressed block-key cache for a QSA MQA Lightning Indexer.
 ///
@@ -114,6 +169,8 @@ pub struct QsaIndexerCache {
     step: i32,
     pub tail: Option<Array>,
     pub total_len: i32,
+    /// Optional snapshot captured during MTP speculative verification.
+    pub speculative_snapshot: Option<QsaIndexerSpeculativeSnapshot>,
 }
 
 impl Default for QsaIndexerCache {
@@ -134,7 +191,20 @@ impl QsaIndexerCache {
             step: step.max(1),
             tail: None,
             total_len: 0,
+            speculative_snapshot: None,
         }
+    }
+
+    /// Truncate cached block count to `new_count` (used by speculative rollback).
+    pub(crate) fn restore_pre_verify(
+        &mut self,
+        prev_block_count: i32,
+        prev_tail: Option<Array>,
+        prev_total_len: i32,
+    ) {
+        self.block_count = prev_block_count.min(self.block_count);
+        self.tail = prev_tail;
+        self.total_len = prev_total_len;
     }
 
     /// Number of complete compressed blocks currently cached.
@@ -202,20 +272,129 @@ impl QsaIndexerCache {
         self.block_count = 0;
         self.tail = None;
         self.total_len = 0;
+        self.speculative_snapshot = None;
+    }
+}
+
+/// Step-allocated, trimmable KV cache for QSA full-attention layers.
+#[derive(Debug, Clone)]
+pub struct QsaKvCache {
+    keys: Option<Array>,
+    values: Option<Array>,
+    offset: i32,
+    step: i32,
+}
+
+impl Default for QsaKvCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QsaKvCache {
+    pub fn new() -> Self {
+        Self::with_step(256)
+    }
+
+    pub fn with_step(step: i32) -> Self {
+        Self {
+            keys: None,
+            values: None,
+            offset: 0,
+            step: step.max(1),
+        }
+    }
+
+    /// Trim `n` trailing tokens from the KV cache (for speculative rollback).
+    pub fn trim(&mut self, n: i32) -> i32 {
+        let trimmed = n.max(0).min(self.offset);
+        self.offset -= trimmed;
+        trimmed
+    }
+
+    /// Roll back cache length to `target_offset`.
+    pub fn rollback_to(&mut self, target_offset: i32) {
+        if target_offset < self.offset {
+            self.offset = target_offset.max(0);
+        }
+    }
+}
+
+impl KeyValueCache for QsaKvCache {
+    fn offset(&self) -> i32 {
+        self.offset
+    }
+
+    fn max_size(&self) -> Option<i32> {
+        None
+    }
+
+    fn reset(&mut self) {
+        self.offset = 0;
+    }
+
+    fn update_and_fetch(&mut self, keys: Array, values: Array) -> Result<(Array, Array), Exception> {
+        let prev = self.offset;
+        let keys_shape = keys.shape();
+        let values_shape = values.shape();
+        let num_new = keys_shape[2];
+
+        let needs_grow = match &self.keys {
+            None => true,
+            Some(k) => (prev + num_new) > k.shape()[2],
+        };
+
+        if needs_grow {
+            let b = keys_shape[0];
+            let n_kv_heads = keys_shape[1];
+            let k_head_dim = keys_shape[3];
+            let v_head_dim = values_shape[3];
+
+            let n_steps = (self.step + num_new - 1) / self.step;
+            let new_size = n_steps * self.step;
+
+            let new_k = zeros_dtype(&[b, n_kv_heads, new_size, k_head_dim], keys.dtype())?;
+            let new_v = zeros_dtype(&[b, n_kv_heads, new_size, v_head_dim], values.dtype())?;
+
+            match (self.keys.take(), self.values.take()) {
+                (Some(old_k), Some(old_v)) => {
+                    let old_k_valid = old_k.index((Ellipsis, ..prev, ..));
+                    let old_v_valid = old_v.index((Ellipsis, ..prev, ..));
+                    self.keys = Some(concatenate_axis(&[old_k_valid, new_k], 2)?);
+                    self.values = Some(concatenate_axis(&[old_v_valid, new_v], 2)?);
+                }
+                _ => {
+                    self.keys = Some(new_k);
+                    self.values = Some(new_v);
+                }
+            }
+        }
+
+        self.offset += num_new;
+
+        let k = self.keys.as_mut().unwrap();
+        let v = self.values.as_mut().unwrap();
+        k.index_mut((Ellipsis, prev..self.offset, ..), &keys);
+        v.index_mut((Ellipsis, prev..self.offset, ..), &values);
+
+        Ok((
+            k.index((Ellipsis, ..self.offset, ..)),
+            v.index((Ellipsis, ..self.offset, ..)),
+        ))
     }
 }
 
 /// Combined KV + Lightning Indexer cache for a Qwen Sparse Attention (QSA) layer.
 #[derive(Debug, Clone, Default)]
 pub struct QsaCache {
-    pub kv: KVCache,
+    pub kv: QsaKvCache,
     pub indexer: QsaIndexerCache,
 }
 
 impl QsaCache {
     pub fn new() -> Self {
         Self {
-            kv: KVCache::new(),
+            kv: QsaKvCache::new(),
             indexer: QsaIndexerCache::new(),
         }
     }
@@ -275,6 +454,9 @@ impl LayerCache {
 #[derive(Debug, Clone, Default)]
 pub struct Qwen4Cache {
     pub layers: Vec<LayerCache>,
+    /// Per-sequence 3D M-RoPE position delta (`max_pos + 1 - seq_len`) saved after a
+    /// multimodal prefill so subsequent 1D decode steps stay position-aligned.
+    pub mrope_position_delta: i32,
 }
 
 impl Qwen4Cache {
@@ -291,7 +473,10 @@ impl Qwen4Cache {
                 LayerType::FullAttention => LayerCache::Full(QsaCache::new()),
             })
             .collect();
-        Self { layers }
+        Self {
+            layers,
+            mrope_position_delta: 0,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -308,5 +493,6 @@ impl Qwen4Cache {
         for layer in &mut self.layers {
             layer.reset();
         }
+        self.mrope_position_delta = 0;
     }
 }

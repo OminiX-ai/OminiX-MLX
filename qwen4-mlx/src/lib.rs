@@ -20,18 +20,27 @@ pub mod cache;
 pub mod config;
 pub mod deltanet;
 pub mod hc;
+pub mod integration;
 pub mod model;
 pub mod moe;
 pub mod norm;
 pub mod qsa;
 
-pub use cache::{DeltaNetCache, LayerCache, PleLayerCache, QsaCache, QsaIndexerCache, Qwen4Cache};
+pub use cache::{
+    DeltaNetCache, DeltaNetSpeculativeSnapshot, LayerCache, PleLayerCache, QsaCache,
+    QsaIndexerCache, QsaIndexerSpeculativeSnapshot, QsaKvCache, Qwen4Cache,
+};
 pub use config::{
     EosTokenId, LayerType, ModuleQuantConfig, MtpConfig, QuantConfig, Qwen4MoeConfig,
     Qwen4TextConfig, Qwen4VisionConfig, RopeParameters,
 };
 pub use deltanet::GatedDeltaNet;
 pub use hc::{expand_streams, inject_residual, GatedResidual};
+pub use integration::{
+    is_mtp_weight_key, is_ple_ngram_shard_key, is_ple_small_weight_key, is_vision_weight_key,
+    load_model_with_options, load_qwen4_tokenizer, to_ple_load_mode, PleMode, Qwen4LoadOptions,
+    WiredMtpHook, WiredPleHook,
+};
 pub use mlx_rs_core::{
     error::{Error, Result},
     load_tokenizer,
@@ -42,7 +51,23 @@ pub use model::{
 };
 pub use moe::{SharedMlp, SparseMoeBlock, SwitchGlu, SwitchLinear};
 pub use norm::{OutputGateAct, Qwen4RmsNorm, RmsNormGated};
-pub use qsa::{QsaAttention, QsaIndexer, QsaSelection};
+pub use qsa::{QsaAttention, QsaIndexer, QsaRopeInput, QsaSelection};
+
+// Re-export wired `qwen4-ple-mtp` and `qwen4-vision` public surfaces for single-crate callers.
+pub use qwen4_ple_mtp::tokenizer::{IMAGE_PAD_ID, VIDEO_PAD_ID, VISION_END_ID, VISION_START_ID};
+pub use qwen4_ple_mtp::{
+    parse_assistant_response_ids, parse_assistant_response_text, stop_token_ids, ChatMessage,
+    ChatOptions, ChatRole, ContentPart, MessageContent, MtpSpeculativeDecoder, MtpTargetModel,
+    ParsedAssistantResponse, ParsedToolCall, PleCache, PleConfig, PleLoadMode, Qwen4ChatEncoder,
+    Qwen4MtpModule, Qwen4PleLayer, Qwen4Tokenizer, Qwen4TokenizerProtocol, ReasoningEffort,
+    SpeculativeConfig, SpeculativeRoundResult, SpeculativeStats, StreamingDelta,
+    StreamingResponseParser, ToolArguments, ToolCall, ToolDefinition, ENDOFTEXT_ID, IM_END_ID,
+    IM_START_ID, THINK_END_ID, THINK_START_ID,
+};
+pub use qwen4_vision::{
+    MropeConfig, PreprocessedVision, PreprocessorConfig, Qwen4VisionTower, VisionConfig,
+    VisionOutput,
+};
 
 use mlx_rs::{
     argmax_axis, array, categorical,

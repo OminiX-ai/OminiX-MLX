@@ -121,9 +121,8 @@ impl Qwen4GatedResidual {
         let l = shape[1];
         let hc = self.hc_count as i32;
         let h = self.hidden_size as i32;
-        let inv_hc = Array::from_f32(1.0 / (self.hc_count as f32));
-
         let normed = self.hc_norm.forward(hyper_input)?;
+        let inv_hc = Array::from_f32(1.0 / (self.hc_count as f32)).as_dtype(normed.dtype())?;
         let down = self.input_mix_weight_down.forward(&normed)?;
         let mix_mid = nn::silu(down.multiply(&inv_hc)?)?;
         let mix_w = sigmoid(&self.input_mix_weight_up.forward(&mix_mid)?)?
@@ -134,7 +133,8 @@ impl Qwen4GatedResidual {
         let inject = match self.block_inject_weight.as_mut() {
             Some(proj) => {
                 let raw = proj.forward(&normed)?.multiply(&inv_hc)?;
-                let w = sigmoid(&raw)?.multiply(Array::from_f32(2.0))?;
+                let two = Array::from_f32(2.0).as_dtype(raw.dtype())?;
+                let w = sigmoid(&raw)?.multiply(&two)?;
                 Some(w)
             }
             None => None,

@@ -820,6 +820,25 @@ impl SafetensorFileMmap {
         Ok(())
     }
 
+    /// Copy an entire small tensor (any rank, e.g. 1D `[1]` `weight_scale`) directly from mmap.
+    fn copy_tensor_array(&self, key: &str) -> Result<Array> {
+        let entry = self.entry(key)?;
+        let dtype = SsdDtype::parse(&entry.dtype)?;
+        let num_elems: usize = entry.shape.iter().copied().product();
+        let expected_bytes = num_elems * dtype.item_size();
+        let actual_bytes = entry.data_offsets[1] - entry.data_offsets[0];
+        if actual_bytes != expected_bytes {
+            return Err(Error::Ple(format!(
+                "PLE tensor {key} byte size mismatch: expected {expected_bytes}, got {actual_bytes}"
+            )));
+        }
+        let start = self.data_start + entry.data_offsets[0];
+        let end = self.data_start + entry.data_offsets[1];
+        let bytes = &self.mmap.as_slice()[start..end];
+        let shape: Vec<i32> = entry.shape.iter().map(|&d| d as i32).collect();
+        bytes_to_mlx_array_with_shape(bytes, dtype, &shape)
+    }
+
     /// Copy only the bytes for `local_rows` out of the mmap into a contiguous buffer.
     fn copy_rows(&self, key: &str, local_rows: &[usize]) -> Result<(Vec<u8>, SsdDtype, usize)> {
         let entry = self.entry(key)?;
@@ -859,40 +878,52 @@ impl SafetensorFileMmap {
 
 /// Convert raw little-endian bytes copied from a safetensors mmap into an `mlx_rs::Array`.
 fn bytes_to_mlx_array(bytes: &[u8], dtype: SsdDtype, rows: usize, cols: usize) -> Result<Array> {
-    let shape = [rows as i32, cols as i32];
+    bytes_to_mlx_array_with_shape(bytes, dtype, &[rows as i32, cols as i32])
+}
+
+/// Convert raw little-endian bytes copied from a safetensors mmap into an `mlx_rs::Array`
+/// of arbitrary `shape`.
+fn bytes_to_mlx_array_with_shape(
+    bytes: &[u8],
+    dtype: SsdDtype,
+    shape: &[i32],
+) -> Result<Array> {
     match dtype {
         SsdDtype::F32 => {
             let vals: Vec<f32> = bytes
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
-            Ok(Array::from_slice(&vals, &shape))
+            Ok(Array::from_slice(&vals, shape))
         }
         SsdDtype::F16 => {
             let vals: Vec<f16> = bytes
                 .chunks_exact(2)
                 .map(|c| f16::from_bits(u16::from_le_bytes([c[0], c[1]])))
                 .collect();
-            Ok(Array::from_slice(&vals, &shape))
+            Ok(Array::from_slice(&vals, shape))
         }
         SsdDtype::Bf16 => {
             let vals: Vec<bf16> = bytes
                 .chunks_exact(2)
                 .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])))
                 .collect();
-            Ok(Array::from_slice(&vals, &shape))
+            Ok(Array::from_slice(&vals, shape))
         }
         SsdDtype::U32 => {
             let vals: Vec<u32> = bytes
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
-            Ok(Array::from_slice(&vals, &shape))
+            Ok(Array::from_slice(&vals, shape))
         }
         SsdDtype::F8E4M3 => {
             // Decode IEEE E4M3FN (1 sign, 4 exp bias 7, 3 mantissa, 0x7f/0xff = NaN) to bf16.
-            let vals: Vec<bf16> = bytes.iter().map(|&b| bf16::from_f32(decode_f8_e4m3fn(b))).collect();
-            Ok(Array::from_slice(&vals, &shape))
+            let vals: Vec<bf16> = bytes
+                .iter()
+                .map(|&b| bf16::from_f32(decode_f8_e4m3fn(b)))
+                .collect();
+            Ok(Array::from_slice(&vals, shape))
         }
     }
 }
@@ -1067,16 +1098,14 @@ impl SsdShardedEmbedding {
             shard_offsets.push(shard_offsets.last().unwrap() + expected_rows);
         }
 
-        // Load optional shared weight_scale scalar ([1]) if present in the checkpoint.
+        // Load optional shared weight_scale scalar ([1]) directly from mmap (zero shard load).
         let mut weight_scale = None;
         for p in &prefixes {
             let ws_key = format!("{p}.weight_scale");
             if let Some(fname) = weight_map.get(&ws_key) {
-                let mut loaded = Array::load_safetensors(model_dir.join(fname))?;
-                if let Some(arr) = loaded.remove(&ws_key) {
-                    weight_scale = Some(arr);
-                    break;
-                }
+                let ws_mmap = get_mmap(fname)?;
+                weight_scale = Some(ws_mmap.copy_tensor_array(&ws_key)?);
+                break;
             }
         }
 
@@ -1549,6 +1578,33 @@ impl Qwen4PleLayer {
             weight_scale,
         )?);
         Self::build_with_backend(config, &ple_prefix, weights, quant, backend)
+    }
+
+    /// Build an SSD-offloaded `Qwen4PleLayer` using pre-loaded small non-shard PLE tensors
+    /// (`key_proj`, `value_proj`, `norm_*`, `conv1d`, `layer_multipliers`, `ngram_heads_*`),
+    /// avoiding reopening large shard files that contain both LM weights and PLE shards.
+    pub fn load_ssd_from_weights(
+        config: PleConfig,
+        model_dir: &Path,
+        small_weights: &HashMap<String, Array>,
+        quant: Option<&QuantConfig>,
+    ) -> Result<Self> {
+        config.validate()?;
+        let ple_prefix = resolve_ple_prefix(small_weights, config.layer_idx)?;
+        let (_, _, _, _, shard_sizes) = config.table_layout()?;
+        let ssd = SsdShardedEmbedding::open(
+            model_dir,
+            config.layer_idx,
+            &shard_sizes,
+            config.head_dim(),
+        )?;
+        Self::build_with_backend(
+            config,
+            &ple_prefix,
+            small_weights,
+            quant,
+            NgramEmbeddingBackend::Ssd(ssd),
+        )
     }
 
     /// Build a `Qwen4PleLayer` from a sharded checkpoint directory on disk using either

@@ -34,9 +34,20 @@ use mlx_rs::{
 };
 use mlx_rs_core::{cache::KeyValueCache, utils::create_causal_mask};
 
-use crate::cache::{QsaCache, QsaIndexerCache};
+use crate::cache::{QsaCache, QsaIndexerCache, QsaIndexerSpeculativeSnapshot};
 use crate::config::Qwen4TextConfig;
 use crate::norm::Qwen4RmsNorm;
+
+/// Rotary position embedding input for [`QsaAttention`] and [`QsaIndexer`].
+#[derive(Debug, Clone, Copy)]
+pub enum QsaRopeInput<'a> {
+    /// Standard 1D scalar position offset (fast `nn::Rope` path; also used after multimodal
+    /// prefill with `cache.kv.offset() + cache.mrope_position_delta`).
+    Offset(i32),
+    /// Precomputed 3D interleaved M-RoPE `(cos, sin)` (`[B, S, rotary_dim]`, float32)
+    /// from [`qwen4_vision::compute_mrope_cos_sin`].
+    MRope { cos: &'a Array, sin: &'a Array },
+}
 
 /// Threshold above which `B == 1` prefill switches from dense `[B, 1, S, kv_len]`
 /// selection masking to chunked per-query-block KV gather (avoiding O(S * kv_len) mask RAM).
@@ -130,25 +141,27 @@ impl QsaIndexer {
         x: &Array,
         cache: &mut QsaIndexerCache,
     ) -> Result<Option<QsaSelection>, Exception> {
-        let shape = x.shape();
+        let offset = cache.total_len;
+        self.forward_with_options(x, cache, QsaRopeInput::Offset(offset), 0, false)
+    }
+
+    /// Compress `raw_k` (`[B, S, head_dim]`) into `cache`'s block-key buffer and tail.
+    #[allow(non_snake_case)]
+    fn ingest_raw_keys(
+        &mut self,
+        raw_k: &Array,
+        cache: &mut QsaIndexerCache,
+        mrope_cos_sin: Option<(&Array, &Array)>,
+        rope_pos_delta: i32,
+    ) -> Result<(), Exception> {
+        let shape = raw_k.shape();
         let B = shape[0];
         let S = shape[1];
         let r = self.compress_ratio;
+        let prev_tail_len = cache.tail.as_ref().map(|t| t.shape()[1]).unwrap_or(0);
 
-        // 1. Project fused indexer Q and K
-        let qk = self.index_qk_proj.forward(x)?; // [B, S, (n_heads + 1) * head_dim]
-        let split = self.n_heads * self.head_dim;
-        let q_raw = qk
-            .index((.., .., ..split))
-            .reshape(&[B, S, self.n_heads, self.head_dim])?;
-        let raw_k = qk
-            .index((.., .., split..))
-            .reshape(&[B, S, self.head_dim])?;
-
-        // 2. Ingest raw keys into compressed block cache (always updated, even below budget!)
-        let offset = cache.total_len;
         let combined = match cache.tail.take() {
-            Some(prev_tail) => concatenate_axis(&[&prev_tail, &raw_k], 1)?,
+            Some(prev_tail) => concatenate_axis(&[&prev_tail, raw_k], 1)?,
             None => raw_k.clone(),
         };
         let combined_len = combined.shape()[1];
@@ -160,18 +173,45 @@ impl QsaIndexer {
             let complete = combined
                 .index((.., ..num_new_blocks * r, ..))
                 .reshape(&[B, num_new_blocks, r, self.head_dim])?;
-            // Mean pool in Float32, cast back, apply k_layernorm, then RoPE at block start
-            // position = (prev_blocks + i) * compress_ratio
             let pooled = complete
                 .as_dtype(Dtype::Float32)?
                 .mean_axes(&[2], false)?
                 .as_dtype(raw_k.dtype())?;
             let normed = self.k_layernorm.forward(&pooled)?; // [B, num_new_blocks, D]
             let normed_4d = normed.reshape(&[B, 1, num_new_blocks, self.head_dim])?;
-            let roped = self
-                .block_rope
-                .forward(nn::RopeInput::from((&normed_4d, prev_blocks)))?
-                .reshape(&[B, num_new_blocks, self.head_dim])?;
+
+            let roped = if let (Some((cos, sin)), 0) = (mrope_cos_sin, prev_tail_len) {
+                // Multimodal prefill: gather block-start (cos, sin) at indices 0, r, 2r, ...
+                let starts = arange_i32(0, num_new_blocks * r, r)?;
+                let b_cos = take_axis(cos, &starts, 1)?;
+                let b_sin = take_axis(sin, &starts, 1)?;
+                let (rot, _) =
+                    qwen4_vision::apply_partial_mrope(&normed_4d, None, &b_cos, &b_sin)
+                        .map_err(|e| Exception::custom(format!("QsaIndexer M-RoPE error: {e}")))?;
+                rot.reshape(&[B, num_new_blocks, self.head_dim])?
+            } else if rope_pos_delta == 0 {
+                self.block_rope
+                    .forward(nn::RopeInput::from((&normed_4d, prev_blocks)))?
+                    .reshape(&[B, num_new_blocks, self.head_dim])?
+            } else if num_new_blocks == 1 {
+                let start_pos = prev_blocks * r + rope_pos_delta;
+                self.rope
+                    .forward(nn::RopeInput::from((&normed_4d, start_pos)))?
+                    .reshape(&[B, num_new_blocks, self.head_dim])?
+            } else {
+                // General multi-block decode with non-zero M-RoPE delta: rotate each block at its exact start position.
+                let mut parts = Vec::with_capacity(num_new_blocks as usize);
+                for bi in 0..num_new_blocks {
+                    let b_slice = normed_4d.index((.., .., bi..(bi + 1), ..));
+                    let start_pos = (prev_blocks + bi) * r + rope_pos_delta;
+                    parts.push(
+                        self.rope
+                            .forward(nn::RopeInput::from((&b_slice, start_pos)))?
+                            .reshape(&[B, 1, self.head_dim])?,
+                    );
+                }
+                concatenate_axis(&parts, 1)?
+            };
             cache.append_blocks(&roped)?;
         }
 
@@ -179,6 +219,76 @@ impl QsaIndexer {
             cache.tail = Some(combined.index((.., num_new_blocks * r.., ..)));
         }
         cache.total_len += S;
+        Ok(())
+    }
+
+    /// Roll back [`QsaIndexerCache`] after accepting `accepted` draft tokens out of a
+    /// speculative verify window (retaining `accepted + 1` tokens).
+    pub fn rollback_cache(
+        &mut self,
+        cache: &mut QsaIndexerCache,
+        accepted: usize,
+        rope_pos_delta: i32,
+    ) -> Result<(), Exception> {
+        let snap = cache.speculative_snapshot.take().ok_or_else(|| {
+            Exception::custom(
+                "QsaIndexer::rollback_cache called without active speculative snapshot",
+            )
+        })?;
+        let window = snap.raw_k_window.shape()[1] as usize;
+        if accepted >= window {
+            return Err(Exception::custom(format!(
+                "QsaIndexer::rollback_cache accepted ({accepted}) >= verify window ({window})"
+            )));
+        }
+        cache.restore_pre_verify(snap.prev_block_count, snap.prev_tail, snap.prev_total_len);
+        let retained = (accepted + 1) as i32;
+        let retained_k = snap.raw_k_window.index((.., ..retained, ..));
+        self.ingest_raw_keys(&retained_k, cache, None, rope_pos_delta)
+    }
+
+    /// Update the compressed block-key cache with optional 3D M-RoPE and optional speculative
+    /// rollback snapshot capture.
+    #[allow(non_snake_case)]
+    pub fn forward_with_options(
+        &mut self,
+        x: &Array,
+        cache: &mut QsaIndexerCache,
+        rope_input: QsaRopeInput<'_>,
+        rope_pos_delta: i32,
+        capture_snapshot: bool,
+    ) -> Result<Option<QsaSelection>, Exception> {
+        let shape = x.shape();
+        let B = shape[0];
+        let S = shape[1];
+        let r = self.compress_ratio;
+        cache.speculative_snapshot = None;
+
+        // 1. Project fused indexer Q and K
+        let qk = self.index_qk_proj.forward(x)?; // [B, S, (n_heads + 1) * head_dim]
+        let split = self.n_heads * self.head_dim;
+        let q_raw = qk
+            .index((.., .., ..split))
+            .reshape(&[B, S, self.n_heads, self.head_dim])?;
+        let raw_k = qk
+            .index((.., .., split..))
+            .reshape(&[B, S, self.head_dim])?;
+
+        // 2. Capture pre-verify snapshot if requested, then ingest raw keys into block cache
+        let offset = cache.total_len;
+        if capture_snapshot {
+            cache.speculative_snapshot = Some(QsaIndexerSpeculativeSnapshot {
+                prev_block_count: cache.num_blocks(),
+                prev_tail: cache.tail.clone(),
+                prev_total_len: cache.total_len,
+                raw_k_window: raw_k.clone(),
+            });
+        }
+        let mrope_cs = match rope_input {
+            QsaRopeInput::MRope { cos, sin } => Some((cos, sin)),
+            QsaRopeInput::Offset(_) => None,
+        };
+        self.ingest_raw_keys(&raw_k, cache, mrope_cs, rope_pos_delta)?;
         let kv_len = cache.total_len;
 
         // 3. Fast path: all visible tokens fit within indexer_budget
@@ -196,10 +306,17 @@ impl QsaIndexer {
             .q_layernorm
             .forward(&q_raw)?
             .transpose_axes(&[0, 2, 1, 3])?; // [B, n_heads, S, D]
-        let q = self
-            .rope
-            .forward(nn::RopeInput::from((&q, offset)))?
-            .as_dtype(Dtype::Float32)?;
+        let q = match rope_input {
+            QsaRopeInput::Offset(pos_offset) => self
+                .rope
+                .forward(nn::RopeInput::from((&q, pos_offset)))?
+                .as_dtype(Dtype::Float32)?,
+            QsaRopeInput::MRope { cos, sin } => {
+                let (q_rot, _) = qwen4_vision::apply_partial_mrope(&q, None, cos, sin)
+                    .map_err(|e| Exception::custom(format!("QsaIndexer M-RoPE error: {e}")))?;
+                q_rot.as_dtype(Dtype::Float32)?
+            }
+        };
 
         // block_keys: [B, n_blocks, D] -> k_t: [B, 1, D, n_blocks]
         let k_t = block_keys
@@ -353,6 +470,21 @@ impl QsaAttention {
     /// Forward pass through QSA with KV cache + MQA Lightning Indexer cache.
     #[allow(non_snake_case)]
     pub fn forward(&mut self, x: &Array, cache: &mut QsaCache) -> Result<Array, Exception> {
+        let offset = cache.kv.offset();
+        self.forward_with_options(x, cache, QsaRopeInput::Offset(offset), 0, false)
+    }
+
+    /// Forward pass through QSA supporting 3D interleaved M-RoPE (multimodal prefill),
+    /// post-multimodal position delta offsets, and optional speculative rollback snapshots.
+    #[allow(non_snake_case)]
+    pub fn forward_with_options(
+        &mut self,
+        x: &Array,
+        cache: &mut QsaCache,
+        rope_input: QsaRopeInput<'_>,
+        rope_pos_delta: i32,
+        capture_snapshot: bool,
+    ) -> Result<Array, Exception> {
         let shape = x.shape();
         let B = shape[0];
         let S = shape[1];
@@ -382,16 +514,32 @@ impl QsaAttention {
         let q = self.q_norm.forward(&q_raw)?.transpose_axes(&[0, 2, 1, 3])?;
         let k = self.k_norm.forward(&k_raw)?.transpose_axes(&[0, 2, 1, 3])?;
 
-        // 3. Partial RoPE with cache offset
-        let q = self.rope.forward(nn::RopeInput::from((&q, offset)))?;
-        let k = self.rope.forward(nn::RopeInput::from((&k, offset)))?;
+        // 3. Partial RoPE (1D offset or 3D interleaved M-RoPE)
+        let (q, k) = match rope_input {
+            QsaRopeInput::Offset(pos_offset) => {
+                let q = self.rope.forward(nn::RopeInput::from((&q, pos_offset)))?;
+                let k = self.rope.forward(nn::RopeInput::from((&k, pos_offset)))?;
+                (q, k)
+            }
+            QsaRopeInput::MRope { cos, sin } => {
+                let (q, k_opt) = qwen4_vision::apply_partial_mrope(&q, Some(&k), cos, sin)
+                    .map_err(|e| Exception::custom(format!("QsaAttention M-RoPE error: {e}")))?;
+                (q, k_opt.expect("k passed to apply_partial_mrope"))
+            }
+        };
 
         // 4. Update KV cache -> full cached keys & values [B, n_kv_heads, kv_len, D]
         let (keys, values) = cache.kv.update_and_fetch(k, v)?;
         let kv_len = keys.shape()[2];
 
         // 5. Run MQA Lightning Indexer
-        let selection = self.indexer.forward(x, &mut cache.indexer)?;
+        let selection = self.indexer.forward_with_options(
+            x,
+            &mut cache.indexer,
+            rope_input,
+            rope_pos_delta,
+            capture_snapshot,
+        )?;
 
         // 6. Execute sparse or dense causal attention
         let attn_out = match selection {

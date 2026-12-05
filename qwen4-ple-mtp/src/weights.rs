@@ -112,14 +112,19 @@ pub fn load_selected_weights(
             by_file.entry(fname.clone()).or_default().push(key.clone());
         }
     }
+    let mut shard_files: Vec<(String, Vec<String>)> = by_file.into_iter().collect();
+    shard_files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out = HashMap::with_capacity(keys.len());
-    for (fname, wanted) in by_file {
-        let mut loaded = Array::load_safetensors(model_dir.join(&fname))?;
-        for k in wanted {
-            if let Some(arr) = loaded.remove(&k) {
-                out.insert(k, arr);
+    for (fname, wanted) in shard_files {
+        {
+            let mut loaded = Array::load_safetensors(model_dir.join(&fname))?;
+            for k in wanted {
+                if let Some(arr) = loaded.remove(&k) {
+                    out.insert(k, arr);
+                }
             }
         }
+        mlx_rs_core::memory::clear_cache();
     }
     Ok(out)
 }

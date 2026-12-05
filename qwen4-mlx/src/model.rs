@@ -13,6 +13,7 @@ use mlx_rs::{
     quantization::MaybeQuantized,
     Array,
 };
+use mlx_rs_core::cache::KeyValueCache;
 use mlx_rs_core::error::Error;
 type CoreResult<T> = mlx_rs_core::error::Result<T>;
 use serde::Deserialize;
@@ -23,7 +24,7 @@ use crate::deltanet::{normalize_conv1d_weight, GatedDeltaNet};
 use crate::hc::{expand_streams, inject_residual, GatedResidual};
 use crate::moe::{SharedMlp, SparseMoeBlock, SwitchGlu, SwitchLinear};
 use crate::norm::{OutputGateAct, Qwen4RmsNorm, RmsNormGated};
-use crate::qsa::{build_qsa_rope, QsaAttention, QsaIndexer};
+use crate::qsa::{build_qsa_rope, QsaAttention, QsaIndexer, QsaRopeInput};
 
 // ============================================================================
 // Extension Hooks for PLE (Layer 1/2 N-gram) and MTP (Speculative Draft Head)
@@ -47,6 +48,20 @@ pub trait PleHook: Send {
         input_ids: &Array,
         cache: &mut PleLayerCache,
     ) -> Result<Array, Exception>;
+
+    /// Compute the PLE residual with optional speculative verification snapshot capture.
+    ///
+    /// Default implementation delegates to [`Self::forward_layer`].
+    fn forward_layer_with_verify(
+        &mut self,
+        layer_idx: usize,
+        hidden_states: &Array,
+        input_ids: &Array,
+        cache: &mut PleLayerCache,
+        _target_verify: bool,
+    ) -> Result<Array, Exception> {
+        self.forward_layer(layer_idx, hidden_states, input_ids, cache)
+    }
 }
 
 /// Detailed forward output exposing intermediate hidden states required by
@@ -146,6 +161,22 @@ impl DecoderLayer {
         cache: &mut LayerCache,
         ple_hook: Option<&mut dyn PleHook>,
     ) -> Result<Array, Exception> {
+        self.forward_with_options(hidden_states, input_ids, cache, ple_hook, None, 0, false)
+    }
+
+    /// Run one decoder layer with optional 3D M-RoPE `(cos, sin)`, post-multimodal M-RoPE
+    /// position delta, and optional speculative verification rollback snapshot capture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_options(
+        &mut self,
+        hidden_states: &Array,
+        input_ids: Option<&Array>,
+        cache: &mut LayerCache,
+        ple_hook: Option<&mut dyn PleHook>,
+        mrope_cos_sin: Option<(&Array, &Array)>,
+        mrope_position_delta: i32,
+        capture_verify: bool,
+    ) -> Result<Array, Exception> {
         // 1. Optional PLE hook before attn_hyper_connection
         let h = if let (Some(hook), Some(ids)) = (ple_hook, input_ids) {
             if hook.has_layer(self.layer_idx) {
@@ -157,7 +188,13 @@ impl DecoderLayer {
                         ));
                     }
                 };
-                let delta = hook.forward_layer(self.layer_idx, hidden_states, ids, ple_cache)?;
+                let delta = hook.forward_layer_with_verify(
+                    self.layer_idx,
+                    hidden_states,
+                    ids,
+                    ple_cache,
+                    capture_verify,
+                )?;
                 hidden_states.add(&delta)?
             } else {
                 hidden_states.clone()
@@ -169,8 +206,22 @@ impl DecoderLayer {
         // 2. Attention branch with 4-stream hyper-connection
         let (attn_in, attn_inject) = self.attn_hyper_connection.forward_branch(&h)?;
         let attn_out = match (&mut self.attention, cache) {
-            (AttentionBlock::Linear(dn), LayerCache::Linear(c)) => dn.forward(&attn_in, c)?,
-            (AttentionBlock::Full(qsa), LayerCache::Full(c)) => qsa.forward(&attn_in, c)?,
+            (AttentionBlock::Linear(dn), LayerCache::Linear(c)) => {
+                dn.forward_with_snapshot(&attn_in, c, capture_verify)?
+            }
+            (AttentionBlock::Full(qsa), LayerCache::Full(c)) => {
+                let rope_input = match mrope_cos_sin {
+                    Some((cos, sin)) => QsaRopeInput::MRope { cos, sin },
+                    None => QsaRopeInput::Offset(c.kv.offset() + mrope_position_delta),
+                };
+                qsa.forward_with_options(
+                    &attn_in,
+                    c,
+                    rope_input,
+                    mrope_position_delta,
+                    capture_verify,
+                )?
+            }
             _ => {
                 return Err(Exception::custom(format!(
                     "Cache type mismatch at layer {} ({:?})",
@@ -229,7 +280,28 @@ impl Qwen4TextModel {
         inputs_embeds: &Array,
         ple_input_ids: Option<&Array>,
         cache: &mut Qwen4Cache,
+        ple_hook: Option<&mut dyn PleHook>,
+    ) -> Result<(Array, Array), Exception> {
+        self.forward_embeddings_with_options(
+            inputs_embeds,
+            ple_input_ids,
+            cache,
+            ple_hook,
+            None,
+            false,
+        )
+    }
+
+    /// Run all decoder layers with optional 3D M-RoPE `(cos, sin)` and optional speculative
+    /// verification rollback snapshot capture.
+    pub fn forward_embeddings_with_options(
+        &mut self,
+        inputs_embeds: &Array,
+        ple_input_ids: Option<&Array>,
+        cache: &mut Qwen4Cache,
         mut ple_hook: Option<&mut dyn PleHook>,
+        mrope_cos_sin: Option<(&Array, &Array)>,
+        capture_verify: bool,
     ) -> Result<(Array, Array), Exception> {
         if cache.layers.len() != self.layers.len() {
             return Err(Exception::custom(format!(
@@ -241,11 +313,20 @@ impl Qwen4TextModel {
 
         let mut h = expand_streams(inputs_embeds, self.hc_count)?;
         let mut captured_pre_mixer: Option<Array> = None;
+        let mrope_delta = cache.mrope_position_delta;
 
         for (i, (layer, layer_cache)) in self.layers.iter_mut().zip(cache.layers.iter_mut()).enumerate()
         {
             let hook_ref = ple_hook.as_mut().map(|h| &mut **h as &mut dyn PleHook);
-            h = layer.forward(&h, ple_input_ids, layer_cache, hook_ref)?;
+            h = layer.forward_with_options(
+                &h,
+                ple_input_ids,
+                layer_cache,
+                hook_ref,
+                mrope_cos_sin,
+                mrope_delta,
+                capture_verify,
+            )?;
             if self.mtp_hidden_layer_idx == Some(i) {
                 captured_pre_mixer = Some(h.clone());
             }
@@ -261,13 +342,21 @@ impl Qwen4TextModel {
 // Top-Level Qwen4Model
 // ============================================================================
 
-/// Complete Qwen4-35B-A3B causal language model with pluggable PLE and MTP hooks.
+/// Complete Qwen4-35B-A3B causal multimodal & speculative language model with wired
+/// PLE (`qwen4-ple-mtp`), MTP (`qwen4-ple-mtp`), and Vision (`qwen4-vision`) subsystems.
 pub struct Qwen4Model {
     pub config: Qwen4MoeConfig,
     pub text_model: Qwen4TextModel,
     pub lm_head: Option<MaybeQuantized<nn::Linear>>,
     pub ple_hook: Option<Box<dyn PleHook>>,
     pub mtp_hook: Option<Box<dyn MtpHook>>,
+    /// Loaded native 1-layer Qwen4 MTP module (`mtp.*`), ready for [`Self::take_mtp_module`]
+    /// with [`qwen4_ple_mtp::MtpSpeculativeDecoder`] or single-step [`Self::predict_mtp`].
+    pub mtp_module: Option<qwen4_ple_mtp::Qwen4MtpModule>,
+    /// Loaded 27-layer `qwen4_moe_vision` ViT encoder (`vision_tower.*`).
+    pub vision_tower: Option<qwen4_vision::Qwen4VisionTower>,
+    /// Image/video preprocessing config (`preprocessor_config.json`).
+    pub preprocessor_config: Option<qwen4_vision::PreprocessorConfig>,
 }
 
 impl Qwen4Model {
@@ -293,12 +382,30 @@ impl Qwen4Model {
             lm_head,
             ple_hook: None,
             mtp_hook: None,
+            mtp_module: None,
+            vision_tower: None,
+            preprocessor_config: None,
         })
     }
 
     /// Allocate a fresh hybrid [`Qwen4Cache`] matching this model's layer schedule.
     pub fn make_cache(&self) -> Qwen4Cache {
         Qwen4Cache::new(&self.config.text_config)
+    }
+
+    /// Returns `true` if a PLE hook is attached.
+    pub fn has_ple(&self) -> bool {
+        self.ple_hook.is_some()
+    }
+
+    /// Returns `true` if an MTP module or hook is attached.
+    pub fn has_mtp(&self) -> bool {
+        self.mtp_module.is_some() || self.mtp_hook.is_some()
+    }
+
+    /// Returns `true` if a vision encoder tower is loaded.
+    pub fn has_vision(&self) -> bool {
+        self.vision_tower.is_some()
     }
 
     /// Attach a [`PleHook`] (builder style).
@@ -321,6 +428,27 @@ impl Qwen4Model {
     /// Set or replace the [`MtpHook`].
     pub fn set_mtp_hook(&mut self, hook: Option<Box<dyn MtpHook>>) {
         self.mtp_hook = hook;
+    }
+
+    /// Set or replace the native [`qwen4_ple_mtp::Qwen4MtpModule`].
+    pub fn set_mtp_module(&mut self, mtp: Option<qwen4_ple_mtp::Qwen4MtpModule>) {
+        self.mtp_module = mtp;
+    }
+
+    /// Take the loaded [`qwen4_ple_mtp::Qwen4MtpModule`] out of the model (e.g., to construct
+    /// a [`qwen4_ple_mtp::MtpSpeculativeDecoder`] that borrows `&mut Qwen4Model` as target).
+    pub fn take_mtp_module(&mut self) -> Option<qwen4_ple_mtp::Qwen4MtpModule> {
+        self.mtp_module.take()
+    }
+
+    /// Attach a [`qwen4_vision::Qwen4VisionTower`] and optional preprocessor config.
+    pub fn set_vision_tower(
+        &mut self,
+        tower: Option<qwen4_vision::Qwen4VisionTower>,
+        preprocessor: Option<qwen4_vision::PreprocessorConfig>,
+    ) {
+        self.vision_tower = tower;
+        self.preprocessor_config = preprocessor;
     }
 
     /// Project a single-stream hidden state `[B, L, hidden_size]` to vocabulary logits.
@@ -348,8 +476,25 @@ impl Qwen4Model {
         input_ids: &Array,
         cache: &mut Qwen4Cache,
     ) -> Result<ForwardOutput, Exception> {
+        self.forward_detailed_with_verify(input_ids, cache, false)
+    }
+
+    /// Detailed forward pass with optional transactional cache snapshot capture for
+    /// exact MTP speculative verification rollback.
+    pub fn forward_detailed_with_verify(
+        &mut self,
+        input_ids: &Array,
+        cache: &mut Qwen4Cache,
+        capture_verify: bool,
+    ) -> Result<ForwardOutput, Exception> {
         let inputs_embeds = self.text_model.embed_tokens.forward(input_ids)?;
-        self.forward_with_embeddings(&inputs_embeds, Some(input_ids), cache)
+        self.forward_with_embeddings_and_options(
+            &inputs_embeds,
+            Some(input_ids),
+            cache,
+            None,
+            capture_verify,
+        )
     }
 
     /// Forward pass from pre-computed `inputs_embeds` `[B, L, hidden_size]`
@@ -360,6 +505,19 @@ impl Qwen4Model {
         ple_input_ids: Option<&Array>,
         cache: &mut Qwen4Cache,
     ) -> Result<ForwardOutput, Exception> {
+        self.forward_with_embeddings_and_options(inputs_embeds, ple_input_ids, cache, None, false)
+    }
+
+    /// Forward pass from pre-computed `inputs_embeds` with optional 3D M-RoPE `(cos, sin)`
+    /// and optional speculative verification rollback snapshot capture.
+    pub fn forward_with_embeddings_and_options(
+        &mut self,
+        inputs_embeds: &Array,
+        ple_input_ids: Option<&Array>,
+        cache: &mut Qwen4Cache,
+        mrope_cos_sin: Option<(&Array, &Array)>,
+        capture_verify: bool,
+    ) -> Result<ForwardOutput, Exception> {
         if cache.is_empty() {
             *cache = self.make_cache();
         }
@@ -367,12 +525,15 @@ impl Qwen4Model {
             .ple_hook
             .as_mut()
             .map(|b| &mut **b as &mut dyn PleHook);
-        let (hidden_states, pre_mixer_hidden_states) = self.text_model.forward_embeddings(
-            inputs_embeds,
-            ple_input_ids,
-            cache,
-            ple_ref,
-        )?;
+        let (hidden_states, pre_mixer_hidden_states) =
+            self.text_model.forward_embeddings_with_options(
+                inputs_embeds,
+                ple_input_ids,
+                cache,
+                ple_ref,
+                mrope_cos_sin,
+                capture_verify,
+            )?;
         let logits = self.apply_lm_head(&hidden_states)?;
         Ok(ForwardOutput {
             logits,
@@ -381,22 +542,84 @@ impl Qwen4Model {
         })
     }
 
-    /// Run the attached [`MtpHook`] (if present) using shared `embed_tokens` and `lm_head`.
+    /// Roll back all hybrid layer caches (`DeltaNet`, `QSA KV + Indexer`, and `PLE`) after a
+    /// speculative verify window of length `num_drafts + 1` in which `accepted` draft tokens
+    /// (`0..=num_drafts`) were accepted.
+    pub fn rollback_cache(
+        &mut self,
+        cache: &mut Qwen4Cache,
+        accepted: usize,
+        num_drafts: usize,
+    ) -> Result<(), Exception> {
+        if accepted > num_drafts {
+            return Err(Exception::custom(format!(
+                "rollback_cache accepted ({accepted}) > num_drafts ({num_drafts})"
+            )));
+        }
+        let rejected = (num_drafts - accepted) as i32;
+        let mrope_delta = cache.mrope_position_delta;
+
+        for (layer, layer_cache) in self.text_model.layers.iter_mut().zip(cache.layers.iter_mut()) {
+            match (&mut layer.attention, layer_cache) {
+                (AttentionBlock::Linear(_), LayerCache::Linear(dn_cache)) => {
+                    if dn_cache.speculative_snapshot.is_some() {
+                        dn_cache.rollback(accepted)?;
+                    }
+                    if let Some(ple) = dn_cache.ple.as_mut() {
+                        if let Some(st) = ple.ple_state.as_mut() {
+                            if st.speculative_snapshot.is_some() {
+                                st.rollback(accepted).map_err(|e| {
+                                    Exception::custom(format!("PLE rollback error: {e}"))
+                                })?;
+                            }
+                        }
+                    }
+                }
+                (AttentionBlock::Full(qsa), LayerCache::Full(qsa_cache)) => {
+                    qsa_cache.kv.trim(rejected);
+                    if qsa_cache.indexer.speculative_snapshot.is_some() {
+                        qsa.indexer
+                            .rollback_cache(&mut qsa_cache.indexer, accepted, mrope_delta)?;
+                    }
+                }
+                _ => {
+                    return Err(Exception::custom(format!(
+                        "Cache type mismatch during rollback at layer {}",
+                        layer.layer_idx
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Run the attached [`MtpHook`] or native [`Self::mtp_module`] using shared
+    /// `embed_tokens` and `lm_head`.
     pub fn predict_mtp(
         &mut self,
         trunk_output: &ForwardOutput,
         next_token_ids: &Array,
     ) -> Result<Option<Array>, Exception> {
-        let Some(mtp) = self.mtp_hook.as_mut() else {
-            return Ok(None);
-        };
-        let logits = mtp.predict_next(
-            trunk_output,
-            next_token_ids,
-            &mut self.text_model.embed_tokens,
-            self.lm_head.as_mut(),
-        )?;
-        Ok(Some(logits))
+        if let Some(mtp) = self.mtp_hook.as_mut() {
+            let logits = mtp.predict_next(
+                trunk_output,
+                next_token_ids,
+                &mut self.text_model.embed_tokens,
+                self.lm_head.as_mut(),
+            )?;
+            return Ok(Some(logits));
+        }
+        if let Some(mut mtp) = self.mtp_module.take() {
+            let emb = self.text_model.embed_tokens.forward(next_token_ids)?;
+            let res = mtp
+                .forward(&trunk_output.pre_mixer_hidden_states, &emb, &mut [])
+                .map_err(|e| Exception::custom(format!("MTP forward error: {e}")));
+            self.mtp_module = Some(mtp);
+            let (mixed, _) = res?;
+            let logits = self.apply_lm_head(&mixed)?;
+            return Ok(Some(logits));
+        }
+        Ok(None)
     }
 }
 
@@ -439,28 +662,46 @@ pub fn load_weights_matching(
     if index_path.exists() {
         let json = std::fs::read_to_string(index_path)?;
         let index: WeightIndex = serde_json::from_str(&json)?;
-        let needed_shards: HashSet<&String> = index
+        let mut needed_shards: Vec<&String> = index
             .weight_map
             .iter()
             .filter(|(k, _)| predicate(k))
             .map(|(_, shard)| shard)
+            .collect::<HashSet<_>>()
+            .into_iter()
             .collect();
+        needed_shards.sort();
 
         let mut selected = HashMap::new();
         for shard in needed_shards {
             let shard_path = model_dir.join(shard);
-            let loaded = Array::load_safetensors(&shard_path)?;
-            for (k, v) in loaded {
-                if predicate(&k) {
+            let mut shard_kept: Vec<(String, Array)> = Vec::new();
+            {
+                let loaded = Array::load_safetensors(&shard_path)?;
+                for (k, v) in loaded {
+                    if predicate(&k) {
+                        shard_kept.push((k, v));
+                    }
+                }
+            }
+            if !shard_kept.is_empty() {
+                mlx_rs::transforms::eval(shard_kept.iter().map(|(_, v)| v))?;
+                for (k, v) in shard_kept {
                     selected.insert(k, v);
                 }
             }
+            mlx_rs_core::memory::clear_cache();
         }
         Ok(selected)
     } else {
         let single_path = model_dir.join("model.safetensors");
         let loaded = Array::load_safetensors(&single_path)?;
-        Ok(loaded.into_iter().filter(|(k, _)| predicate(k)).collect())
+        let selected: HashMap<String, Array> =
+            loaded.into_iter().filter(|(k, _)| predicate(k)).collect();
+        if !selected.is_empty() {
+            mlx_rs::transforms::eval(selected.values())?;
+        }
+        Ok(selected)
     }
 }
 
@@ -643,7 +884,11 @@ pub fn load_rms_norm(
     fold_one: bool,
 ) -> CoreResult<Qwen4RmsNorm> {
     let raw = get_weight(weights, key)?;
-    Ok(Qwen4RmsNorm::from_weight(raw, group_size, eps, fold_one)?)
+    let norm = Qwen4RmsNorm::from_weight(raw, group_size, eps, fold_one)?;
+    if fold_one {
+        mlx_rs::transforms::eval([norm.weight.as_ref()])?;
+    }
+    Ok(norm)
 }
 
 /// Load a [`GatedResidual`] hyper-connection module (`attn_hyper_connection`,
@@ -1095,20 +1340,22 @@ pub fn load_model_from_weights(
         lm_head,
         ple_hook: None,
         mtp_hook: None,
+        mtp_module: None,
+        vision_tower: None,
+        preprocessor_config: None,
     })
 }
 
-/// Load a [`Qwen4Model`] from a HuggingFace / MLX checkpoint directory.
-///
-/// Automatically supports:
-/// - Mixed-precision affine 4/6/8-bit quantized checkpoints (`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`)
-/// - Unquantized BF16 checkpoints (`Qwen/Qwen4-35B-A3B`)
-/// - Selective shard loading (skips PLE n-gram shards, vision tower, and MTP weights)
+/// Load a [`Qwen4Model`] from a HuggingFace / MLX checkpoint directory with default options:
+/// - Core mixed-precision affine 4/6/8-bit + BF16 text backbone
+/// - Automatic **SSD-offloaded PLE** whenever `ple_layer_ids` is configured (keeps ~11.9 GiB
+///   n-gram shards on SSD; resident RAM ~20 GiB)
+/// - MTP and Vision opt-in via [`crate::load_model_with_options`].
 pub fn load_model(model_dir: impl AsRef<Path>) -> CoreResult<Qwen4Model> {
-    let model_dir = model_dir.as_ref();
-    let config = Qwen4MoeConfig::from_dir(model_dir)?;
-    let weights = load_weights_matching(model_dir, is_core_text_weight_key)?;
-    load_model_from_weights(config, &weights)
+    crate::integration::load_model_with_options(
+        model_dir,
+        crate::integration::Qwen4LoadOptions::default(),
+    )
 }
 
 // ============================================================================

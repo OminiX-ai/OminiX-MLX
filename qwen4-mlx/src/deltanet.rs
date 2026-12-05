@@ -27,7 +27,7 @@ use mlx_rs::{
     Array, Dtype,
 };
 
-use crate::cache::DeltaNetCache;
+use crate::cache::{DeltaNetCache, DeltaNetSpeculativeSnapshot};
 use crate::config::Qwen4TextConfig;
 use crate::norm::{OutputGateAct, RmsNormGated};
 
@@ -149,11 +149,24 @@ impl GatedDeltaNet {
     /// multi-token prefill/continuation when `L > 1`).
     #[allow(non_snake_case)]
     pub fn forward(&mut self, x: &Array, cache: &mut DeltaNetCache) -> Result<Array, Exception> {
+        self.forward_with_snapshot(x, cache, false)
+    }
+
+    /// Run Gated DeltaNet forward pass, optionally capturing per-step recurrent + conv
+    /// snapshots on `cache` for exact MTP speculative rollback.
+    #[allow(non_snake_case)]
+    pub fn forward_with_snapshot(
+        &mut self,
+        x: &Array,
+        cache: &mut DeltaNetCache,
+        capture_snapshot: bool,
+    ) -> Result<Array, Exception> {
+        cache.speculative_snapshot = None;
         let L = x.shape()[1];
-        if L == 1 {
+        if L == 1 && !capture_snapshot {
             self.forward_step(x, cache)
         } else {
-            self.forward_prefill(x, cache)
+            self.forward_prefill_inner(x, cache, capture_snapshot)
         }
     }
 
@@ -176,7 +189,7 @@ impl GatedDeltaNet {
 
         // 2. Causal depthwise Conv1d + SiLU
         let qkv_cf = qkv.transpose_axes(&[0, 2, 1])?; // [B, conv_dim, 1]
-        let qkv_conv = self.causal_conv1d(&qkv_cf, cache, B, 1)?; // [B, 1, conv_dim]
+        let (qkv_conv, _) = self.causal_conv1d(&qkv_cf, cache, B, 1)?; // [B, 1, conv_dim]
 
         // 3. Split Q, K, V and reshape into heads
         let q = qkv_conv
@@ -230,10 +243,21 @@ impl GatedDeltaNet {
         x: &Array,
         cache: &mut DeltaNetCache,
     ) -> Result<Array, Exception> {
+        self.forward_prefill_inner(x, cache, false)
+    }
+
+    #[allow(non_snake_case)]
+    fn forward_prefill_inner(
+        &mut self,
+        x: &Array,
+        cache: &mut DeltaNetCache,
+        capture_snapshot: bool,
+    ) -> Result<Array, Exception> {
         let shape = x.shape();
         let B = shape[0];
         let L = shape[1];
         let input_dtype = x.dtype();
+        let prev_step = cache.step;
 
         // 1. Batched input projections
         let qkv = self.in_proj_qkv.forward(x)?; // [B, L, conv_dim]
@@ -243,7 +267,7 @@ impl GatedDeltaNet {
 
         // 2. Causal depthwise Conv1d + SiLU (preserving any existing conv_state!)
         let qkv_cf = qkv.transpose_axes(&[0, 2, 1])?; // [B, conv_dim, L]
-        let qkv_conv = self.causal_conv1d(&qkv_cf, cache, B, L)?; // [B, L, conv_dim]
+        let (qkv_conv, conv_combined) = self.causal_conv1d(&qkv_cf, cache, B, L)?; // [B, L, conv_dim]
 
         // 3. Split Q, K, V
         let q = qkv_conv
@@ -296,6 +320,11 @@ impl GatedDeltaNet {
         let k_row_all = k_col_all.transpose_axes(&[0, 1, 2, 4, 3])?; // [B, H, L, 1, K]
 
         let mut outputs = Vec::with_capacity(L as usize);
+        let mut step_states = if capture_snapshot {
+            Vec::with_capacity(L as usize)
+        } else {
+            Vec::new()
+        };
         for t in 0..L {
             let decay_t = decay_all.index((.., .., t, .., ..));
             let k_t = k_col_all.index((.., .., t, .., ..));
@@ -310,12 +339,31 @@ impl GatedDeltaNet {
             state_t = state_t.add(delta.matmul(&k_row)?)?;
             outputs.push(state_t.matmul(&q_t)?);
 
+            if capture_snapshot {
+                step_states.push(state_t.transpose_axes(&[0, 1, 3, 2])?);
+            }
+
             if L > EVAL_INTERVAL && (t + 1) % EVAL_INTERVAL == 0 {
                 async_eval([&state_t])?;
             }
         }
 
-        cache.state = Some(state_t.transpose_axes(&[0, 1, 3, 2])?);
+        let final_state = if capture_snapshot {
+            let last = step_states
+                .last()
+                .cloned()
+                .expect("verify window L >= 1");
+            cache.speculative_snapshot = Some(DeltaNetSpeculativeSnapshot {
+                conv_combined,
+                conv_state_len: self.conv_kernel_size - 1,
+                step_states,
+                prev_step,
+            });
+            last
+        } else {
+            state_t.transpose_axes(&[0, 1, 3, 2])?
+        };
+        cache.state = Some(final_state);
         cache.step += L;
 
         let out = stack_axis(&outputs, 2)?
@@ -338,7 +386,7 @@ impl GatedDeltaNet {
         cache: &mut DeltaNetCache,
         B: i32,
         L: i32,
-    ) -> Result<Array, Exception> {
+    ) -> Result<(Array, Array), Exception> {
         let K = self.conv_kernel_size;
         let state_len = K - 1;
         let input_dtype = qkv_cf.dtype();
@@ -356,7 +404,7 @@ impl GatedDeltaNet {
         let w = self.conv1d_weight.as_ref();
         let conv_dtype = w.dtype();
         let combined_c = if combined.dtype() == conv_dtype {
-            combined
+            combined.clone()
         } else {
             combined.as_dtype(conv_dtype)?
         };
@@ -375,11 +423,12 @@ impl GatedDeltaNet {
             nn::silu(acc)?.transpose_axes(&[0, 2, 1])? // [B, L, conv_dim]
         };
 
-        if out.dtype() == input_dtype {
-            Ok(out)
+        let out = if out.dtype() == input_dtype {
+            out
         } else {
-            out.as_dtype(input_dtype)
-        }
+            out.as_dtype(input_dtype)?
+        };
+        Ok((out, combined))
     }
 
     /// Single-step delta-rule recurrence in Float32.
