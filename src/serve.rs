@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use crate::{
     dist::Group,
     model::{Batch, RankModel, RoundPolicy, Sampling, Session},
+    vision::{VisionEmbeds, IMAGE_TOKEN_ID},
 };
 
 /// `DSV41_SERVE_TIME=1`: admissions timed by part (the stable part waited for) on stderr.
@@ -34,18 +35,31 @@ fn slow_step(t: std::time::Instant, sessions: usize, tokens: usize) {
     }
 }
 
+/// Partial-prefix SWA Bounded Replay slice specification attached to `Op::Admit`, `Op::ReadPart`, or `Op::WarmPrefix`:
+/// slices a longer cached `Session` back to `pos` (aligned to `kv_ratio_lcm`, e.g. even), keeping global CSA2
+/// compressed KV + index keys up to `pos / ratio` and rebuilding exact Engram history from `prev` (the <= 3 tokens
+/// immediately preceding `pos`). The caller must then feed at least `window` (128) tokens to reconstruct all 40 SWA rings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SliceAt {
+    pub pos: i32,
+    pub prev: Vec<i32>,
+}
+
 /// One operation of the serving loop.
 #[derive(Clone, Debug)]
 pub enum Op {
-    /// A request's prompt into `slot`: the cache entry `from` (a session that read a prefix of the prompt) or a fresh
-    /// session reads `stable` (the rest of the prompt's stable part); that session is kept as cache entry `keep`; it
-    /// reads `suffix` and samples the first token.
-    Admit { slot: i32, from: Option<u64>, stable: Vec<i32>, suffix: Vec<i32>, keep: Option<u64>, sampling: Sampling },
+    /// A request's prompt into `slot`: the cache entry `from` (a session that read a prefix of the prompt, optionally
+    /// sliced back via `slice` for partial-prefix SWA Bounded Replay) or a fresh session reads `stable` (the rest of
+    /// the prompt's stable part); that session is kept as cache entry `keep`; it reads `suffix` and samples the first token.
+    /// Optional `vision` carries precomputed BF16 vision embeddings `[N_img, 5120]` covering `stable` then `suffix`.
+    Admit { slot: i32, from: Option<u64>, slice: Option<SliceAt>, stable: Vec<i32>, suffix: Vec<i32>, keep: Option<u64>, sampling: Sampling, vision: Option<VisionEmbeds> },
     /// Boundary admission: a run of a long read's calls (`widths`, as `model::prompt_call_widths` gave them for the
-    /// whole stable part) into `slot`'s pending session, started from cache entry `from` (or fresh) at the first part;
-    /// `last_defers` when the read's last call is still to come; `next`: the next part's first call, whose Engram rows
-    /// are read behind this part's last call for it. The `Admit` that follows (no stable tokens) resumes the session.
-    ReadPart { slot: i32, from: Option<u64>, tokens: Vec<i32>, widths: Vec<usize>, last_defers: bool, next: Vec<i32> },
+    /// whole stable part) into `slot`'s pending session, started from cache entry `from` (or fresh, optionally sliced
+    /// via `slice`) at the first part; `last_defers` when the read's last call is still to come; `next`: the next
+    /// part's first call, whose Engram rows are read behind this part's last call for it. The `Admit` that follows
+    /// (no stable tokens) resumes the session.
+    /// Optional `vision` carries precomputed BF16 vision embeddings for any `IMAGE_TOKEN_ID` tokens inside `tokens`.
+    ReadPart { slot: i32, from: Option<u64>, slice: Option<SliceAt>, tokens: Vec<i32>, widths: Vec<usize>, last_defers: bool, next: Vec<i32>, vision: Option<VisionEmbeds> },
     /// One decode step for these slots: a DSpark round for a slot alone (with the drafter loaded), else one batched
     /// step.
     Step { slots: Vec<i32> },
@@ -73,6 +87,12 @@ pub enum Op {
     PromoteRam { from: u64, to: u64 },
     /// Drop evicted L1.5 striped RAM entries across all ranks in lockstep.
     EvictStripedRam { entries: Vec<u64> },
+    /// ADR 0006: Pull a prefix's KV stripe(s) in parallel from the peer TP pair over idle TB5 links
+    /// (`ms003 <- ms001`, `ms004 <- ms002`), reconstruct via intra-pair `all_gather`, and install into L1 `entry`.
+    LoadPeer { entry: u64, hash: String, expected_epoch: u64 },
+    /// Pre-warm a shared prefix into L1 KV cache entry `keep` without consuming a decode slot or sampling a token
+    /// (`POST /v1/responses` `generate: false` warm-up and single-flight shared-prefix coalescing).
+    WarmPrefix { from: Option<u64>, slice: Option<SliceAt>, tokens: Vec<i32>, keep: u64, vision: Option<VisionEmbeds> },
     /// The shapes a server meets compiled before it serves (prompt widths with and without row groups, the drafter's
     /// verify widths, batched steps of every width).
     Warm,
@@ -85,12 +105,31 @@ pub enum Op {
 impl Op {
     /// One JSON line (the control channel's message).
     pub fn to_line(&self) -> String {
-        let v = match self {
-            Op::Admit { slot, from, stable, suffix, keep, sampling } => {
-                json!({"op": "admit", "slot": slot, "from": from, "stable": stable, "suffix": suffix, "keep": keep, "t": sampling.temperature, "seed": sampling.seed})
+        let attach_vision = |o: &mut Value, vision: &Option<VisionEmbeds>| {
+            if let Some(vis) = vision {
+                o["vision_rows"] = json!(vis.rows);
+                o["vision_dim"] = json!(vis.dim);
+                o["vision_bf16"] = json!(vis.to_base64());
             }
-            Op::ReadPart { slot, from, tokens, widths, last_defers, next } => {
-                json!({"op": "read_part", "slot": slot, "from": from, "tokens": tokens, "widths": widths, "last_defers": last_defers, "next": next})
+        };
+        let mut v = match self {
+            Op::Admit { slot, from, slice, stable, suffix, keep, sampling, vision } => {
+                let mut o = json!({"op": "admit", "slot": slot, "from": from, "stable": stable, "suffix": suffix, "keep": keep, "t": sampling.temperature, "seed": sampling.seed});
+                if let Some(sl) = slice {
+                    o["slice_pos"] = json!(sl.pos);
+                    o["slice_prev"] = json!(sl.prev);
+                }
+                attach_vision(&mut o, vision);
+                o
+            }
+            Op::ReadPart { slot, from, slice, tokens, widths, last_defers, next, vision } => {
+                let mut o = json!({"op": "read_part", "slot": slot, "from": from, "tokens": tokens, "widths": widths, "last_defers": last_defers, "next": next});
+                if let Some(sl) = slice {
+                    o["slice_pos"] = json!(sl.pos);
+                    o["slice_prev"] = json!(sl.prev);
+                }
+                attach_vision(&mut o, vision);
+                o
             }
             Op::Step { slots } => json!({"op": "step", "slots": slots}),
             Op::CopyStep { slot, drafts } => json!({"op": "copy_step", "slot": slot, "drafts": drafts}),
@@ -110,10 +149,23 @@ impl Op {
             Op::DemoteRam { entry } => json!({"op": "demote_ram", "entry": entry}),
             Op::PromoteRam { from, to } => json!({"op": "promote_ram", "from": from, "to": to}),
             Op::EvictStripedRam { entries } => json!({"op": "evict_striped_ram", "entries": entries}),
+            Op::LoadPeer { entry, hash, expected_epoch } => {
+                json!({"op": "load_peer", "entry": entry, "hash": hash, "expected_epoch": expected_epoch})
+            }
+            Op::WarmPrefix { from, slice, tokens, keep, vision } => {
+                let mut o = json!({"op": "warm_prefix", "from": from, "tokens": tokens, "keep": keep});
+                if let Some(sl) = slice {
+                    o["slice_pos"] = json!(sl.pos);
+                    o["slice_prev"] = json!(sl.prev);
+                }
+                attach_vision(&mut o, vision);
+                o
+            }
             Op::Warm => json!({"op": "warm"}),
             Op::Set { name, value } => json!({"op": "set", "name": name, "value": value}),
             Op::Quit => json!({"op": "quit"}),
         };
+        let _ = &mut v;
         let mut s = v.to_string();
         s.push('\n');
         s
@@ -125,22 +177,45 @@ impl Op {
             v[k].as_array().ok_or(format!("{k}: not a list"))?.iter().map(|x| x.as_i64().map(|x| x as i32).ok_or(format!("{k}: not an int"))).collect()
         };
         let int = |k: &str| v[k].as_i64().map(|x| x as i32).ok_or(format!("{k}: not an int"));
+        let slice = || -> Result<Option<SliceAt>, String> {
+            match v["slice_pos"].as_i64() {
+                Some(p) => {
+                    let prev = if v["slice_prev"].is_array() { ints("slice_prev")? } else { Vec::new() };
+                    Ok(Some(SliceAt { pos: p as i32, prev }))
+                }
+                None => Ok(None),
+            }
+        };
+        let vision = || -> Result<Option<VisionEmbeds>, String> {
+            match v["vision_bf16"].as_str() {
+                Some(b64) => {
+                    let rows = v["vision_rows"].as_u64().ok_or("vision_rows: not an int")? as usize;
+                    let dim = v["vision_dim"].as_u64().ok_or("vision_dim: not an int")? as usize;
+                    Ok(Some(VisionEmbeds::from_base64(rows, dim, b64)?))
+                }
+                None => Ok(None),
+            }
+        };
         Ok(match v["op"].as_str().unwrap_or("") {
             "admit" => Op::Admit {
                 slot: int("slot")?,
                 from: v["from"].as_u64(),
+                slice: slice()?,
                 stable: ints("stable")?,
                 suffix: ints("suffix")?,
                 keep: v["keep"].as_u64(),
                 sampling: Sampling { temperature: v["t"].as_f64().unwrap_or(0.0) as f32, seed: v["seed"].as_u64().unwrap_or(0) },
+                vision: vision()?,
             },
             "read_part" => Op::ReadPart {
                 slot: int("slot")?,
                 from: v["from"].as_u64(),
+                slice: slice()?,
                 tokens: ints("tokens")?,
                 widths: v["widths"].as_array().ok_or("widths: not a list")?.iter().map(|x| x.as_u64().map(|x| x as usize).ok_or("widths: not an int")).collect::<Result<_, _>>()?,
                 last_defers: v["last_defers"].as_bool().unwrap_or(false),
                 next: if v["next"].is_array() { ints("next")? } else { Vec::new() },
+                vision: vision()?,
             },
             "step" => Op::Step { slots: ints("slots")? },
             "copy_step" => Op::CopyStep { slot: int("slot")?, drafts: ints("drafts")? },
@@ -198,6 +273,18 @@ impl Op {
                     .map(|x| x.as_u64().ok_or("entries: not a u64".to_string()))
                     .collect::<Result<_, _>>()?,
             },
+            "load_peer" => Op::LoadPeer {
+                entry: v["entry"].as_u64().ok_or("entry")?,
+                hash: v["hash"].as_str().ok_or("hash")?.to_string(),
+                expected_epoch: v["expected_epoch"].as_u64().unwrap_or(0),
+            },
+            "warm_prefix" => Op::WarmPrefix {
+                from: v["from"].as_u64(),
+                slice: slice()?,
+                tokens: ints("tokens")?,
+                keep: v["keep"].as_u64().ok_or("keep")?,
+                vision: vision()?,
+            },
             "warm" => Op::Warm,
             "set" => Op::Set { name: v["name"].as_str().ok_or("name")?.to_string(), value: v["value"].as_i64().ok_or("value")? },
             "quit" => Op::Quit,
@@ -246,6 +333,11 @@ pub struct Engine<'m> {
     disk_prefetcher: Option<crate::kv_disk::DiskPrefetcher>,
     /// L1.5 4x cluster-striped parked host-RAM KV pool (`kv_ram_stripe=1`, 1/world bytes per Mac).
     striped_ram: HashMap<u64, crate::kv_disk::StripedRamEntry>,
+    /// ADR 0006: Shared lock-free L1.5/L2 pool served to peer TP pairs over idle TB5 links.
+    peer_pool: std::sync::Arc<crate::kv_peer::PeerKvPool>,
+    /// Optional background TB5 TCP listener (`DSV41_KV_PEER_LISTEN`) serving `peer_pool` on idle CPUs.
+    #[allow(dead_code)]
+    peer_server: Option<crate::kv_peer::KvPeerServer>,
 }
 
 /// Whether several sessions decoding together take DSpark group rounds (`RankModel::dspark_group_round`: one stage
@@ -337,6 +429,9 @@ pub fn set_switch(name: &str, value: i64) -> bool {
         "kv_disk_striped" => crate::kv_disk::KV_DISK_STRIPED.store((value != 0) as u8, Relaxed),
         "kv_ram_stripe" => crate::kv_disk::KV_RAM_STRIPE.store((value != 0) as u8, Relaxed),
         "kv_ram_stripe_mb" => crate::kv_disk::KV_RAM_STRIPE_MB.store(value.max(1) as u64, Relaxed),
+        "kv_disk_canonical" => crate::kv_disk::KV_DISK_CANONICAL.store((value != 0) as u8, Relaxed),
+        "kv_peer" => crate::kv_peer::KV_PEER_ENABLED.store((value != 0) as u8, Relaxed),
+        "kv_fp4" => crate::kv_disk::KV_FP4.store((value != 0) as u8, Relaxed),
         "engram_wkv_nax" => crate::engram::ENGRAM_WKV_NAX.store((value != 0) as u8, Relaxed),
         "main_proj_nax" => crate::model::MAIN_PROJ_NAX.store((value != 0) as u8, Relaxed),
         "prompt_groups_min" => crate::model::PROMPT_GROUPS_MIN.store(value.clamp(256, 8192) as i32, Relaxed),
@@ -384,7 +479,63 @@ impl<'m> Engine<'m> {
         self.model.num_blocks()
     }
 
+    pub fn window(&self) -> usize {
+        self.model.window() as usize
+    }
+
+    pub fn kv_ratio_lcm(&self) -> usize {
+        self.model.kv_ratio_lcm() as usize
+    }
+
+    /// Checks out a session from cache entry `from` (or fresh), optionally slicing it back to `slice.pos`
+    /// for partial-prefix SWA Bounded Replay. Enforces that any sliced session will immediately receive at
+    /// least `window` (128) tokens via prompt-width prefill so all 40 SWA rings and `main_rows` are rebuilt.
+    fn checkout_session(&self, from: Option<u64>, slice: Option<&SliceAt>, feed_len: usize, ctx: &str) -> Result<Session, Exception> {
+        let mut s = match from {
+            Some(e) => self.cache.get(&e).cloned().ok_or_else(|| Exception::custom(format!("{ctx}: no cache entry {e}")))?,
+            None => {
+                if slice.is_some() {
+                    return Err(Exception::custom(format!("{ctx}: slice requires a cached entry")));
+                }
+                self.model.session()
+            }
+        };
+        if let Some(sl) = slice {
+            let win = self.model.window() as usize;
+            if feed_len < win {
+                return Err(Exception::custom(format!(
+                    "{ctx}: swa_replay feed length {feed_len} < window {win}"
+                )));
+            }
+            self.model.slice_for_swa_replay(&mut s, sl.pos, &sl.prev)?;
+        }
+        Ok(s)
+    }
+
     pub fn new(model: &'m RankModel, slots: i32) -> Result<Self, Exception> {
+        let peer_pool = crate::kv_peer::PeerKvPool::new(
+            crate::kv_disk::disk_dir(),
+            crate::kv_disk::max_ram_stripe_bytes(),
+        );
+        let peer_server = crate::kv_peer::configured_listen_addr().and_then(|addr| {
+            match crate::kv_peer::KvPeerServer::spawn(&addr, peer_pool.clone()) {
+                Ok(srv) => {
+                    eprintln!(
+                        "[kv-peer] listening on {} (epoch={}, disk={}, peers={:?}, rank0={:?})",
+                        srv.local_addr(),
+                        peer_pool.epoch(),
+                        peer_pool.disk_dir().display(),
+                        crate::kv_peer::configured_peer_addrs(),
+                        crate::kv_peer::configured_peer_rank0(),
+                    );
+                    Some(srv)
+                }
+                Err(e) => {
+                    eprintln!("[kv-peer] failed to bind {addr}: {e}");
+                    None
+                }
+            }
+        });
         Ok(Self {
             model,
             batch: Batch::new(model, slots)?,
@@ -399,7 +550,13 @@ impl<'m> Engine<'m> {
             disk_writer: None,
             disk_prefetcher: None,
             striped_ram: HashMap::new(),
+            peer_pool,
+            peer_server,
         })
+    }
+
+    pub fn peer_pool(&self) -> &std::sync::Arc<crate::kv_peer::PeerKvPool> {
+        &self.peer_pool
     }
 
     /// True when `hash` is already prefetched into host RAM on this rank.
@@ -423,11 +580,37 @@ impl<'m> Engine<'m> {
         if crate::kv_disk::has_valid_file_for(&dir, &hash, stripe_spec) {
             return Ok(Some(crate::kv_disk::file_len(&dir, &hash)));
         }
-        let mut snap = sess.to_disk_snapshot(hash, tokens)?;
+        let mut snap = sess.to_disk_snapshot(hash.clone(), tokens.clone())?;
         if crate::kv_disk::striped_enabled() {
             snap.stripe = stripe_spec;
         }
+        // ADR 0006 Decision 3: non-blocking turn-boundary L1 -> L1.5 stripe snapshot for cross-pair serving.
+        // Populates canonical chunks both for multi-rank TP groups (`world > 1`) and single-Mac nodes (`world == 1`).
+        if crate::kv_peer::peer_snapshot_enabled() {
+            let (rank, world) = stripe_spec.unwrap_or((0, 1));
+            let (cw, chunk_indices, chunk_len, payload_u32, meta) = if crate::kv_disk::canonical_enabled() {
+                let cw = crate::kv_disk::canonical_world().max(world);
+                let cids = crate::kv_disk::canonical_chunks_for_rank(rank, world, cw);
+                let (m, cl, w) = crate::kv_disk::extract_canonical_chunks_u32(&snap, &cids, cw)?;
+                (cw, cids, cl, w, m)
+            } else {
+                let (m, w) = crate::kv_disk::extract_stripe_u32(&snap, rank, world)?;
+                let cl = crate::kv_disk::stripe_len_bytes(m.total_payload, world);
+                (world, vec![rank], cl, w, m)
+            };
+            self.peer_pool.insert_ram(crate::kv_peer::PeerRamEntry {
+                hash: hash.clone(),
+                meta,
+                tokens: tokens.clone(),
+                canonical_world: cw,
+                chunk_indices,
+                chunk_len,
+                payload_u32,
+                used_seq: std::sync::atomic::AtomicU64::new(0),
+            });
+        }
         let bytes = snap.estimated_file_bytes();
+        self.peer_pool.register_disk(hash, tokens, bytes);
         let writer = self.disk_writer.get_or_insert_with(|| {
             crate::kv_disk::DiskWriter::spawn(dir, crate::kv_disk::max_disk_bytes())
         });
@@ -460,7 +643,7 @@ impl<'m> Engine<'m> {
     /// Applies `op`; returns the tokens it committed, by slot.
     pub fn apply(&mut self, op: &Op, group: Option<&Group>) -> Result<Vec<(i32, Vec<i32>)>, Exception> {
         match op {
-            Op::ReadPart { slot, from, tokens, widths, last_defers, next } => {
+            Op::ReadPart { slot, from, slice, tokens, widths, last_defers, next, vision } => {
                 let k = *slot as usize;
                 if k >= self.sessions.len() || self.sessions[k].is_some() {
                     return Err(Exception::custom(format!("read part into slot {slot}: not free")));
@@ -468,15 +651,13 @@ impl<'m> Engine<'m> {
                 let tm = std::time::Instant::now();
                 let mut s = match self.reading.remove(slot) {
                     Some(s) => s,
-                    None => match from {
-                        Some(e) => self.cache.get(e).cloned().ok_or_else(|| Exception::custom(format!("read part: no cache entry {e}")))?,
-                        None => self.model.session(),
-                    },
+                    None => self.checkout_session(*from, slice.as_ref(), tokens.len(), "read part")?,
                 };
                 crate::model::timeline::set_prefix("part ");
                 let at = s.position;
                 let given = self.prefetched.remove(slot);
-                let carried = self.model.extend_calls_ahead(&mut s, tokens, widths, group, *last_defers, given, if next.is_empty() { None } else { Some(next) })?.1;
+                let vis_arr = vision.as_ref().map(VisionEmbeds::to_array).transpose()?;
+                let carried = self.model.extend_calls_ahead_vision(&mut s, tokens, widths, group, *last_defers, given, if next.is_empty() { None } else { Some(next) }, vis_arr.as_ref())?.1;
                 if let Some(rows) = carried {
                     self.prefetched.insert(*slot, rows);
                 }
@@ -487,7 +668,19 @@ impl<'m> Engine<'m> {
                 self.reading.insert(*slot, s);
                 Ok(Vec::new())
             }
-            Op::Admit { slot, from, stable, suffix, keep, sampling } => {
+            Op::WarmPrefix { from, slice, tokens, keep, vision } => {
+                let mut s = self.checkout_session(*from, slice.as_ref(), tokens.len(), "warm_prefix")?;
+                if !tokens.is_empty() {
+                    let vis_arr = vision.as_ref().map(VisionEmbeds::to_array).transpose()?;
+                    let l = self.model.extend_chunked_no_logits_vision(&mut s, tokens, group, prompt_chunk(), vis_arr.as_ref())?;
+                    if timed() && !crate::model::skip_stable_logits() {
+                        l.eval()?;
+                    }
+                }
+                self.cache.insert(*keep, s);
+                Ok(Vec::new())
+            }
+            Op::Admit { slot, from, slice, stable, suffix, keep, sampling, vision } => {
                 let k = *slot as usize;
                 if k >= self.sessions.len() || self.sessions[k].is_some() {
                     return Err(Exception::custom(format!("admit into slot {slot}: not free")));
@@ -496,20 +689,40 @@ impl<'m> Engine<'m> {
                     return Err(Exception::custom("admit: an empty suffix (the last prompt token goes there)"));
                 }
                 let tm = std::time::Instant::now();
+                let (st_vis, sf_vis) = match vision {
+                    Some(v) => {
+                        let n_st = stable.iter().filter(|&&id| id == IMAGE_TOKEN_ID).count();
+                        let n_sf = suffix.iter().filter(|&&id| id == IMAGE_TOKEN_ID).count();
+                        if v.rows != n_st + n_sf {
+                            return Err(Exception::custom(format!(
+                                "admit: vision rows {} != stable ({n_st}) + suffix ({n_sf}) IMAGE_TOKEN_ID tokens",
+                                v.rows
+                            )));
+                        }
+                        let st_a = if n_st > 0 { Some(v.slice_rows(0, n_st)?.to_array()?) } else { None };
+                        let sf_a = if n_sf > 0 { Some(v.slice_rows(n_st, n_sf)?.to_array()?) } else { None };
+                        (st_a, sf_a)
+                    }
+                    None => (None, None),
+                };
                 // a long read's session from its parts (boundary admission), else the cache entry or a fresh one
                 let resumed = self.reading.remove(slot);
                 self.prefetched.remove(slot);
                 let was_resumed = resumed.is_some();
-                let mut s = match (resumed, from) {
-                    (Some(s), _) => s,
-                    (None, Some(e)) => self.cache.get(e).cloned().ok_or_else(|| Exception::custom(format!("admit: no cache entry {e}")))?,
-                    (None, None) => self.model.session(),
+                let mut s = match resumed {
+                    Some(s) => s,
+                    None => {
+                        // When slicing for SWA replay: if `stable` is non-empty (or `keep.is_some()`), `stable`
+                        // itself must rebuild the full SWA window before caching; otherwise `suffix` rebuilds it.
+                        let feed_len = if !stable.is_empty() || keep.is_some() { stable.len() } else { suffix.len() };
+                        self.checkout_session(*from, slice.as_ref(), feed_len, "admit")?
+                    }
                 };
                 // the GPU timeline's phases (lab libmlx, MLX_GPU_TIMELINE) tagged by the read's size and part
                 let tag = if stable.is_empty() && suffix.len() > 16 { "one-call" } else if stable.len() + suffix.len() > 4000 { "big" } else { "small" };
                 crate::model::timeline::set_prefix(&format!("{tag} stable "));
                 if !stable.is_empty() {
-                    let l = self.model.extend_chunked_no_logits(&mut s, stable, group, prompt_chunk())?;
+                    let l = self.model.extend_chunked_no_logits_vision(&mut s, stable, group, prompt_chunk(), st_vis.as_ref())?;
                     if timed() && !crate::model::skip_stable_logits() {
                         l.eval()?;
                     }
@@ -535,7 +748,7 @@ impl<'m> Engine<'m> {
                 // ~70 ms where mlx-serve answers in ~20 (window 118). `DSV41_OPEN_BLOCK_MAX` (16 to 64, default 64).
                 static OPEN_MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
                 let open_max = *OPEN_MAX.get_or_init(|| std::env::var("DSV41_OPEN_BLOCK_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(64usize).clamp(16, 64));
-                let via_batch = (was_resumed || !stable.is_empty() || from.is_some()) && suffix.len() <= open_max && !*PLAIN.get_or_init(|| std::env::var("DSV41_OPEN_PLAIN").is_ok());
+                let via_batch = sf_vis.is_none() && (was_resumed || !stable.is_empty() || (from.is_some() && slice.is_none())) && suffix.len() <= open_max && !*PLAIN.get_or_init(|| std::env::var("DSV41_OPEN_PLAIN").is_ok());
                 let t0 = if via_batch {
                     self.batch.enter(self.model, *slot, &mut s)?;
                     let targets: Vec<usize> = self.model.dspark.as_ref().map(|d| d.targets.clone()).unwrap_or_default();
@@ -551,7 +764,7 @@ impl<'m> Engine<'m> {
                     let (logits, pos0, n) = last.ok_or_else(|| Exception::custom("admit: an empty suffix"))?;
                     self.model.sample_of(&logits.index((n - 1..n, ..)), sampling, &[pos0 + n], group)?[0]
                 } else {
-                    let logits = self.model.extend_chunked(&mut s, suffix, group, prompt_chunk())?;
+                    let logits = self.model.extend_chunked_vision(&mut s, suffix, group, prompt_chunk(), sf_vis.as_ref())?;
                     // a decode-width read (16 tokens or fewer, a fresh short prompt) hands back every row's logits:
                     // the first token follows the LAST row (row 0's was taken before 2026-11-29, so a short raw
                     // completion began from the prompt's first token)
@@ -626,6 +839,9 @@ impl<'m> Engine<'m> {
             Op::EvictDisk { hashes } => {
                 if let Some(pf) = &self.disk_prefetcher {
                     pf.invalidate(hashes);
+                }
+                for h in hashes {
+                    self.peer_pool.unregister_disk(h);
                 }
                 let dir = crate::kv_disk::disk_dir();
                 let writer = self.disk_writer.get_or_insert_with(|| {
@@ -710,6 +926,105 @@ impl<'m> Engine<'m> {
                 }
                 Ok(Vec::new())
             }
+            Op::LoadPeer { entry, hash, expected_epoch } => {
+                let peers = crate::kv_peer::configured_peer_addrs();
+                let t0 = std::time::Instant::now();
+                let fetched = if peers.is_empty() {
+                    Ok(None)
+                } else {
+                    crate::kv_peer::fetch_from_peers(&peers, hash, &[], *expected_epoch)
+                };
+                let (local_ok, local_tier, local_cw) = match &fetched {
+                    Ok(Some(f)) => (1i32, f.tier as i32, f.canonical_world as i32),
+                    _ => (0i32, 0i32, 0i32),
+                };
+                let all_have = match group {
+                    Some(g) if g.size() > 1 => {
+                        let s = g.all_sum(&mlx_rs::Array::from_slice(&[local_ok], &[1]))?;
+                        s.eval()?;
+                        s.item::<i32>() == g.size()
+                    }
+                    _ => local_ok == 1,
+                };
+                if !all_have {
+                    match fetched {
+                        Err(e) => eprintln!("[kv-peer] fetch {hash} failed: {e}"),
+                        Ok(None) => eprintln!("[kv-peer] fetch {hash} returned miss"),
+                        Ok(Some(_)) => eprintln!("[kv-peer] fetch {hash}: not all ranks got stripe"),
+                    }
+                    return Ok(vec![(0, vec![0])]);
+                }
+                let f = fetched.ok().flatten().expect("all_have implies fetched");
+                let loaded_snap = if f.canonical_world == 1 || f.chunk_indices.len() == f.canonical_world as usize {
+                    let c_u32 = (f.chunk_len as usize) / 4;
+                    let pairs: Vec<(u32, &[u32])> = f
+                        .chunk_indices
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &cid)| (cid, &f.payload_u32[i * c_u32..(i + 1) * c_u32]))
+                        .collect();
+                    crate::kv_disk::reassemble_canonical_chunks(
+                        f.meta,
+                        &pairs,
+                        f.canonical_world,
+                        f.chunk_len,
+                        f.wire_bytes,
+                    )
+                } else if let Some(g) = group.filter(|g| g.size() > 1) {
+                    crate::kv_disk::reconstruct_from_canonical_chunks(
+                        f.meta,
+                        &f.chunk_indices,
+                        &f.payload_u32,
+                        f.canonical_world,
+                        f.chunk_len,
+                        f.wire_bytes,
+                        g,
+                    )
+                } else {
+                    Err(Exception::custom(format!(
+                        "kv_peer: cannot reconstruct canonical_world={local_cw} without group"
+                    )))
+                };
+                let loaded = loaded_snap.and_then(Session::from_disk_snapshot);
+                let ok_load = i32::from(loaded.is_ok());
+                let all_loaded = match group {
+                    Some(g) if g.size() > 1 => {
+                        let s = g.all_sum(&mlx_rs::Array::from_slice(&[ok_load], &[1]))?;
+                        s.eval()?;
+                        s.item::<i32>() == g.size()
+                    }
+                    _ => ok_load == 1,
+                };
+                if all_loaded {
+                    let sess = loaded.expect("all_loaded implies ok");
+                    if timed() {
+                        let ms = t0.elapsed().as_secs_f64() * 1e3;
+                        let mb = sess.nbytes() as f64 / 1e6;
+                        let tier_s = if local_tier == crate::kv_peer::TIER_L15_RAM as i32 {
+                            "peer_l15_ram"
+                        } else {
+                            "peer_l2_ssd"
+                        };
+                        eprintln!(
+                            "[kv-peer] loaded {} ({}, {} tokens, {:.1} MB) into entry {} in {:.1} ms ({:.2} GB/s)",
+                            hash,
+                            tier_s,
+                            sess.position,
+                            mb,
+                            entry,
+                            ms,
+                            mb / ms.max(0.01)
+                        );
+                    }
+                    self.cache.insert(*entry, sess);
+                    Ok(vec![(1, vec![local_tier])])
+                } else {
+                    if let Err(e) = loaded {
+                        eprintln!("[kv-peer] reconstruct {hash} failed: {e}");
+                    }
+                    Ok(vec![(0, vec![0])])
+                }
+            }
             Op::LoadDisk { entry, hash } => {
                 let dir = crate::kv_disk::disk_dir();
                 let stripe_spec = group.filter(|g| g.size() > 1).map(|g| (g.rank() as u32, g.size() as u32));
@@ -731,31 +1046,109 @@ impl<'m> Engine<'m> {
                     None => crate::kv_disk::read_raw_file(&dir, hash).map_err(Exception::custom),
                 };
                 let parsed = raw_res.and_then(|raw| crate::kv_disk::parse_snapshot_any(&raw, hash));
-                let (is_full, is_striped) = match &parsed {
-                    Ok(crate::kv_disk::ParsedSnapshot::Full(_)) => (1i32, 0i32),
+                let (is_full, is_striped, is_canonical) = match &parsed {
+                    Ok(crate::kv_disk::ParsedSnapshot::Full(_)) => (1i32, 0i32, 0i32),
                     Ok(crate::kv_disk::ParsedSnapshot::Striped { stripe_rank, stripe_world, .. })
                         if stripe_spec == Some((*stripe_rank, *stripe_world)) =>
                     {
-                        (0i32, 1i32)
+                        (0i32, 1i32, 0i32)
                     }
-                    _ => (0i32, 0i32),
+                    Ok(crate::kv_disk::ParsedSnapshot::Canonical { .. }) => (0i32, 0i32, 1i32),
+                    _ => (0i32, 0i32, 0i32),
                 };
-                let (all_full, all_striped) = match group {
+                let (all_full, all_striped, all_canonical) = match group {
                     Some(g) if g.size() > 1 => {
-                        let s = g.all_sum(&mlx_rs::Array::from_slice(&[is_full, is_striped], &[2]))?;
+                        let s = g.all_sum(&mlx_rs::Array::from_slice(&[is_full, is_striped, is_canonical], &[3]))?;
                         s.eval()?;
                         let sl = s.as_slice::<i32>();
-                        (sl[0] == g.size(), sl[1] == g.size())
+                        (sl[0] == g.size(), sl[1] == g.size(), sl[2] == g.size())
                     }
-                    _ => (is_full == 1, false),
+                    _ => (is_full == 1, false, is_canonical == 1),
                 };
-                if !all_full && !all_striped {
+                if !all_full && !all_striped && !all_canonical {
                     if let Err(e) = parsed {
                         eprintln!("[kv-disk] parse {} failed: {e}", hash);
                     }
                     return Ok(vec![(0, vec![0])]);
                 }
-                let (loaded_snap, was_striped) = if all_striped {
+                let (loaded_snap, was_striped) = if all_canonical {
+                    let Ok(crate::kv_disk::ParsedSnapshot::Canonical {
+                        meta,
+                        canonical_world,
+                        mut chunk_indices,
+                        chunk_len,
+                        mut chunks_u32,
+                        file_bytes,
+                    }) = parsed
+                    else {
+                        unreachable!()
+                    };
+                    if chunk_indices.len() == canonical_world as usize {
+                        let c_u32 = (chunk_len as usize) / 4;
+                        let pairs: Vec<(u32, &[u32])> = chunk_indices
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &cid)| (cid, &chunks_u32[i * c_u32..(i + 1) * c_u32]))
+                            .collect();
+                        (
+                            crate::kv_disk::reassemble_canonical_chunks(
+                                meta,
+                                &pairs,
+                                canonical_world,
+                                chunk_len,
+                                file_bytes,
+                            ),
+                            false,
+                        )
+                    } else if let Some(g) = group.filter(|g| g.size() > 1) {
+                        let world = g.size() as u32;
+                        let per_rank = (canonical_world / world).max(1) as usize;
+                        // ADR 0006 Decision 4: if written under TP=4 (1 chunk/Mac) and now reading under TP=2
+                        // (needs 2 chunks/Mac), pull this rank's missing canonical chunk(s) from peer over TB5!
+                        if chunk_indices.len() < per_rank && canonical_world % world == 0 {
+                            let need_more = per_rank - chunk_indices.len();
+                            let peers = crate::kv_peer::configured_peer_addrs();
+                            // Deterministic partner chunk: rank r holding [r] pairs with [r + world].
+                            let mut want: Vec<u32> = Vec::with_capacity(need_more);
+                            for step in 1..=(need_more as u32) {
+                                let cid = (g.rank() as u32 + step * world) % canonical_world;
+                                if !chunk_indices.contains(&cid) {
+                                    want.push(cid);
+                                }
+                            }
+                            if let Ok(Some(fetched)) = crate::kv_peer::fetch_from_peers(&peers, hash, &want, 0) {
+                                chunk_indices.extend_from_slice(&fetched.chunk_indices);
+                                chunks_u32.extend_from_slice(&fetched.payload_u32);
+                            }
+                        } else if chunk_indices.len() > per_rank {
+                            // Written under TP=2 (2 chunks/Mac), now reading under TP=4 (1 chunk/Mac): slice local chunk.
+                            let want_cid = g.rank() as u32 % canonical_world;
+                            if let Some(sliced) = crate::kv_disk::slice_canonical_chunk(
+                                &chunks_u32,
+                                &chunk_indices,
+                                chunk_len,
+                                want_cid,
+                            ) {
+                                chunk_indices = vec![want_cid];
+                                chunks_u32 = sliced;
+                            }
+                        }
+                        (
+                            crate::kv_disk::reconstruct_from_canonical_chunks(
+                                meta,
+                                &chunk_indices,
+                                &chunks_u32,
+                                canonical_world,
+                                chunk_len,
+                                file_bytes,
+                                g,
+                            ),
+                            true,
+                        )
+                    } else {
+                        (Err(Exception::custom("kv_disk: canonical snapshot requires multi-rank group")), false)
+                    }
+                } else if all_striped {
                     let g = group.expect("all_striped requires multi-rank group");
                     let Ok(crate::kv_disk::ParsedSnapshot::Striped { meta, stripe_u32, file_bytes, .. }) = parsed else {
                         unreachable!()
@@ -1006,7 +1399,7 @@ impl<'m> Engine<'m> {
         }
         let slots = self.slots() as i32;
         for k in 0..slots {
-            let op = Op::Admit { slot: k, from: None, stable: ids(300, 10 + k as usize), suffix: vec![128804, 128821], keep: None, sampling: Sampling { temperature: 1.0, seed: k as u64 } };
+            let op = Op::Admit { slot: k, from: None, slice: None, stable: ids(300, 10 + k as usize), suffix: vec![128804, 128821], keep: None, sampling: Sampling { temperature: 1.0, seed: k as u64 }, vision: None };
             self.apply(&op, group)?;
         }
         eprintln!("[serve] warm: {slots} sessions admitted ({:.1} s)", t.elapsed().as_secs_f64());

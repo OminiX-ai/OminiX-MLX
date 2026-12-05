@@ -18,6 +18,9 @@ use mlx_rs::{error::Exception, Array, Dtype};
 const MAGIC: &[u8; 8] = b"DSV41KV1";
 const VERSION: u32 = 1;
 const VERSION_STRIPED: u32 = 2;
+/// Topology-agnostic canonical-chunk striped format (ADR 0006): splits payload into `canonical_world`
+/// (default 4) equal 4-byte-aligned chunks so `2x TP=2` and `1x TP=4` share the exact same L2 NVMe files.
+pub const VERSION_CANONICAL: u32 = 3;
 /// Max per-rank stripe words gathered in a single TB5 JACCL `all_gather` (128 MiB/rank = 512 MiB gathered, ~160K tokens single-shot).
 const MAX_GATHER_CHUNK_U32: usize = 32 * 1024 * 1024;
 
@@ -109,6 +112,180 @@ pub const TAG_MAIN_ROWS: u8 = 6;
 
 const DTYPE_BF16: u8 = 0;
 const DTYPE_F32: u8 = 1;
+/// Lossless NVFP4-packed BF16 (E2M1 nibbles + FP8 E4M3FN scale per 16 elems = 9 B / 16 elems, 3.556x smaller).
+/// Matches `quant::quantize_activation_fp4(..., 16, true)` used by `TAG_SPARSE_KV` (0-bit-diff roundtrip).
+const DTYPE_NVFP4_GS16: u8 = 2;
+/// Lossless MXFP4-packed BF16 (E2M1 nibbles + UE8M0 power-of-two scale per 32 elems = 17 B / 32 elems, 3.765x smaller).
+/// Matches `quant::quantize_activation_fp4(..., 32, false)` used by `TAG_SPARSE_INDEX_KEYS` (0-bit-diff roundtrip).
+const DTYPE_MXFP4_GS32: u8 = 3;
+
+/// Bit-exact packed FP4 KV compression for L1.5 cluster-striped RAM and L2 NVMe snapshots (`kv_fp4`,
+/// `DSV41_KV_FP4=0|1`, default 1): packs `TAG_SPARSE_KV` (NVFP4 gs=16, 3.56x) and `TAG_SPARSE_INDEX_KEYS`
+/// (MXFP4 gs=32, 3.76x) into native 4-bit wire format with 0-bit reconstruction error (3.5x total snapshot reduction).
+pub static KV_FP4: AtomicU8 = AtomicU8::new(2);
+
+pub fn fp4_enabled() -> bool {
+    match KV_FP4.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_KV_FP4").map(|v| v != "0").unwrap_or(true);
+            KV_FP4.store(on as u8, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+const E2M1_LUT: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+fn fp8_e4m3_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0f32; 256];
+        for i in 0..256 {
+            t[i] = crate::engram::fp8_e4m3(i as u8);
+        }
+        t
+    })
+}
+
+#[inline]
+fn bf16_bits_to_f32(u: u16) -> f32 {
+    f32::from_bits((u as u32) << 16)
+}
+
+#[inline]
+fn f32_to_bf16_bits(v: f32) -> u16 {
+    let u = v.to_bits();
+    if (u & 0x7FFF_FFFF) > 0x7F80_0000 {
+        return ((u >> 16) | 0x0040) as u16;
+    }
+    let lsb = (u >> 16) & 1;
+    (u.wrapping_add(0x7FFF + lsb) >> 16) as u16
+}
+
+/// Exact match of `dsv41_fp8_roundtrip` (`kernels/fp8_header.metal`), returning the E4M3FN byte.
+#[inline]
+fn f32_to_fp8_e4m3_code(f: f32) -> u8 {
+    let mut fb = f.to_bits();
+    let sign = fb & 0x8000_0000u32;
+    fb ^= sign;
+    let bits: u8 = if fb >= (543u32 << 21) {
+        0x7E
+    } else if fb < (121u32 << 23) {
+        let dm = 141u32 << 23;
+        ((f32::from_bits(fb) + f32::from_bits(dm)).to_bits().wrapping_sub(dm)) as u8
+    } else {
+        let odd = (fb >> 20) & 1u32;
+        fb = fb
+            .wrapping_add(((7i32 - 127i32) as u32) << 23)
+            .wrapping_add(0x7_FFFFu32)
+            .wrapping_add(odd);
+        (fb >> 20) as u8
+    };
+    bits | ((sign >> 24) as u8)
+}
+
+/// Exact match of `dsv41_pow2ceil` (`kernels/fp8_header.metal`), returning the UE8M0 biased exponent byte.
+#[inline]
+fn pow2ceil_ue8m0(a: f32) -> u8 {
+    let ab = a.to_bits();
+    (((ab >> 23) & 0xFF) + u32::from((ab & 0x7F_FFFF) != 0)) as u8
+}
+
+#[inline]
+fn encode_e2m1_nibble(q: f32, u16_bits: u16) -> u8 {
+    let m = q.abs();
+    let mag = u8::from(m > 0.25)
+        + u8::from(m >= 0.75)
+        + u8::from(m > 1.25)
+        + u8::from(m >= 1.75)
+        + u8::from(m > 2.5)
+        + u8::from(m >= 3.5)
+        + u8::from(m > 5.0);
+    let sign = ((u16_bits >> 15) as u8) << 3;
+    mag | sign
+}
+
+#[inline]
+fn pack_nvfp4_group(src: &[u16], out: &mut [u8], fp8_lut: &[f32; 256]) {
+    const LOWEST: f32 = 6.0 * (1.0 / 512.0); // 6 * 2^-9, matches 0x3C400000
+    let mut vals = [0.0f32; 16];
+    let mut amax = LOWEST;
+    for j in 0..16 {
+        let v = bf16_bits_to_f32(src[j]);
+        vals[j] = v;
+        let a = v.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    let sc_code = f32_to_fp8_e4m3_code(amax / 6.0);
+    let inv = 1.0 / fp8_lut[sc_code as usize];
+    out[0] = sc_code;
+    for k in 0..8 {
+        let lo = encode_e2m1_nibble(vals[2 * k] * inv, src[2 * k]);
+        let hi = encode_e2m1_nibble(vals[2 * k + 1] * inv, src[2 * k + 1]);
+        out[1 + k] = lo | (hi << 4);
+    }
+}
+
+#[inline]
+fn unpack_nvfp4_group(inp: &[u8], out: &mut [u16], fp8_lut: &[f32; 256]) {
+    let sc = fp8_lut[inp[0] as usize];
+    for k in 0..8 {
+        let b = inp[1 + k];
+        out[2 * k] = f32_to_bf16_bits(E2M1_LUT[(b & 0x0F) as usize] * sc);
+        out[2 * k + 1] = f32_to_bf16_bits(E2M1_LUT[(b >> 4) as usize] * sc);
+    }
+}
+
+#[inline]
+fn pack_mxfp4_group(src: &[u16], out: &mut [u8]) {
+    let lowest = f32::from_bits(0x01C0_0000u32); // 6 * 2^-126
+    let mut vals = [0.0f32; 32];
+    let mut amax = lowest;
+    for j in 0..32 {
+        let v = bf16_bits_to_f32(src[j]);
+        vals[j] = v;
+        let a = v.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    let exp_u8 = pow2ceil_ue8m0(amax * (1.0f32 / 6.0f32));
+    let sc = f32::from_bits((exp_u8 as u32) << 23);
+    let inv = 1.0 / sc;
+    out[0] = exp_u8;
+    for k in 0..16 {
+        let lo = encode_e2m1_nibble(vals[2 * k] * inv, src[2 * k]);
+        let hi = encode_e2m1_nibble(vals[2 * k + 1] * inv, src[2 * k + 1]);
+        out[1 + k] = lo | (hi << 4);
+    }
+}
+
+#[inline]
+fn unpack_mxfp4_group(inp: &[u8], out: &mut [u16]) {
+    let sc = f32::from_bits((inp[0] as u32) << 23);
+    for k in 0..16 {
+        let b = inp[1 + k];
+        out[2 * k] = f32_to_bf16_bits(E2M1_LUT[(b & 0x0F) as usize] * sc);
+        out[2 * k + 1] = f32_to_bf16_bits(E2M1_LUT[(b >> 4) as usize] * sc);
+    }
+}
+
+/// Geometry of a packed FP4 dtype: `(elements_per_group, packed_bytes_per_group)`.
+#[inline]
+fn packed_fp4_geom(dtype_code: u8) -> Option<(usize, usize)> {
+    match dtype_code {
+        DTYPE_NVFP4_GS16 => Some((16, 9)),
+        DTYPE_MXFP4_GS32 => Some((32, 17)),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct TensorDesc {
@@ -150,7 +327,7 @@ impl DiskSnapshot {
         self.tensors.iter().map(|(d, _)| d.nbytes).sum()
     }
 
-    /// Exact on-disk `.kv` file size in bytes (matches `write_snapshot` layout for both v1 replicated and v2 striped).
+    /// Exact on-disk `.kv` file size in bytes (matches `write_snapshot` layout for v1, v2, and v3 canonical).
     pub fn estimated_file_bytes(&self) -> u64 {
         let base_header: u64 = 8 + 4 + 4 + 4 + 4
             + (self.history.len() as u64) * 24
@@ -160,6 +337,15 @@ impl DiskSnapshot {
             + (self.tensors.len() as u64) * 26;
         let payload = self.total_payload_bytes();
         match self.stripe {
+            Some((r, w)) if w > 1 && canonical_enabled() => {
+                let cw = canonical_world().max(w);
+                let chunks = canonical_chunks_for_rank(r, w, cw);
+                base_header
+                    + 8
+                    + (chunks.len() as u64) * 4
+                    + 16
+                    + (chunks.len() as u64) * stripe_len_bytes(payload, cw)
+            }
             Some((_, w)) if w > 1 => base_header + 24 + stripe_len_bytes(payload, w),
             _ => base_header + payload,
         }
@@ -191,7 +377,7 @@ impl StripedRamEntry {
     }
 }
 
-/// Result of parsing a `.kv` file header+payload (v1 replicated local or v2 cluster-striped).
+/// Result of parsing a `.kv` file header+payload (v1 replicated, v2 striped, or v3 topology-agnostic canonical).
 pub enum ParsedSnapshot {
     Full(LoadedSnapshot),
     Striped {
@@ -199,6 +385,15 @@ pub enum ParsedSnapshot {
         stripe_rank: u32,
         stripe_world: u32,
         stripe_u32: Vec<u32>,
+        file_bytes: u64,
+    },
+    /// ADR 0006 v3 canonical-chunk snapshot: holds `chunk_indices` subset of `0..canonical_world`.
+    Canonical {
+        meta: StripedMeta,
+        canonical_world: u32,
+        chunk_indices: Vec<u32>,
+        chunk_len: u64,
+        chunks_u32: Vec<u32>,
         file_bytes: u64,
     },
 }
@@ -256,7 +451,28 @@ pub fn desc_of(tag: u8, layer: usize, a: &Array) -> Result<TensorDesc, Exception
     })
 }
 
+/// Like `desc_of`, selecting lossless packed FP4 wire descriptors (`DTYPE_NVFP4_GS16` for `TAG_SPARSE_KV`,
+/// `DTYPE_MXFP4_GS32` for `TAG_SPARSE_INDEX_KEYS`) when `kv_fp4` is enabled.
+pub fn desc_of_snapshot(tag: u8, layer: usize, a: &Array) -> Result<TensorDesc, Exception> {
+    let mut desc = desc_of(tag, layer, a)?;
+    if fp4_enabled() && a.dtype() == Dtype::Bfloat16 {
+        let nelems = a.size();
+        if tag == TAG_SPARSE_KV && nelems > 0 && nelems % 16 == 0 {
+            desc.dtype = DTYPE_NVFP4_GS16;
+            desc.nbytes = ((nelems / 16) * 9) as u64;
+        } else if tag == TAG_SPARSE_INDEX_KEYS && nelems > 0 && nelems % 32 == 0 {
+            desc.dtype = DTYPE_MXFP4_GS32;
+            desc.nbytes = ((nelems / 32) * 17) as u64;
+        }
+    }
+    Ok(desc)
+}
+
 /// Minimal pure-Rust SHA-256 (FIPS 180-4) for collision-free content-addressed `.kv` keys.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    sha256(data)
+}
+
 fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -334,6 +550,80 @@ pub fn kv_hash(num_blocks: u32, tokens: &[i32]) -> String {
     s
 }
 
+/// Content-addressed 32-hex-char (128-bit SHA-256) key for a cached prefix that may include multimodal images.
+///
+/// When `image_spans` has no span overlapping `0..tokens.len()`, returns the exact same hash as
+/// `kv_hash(num_blocks, tokens)` so text-only `.kv` entries remain 100% compatible.
+/// Each span is `(start_pos, len, sha256_of_image_bytes)`.
+pub fn kv_hash_with_images(
+    num_blocks: u32,
+    tokens: &[i32],
+    image_spans: &[(usize, usize, [u8; 32])],
+) -> String {
+    let mut overlapping: Vec<(usize, usize, [u8; 32])> = image_spans
+        .iter()
+        .copied()
+        .filter(|&(start, len, _)| len > 0 && start < tokens.len())
+        .collect();
+    if overlapping.is_empty() {
+        return kv_hash(num_blocks, tokens);
+    }
+    overlapping.sort_by_key(|&(start, _, _)| start);
+    let mut buf = Vec::with_capacity(16 + tokens.len() * 4 + 8 + overlapping.len() * 48);
+    buf.extend_from_slice(MAGIC);
+    buf.extend_from_slice(&num_blocks.to_le_bytes());
+    buf.extend_from_slice(&(tokens.len() as u32).to_le_bytes());
+    for &t in tokens {
+        buf.extend_from_slice(&t.to_le_bytes());
+    }
+    buf.extend_from_slice(b"DSV41MM1");
+    for (start, len, sha) in overlapping {
+        let clamped_len = len.min(tokens.len() - start);
+        buf.extend_from_slice(&(start as u64).to_le_bytes());
+        buf.extend_from_slice(&(clamped_len as u64).to_le_bytes());
+        buf.extend_from_slice(&sha);
+    }
+    let digest = sha256(&buf);
+    let mut s = String::with_capacity(32);
+    for &b in &digest[..16] {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// Builds a collision-free cache-key token sequence for multimodal prefix matching across L1/L1.5/L2/peer
+/// and `kv_hash`:
+/// - When `image_spans` is empty, returns `prompt.to_vec()` unchanged.
+/// - For each image span `(start, len, sha256)`, replaces `prompt[start..start+len]` with deterministic
+///   negative `i32` sentinels (always `< 0`, disjoint from all real vocabulary IDs `>= 0`) mixing all 256 bits
+///   of the image's SHA-256 so two different images of the same grid size never collide in prefix cache or `kv_hash`,
+///   while identical images reuse cached visual prefixes seamlessly.
+pub fn cache_key_tokens(prompt: &[i32], image_spans: &[(usize, usize, [u8; 32])]) -> Vec<i32> {
+    let mut key = prompt.to_vec();
+    if image_spans.is_empty() {
+        return key;
+    }
+    for &(start, len, sha) in image_spans {
+        let mut w = [0u32; 8];
+        for i in 0..8 {
+            w[i] = u32::from_le_bytes([sha[4 * i], sha[4 * i + 1], sha[4 * i + 2], sha[4 * i + 3]]);
+        }
+        // Fold all 8 SHA-256 words into a single 32-bit digest seed so even a 1-token span depends on all 256 bits.
+        let fold = w.iter().enumerate().fold(0u32, |acc, (i, &v)| {
+            acc ^ v.rotate_left(((i as u32) * 5) & 31)
+        });
+        let end = start.saturating_add(len).min(key.len());
+        for (j, slot) in key[start..end].iter_mut().enumerate() {
+            let mixed = w[j & 7]
+                ^ w[(j + 3) & 7].rotate_left(13)
+                ^ fold.rotate_left(((j as u32) * 7) & 31)
+                ^ (j as u32).wrapping_mul(0x9E37_79B9);
+            *slot = (mixed | 0x8000_0000u32) as i32;
+        }
+    }
+    key
+}
+
 pub fn kv_path(dir: &Path, hash: &str) -> PathBuf {
     dir.join(format!("{hash}.kv"))
 }
@@ -355,6 +645,181 @@ unsafe fn raw_bytes(a: &Array, dtype_code: u8) -> Result<&[u8], Exception> {
     Ok(std::slice::from_raw_parts(ptr, n))
 }
 
+/// Zero-copy `u16` slice view of an already-evaluated contiguous BF16 MLX array.
+unsafe fn raw_bf16_u16(a: &Array) -> Result<&[u16], Exception> {
+    if a.dtype() != Dtype::Bfloat16 {
+        return Err(Exception::custom(format!("kv_disk: expected Bfloat16 for FP4 pack, got {:?}", a.dtype())));
+    }
+    let nelems = a.size();
+    if nelems == 0 {
+        return Ok(&[]);
+    }
+    let ptr = mlx_sys::mlx_array_data_bfloat16(a.as_ptr()) as *const u16;
+    if ptr.is_null() {
+        return Err(Exception::custom("kv_disk: null MLX bfloat16 data pointer"));
+    }
+    Ok(std::slice::from_raw_parts(ptr, nelems))
+}
+
+/// Packs the packed-byte subrange `[byte_lo .. byte_lo + dst.len())` of BF16 tensor `arr` directly into `dst`.
+/// Handles unaligned cross-stripe group boundaries without ever allocating a full-tensor packed buffer,
+/// and parallelizes interior full-group packing across up to 8 threads for large tensors.
+fn pack_fp4_range(arr: &Array, dtype_code: u8, byte_lo: usize, dst: &mut [u8]) -> Result<(), Exception> {
+    let len = dst.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let (gs, gb) = packed_fp4_geom(dtype_code)
+        .ok_or_else(|| Exception::custom(format!("kv_disk: not a packed FP4 dtype {dtype_code}")))?;
+    let u16s = unsafe { raw_bf16_u16(arr) }?;
+    if u16s.len() % gs != 0 {
+        return Err(Exception::custom(format!("kv_disk: FP4 tensor len {} not divisible by {gs}", u16s.len())));
+    }
+    let total_packed = (u16s.len() / gs) * gb;
+    let byte_hi = byte_lo + len;
+    if byte_hi > total_packed {
+        return Err(Exception::custom(format!("kv_disk: FP4 range {byte_lo}..{byte_hi} exceeds {total_packed}")));
+    }
+    let fp8_lut = fp8_e4m3_lut();
+    let pack_one = |g: usize, buf: &mut [u8]| {
+        let src = &u16s[g * gs..(g + 1) * gs];
+        if dtype_code == DTYPE_NVFP4_GS16 {
+            pack_nvfp4_group(src, buf, fp8_lut);
+        } else {
+            pack_mxfp4_group(src, buf);
+        }
+    };
+
+    let mut cur_byte = byte_lo;
+    let mut dst_off = 0usize;
+    let mut tmp = [0u8; 17];
+
+    // Leading partial group (if stripe starts mid-group)
+    let lead_rem = cur_byte % gb;
+    if lead_rem != 0 {
+        let g = cur_byte / gb;
+        pack_one(g, &mut tmp[..gb]);
+        let take = (gb - lead_rem).min(len);
+        dst[..take].copy_from_slice(&tmp[lead_rem..lead_rem + take]);
+        cur_byte += take;
+        dst_off += take;
+    }
+
+    // Interior full groups (aligned on group boundary)
+    let rem_bytes = byte_hi - cur_byte;
+    let full_groups = rem_bytes / gb;
+    if full_groups > 0 {
+        let g0 = cur_byte / gb;
+        let full_slice = &mut dst[dst_off..dst_off + full_groups * gb];
+        let n_threads = if full_groups >= 4096 {
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8)
+        } else {
+            1
+        };
+        if n_threads <= 1 {
+            for i in 0..full_groups {
+                pack_one(g0 + i, &mut full_slice[i * gb..(i + 1) * gb]);
+            }
+        } else {
+            let chunk_g = (full_groups + n_threads - 1) / n_threads;
+            std::thread::scope(|sc| {
+                let mut g_cursor = g0;
+                for out_chunk in full_slice.chunks_mut(chunk_g * gb) {
+                    let cg = out_chunk.len() / gb;
+                    let g_base = g_cursor;
+                    g_cursor += cg;
+                    sc.spawn(move || {
+                        for i in 0..cg {
+                            let src = &u16s[(g_base + i) * gs..(g_base + i + 1) * gs];
+                            let dst_g = &mut out_chunk[i * gb..(i + 1) * gb];
+                            if dtype_code == DTYPE_NVFP4_GS16 {
+                                pack_nvfp4_group(src, dst_g, fp8_lut);
+                            } else {
+                                pack_mxfp4_group(src, dst_g);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        cur_byte += full_groups * gb;
+        dst_off += full_groups * gb;
+    }
+
+    // Trailing partial group (if stripe ends mid-group)
+    if dst_off < len {
+        let g = cur_byte / gb;
+        let take = len - dst_off;
+        pack_one(g, &mut tmp[..gb]);
+        dst[dst_off..].copy_from_slice(&tmp[..take]);
+    }
+    Ok(())
+}
+
+/// Unpacks a packed FP4 tensor (`DTYPE_NVFP4_GS16` or `DTYPE_MXFP4_GS32`) back into a bit-exact BF16 MLX `Array`.
+fn unpack_fp4_to_array(d: &TensorDesc, src: &[u8]) -> Result<Array, Exception> {
+    let (gs, gb) = packed_fp4_geom(d.dtype)
+        .ok_or_else(|| Exception::custom(format!("kv_disk: not a packed FP4 dtype {}", d.dtype)))?;
+    let sh = &d.shape[..d.ndim as usize];
+    let nelems: usize = sh.iter().try_fold(1usize, |acc, &x| {
+        if x < 0 {
+            None
+        } else {
+            acc.checked_mul(x as usize)
+        }
+    }).ok_or_else(|| Exception::custom("kv_disk: invalid FP4 tensor shape"))?;
+    if nelems % gs != 0 {
+        return Err(Exception::custom(format!("kv_disk: FP4 shape {sh:?} not divisible by {gs}")));
+    }
+    let ngroups = nelems / gs;
+    let expected_bytes = ngroups * gb;
+    if src.len() != expected_bytes {
+        return Err(Exception::custom(format!("kv_disk: FP4 payload mismatch {} vs expected {}", src.len(), expected_bytes)));
+    }
+    let mut bf16 = vec![0u16; nelems];
+    let fp8_lut = fp8_e4m3_lut();
+    let n_threads = if ngroups >= 4096 {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8)
+    } else {
+        1
+    };
+    if n_threads <= 1 {
+        for g in 0..ngroups {
+            let inp = &src[g * gb..(g + 1) * gb];
+            let out = &mut bf16[g * gs..(g + 1) * gs];
+            if d.dtype == DTYPE_NVFP4_GS16 {
+                unpack_nvfp4_group(inp, out, fp8_lut);
+            } else {
+                unpack_mxfp4_group(inp, out);
+            }
+        }
+    } else {
+        let chunk_g = (ngroups + n_threads - 1) / n_threads;
+        std::thread::scope(|sc| {
+            let mut g_cursor = 0usize;
+            for out_chunk in bf16.chunks_mut(chunk_g * gs) {
+                let cg = out_chunk.len() / gs;
+                let g_base = g_cursor;
+                g_cursor += cg;
+                let dtype_code = d.dtype;
+                sc.spawn(move || {
+                    for i in 0..cg {
+                        let g = g_base + i;
+                        let inp = &src[g * gb..(g + 1) * gb];
+                        let out = &mut out_chunk[i * gs..(i + 1) * gs];
+                        if dtype_code == DTYPE_NVFP4_GS16 {
+                            unpack_nvfp4_group(inp, out, fp8_lut);
+                        } else {
+                            unpack_mxfp4_group(inp, out);
+                        }
+                    }
+                });
+            }
+        });
+    }
+    Ok(unsafe { Array::from_raw_data(bf16.as_ptr() as *const c_void, sh, Dtype::Bfloat16) })
+}
+
 /// Extracts ONLY this rank's 1/world 4-byte-aligned payload stripe from an evaluated `DiskSnapshot`
 /// without ever allocating a full-size payload buffer.
 pub fn extract_stripe_u32(snap: &DiskSnapshot, rank: u32, world: u32) -> Result<(StripedMeta, Vec<u32>), Exception> {
@@ -374,16 +839,20 @@ pub fn extract_stripe_u32(snap: &DiskSnapshot, rank: u32, world: u32) -> Result<
             if t_end <= stripe_start || t_start >= stripe_end {
                 continue;
             }
-            let src = unsafe { raw_bytes(arr, d.dtype) }?;
-            if src.len() as u64 != d.nbytes {
-                return Err(Exception::custom(format!("kv_disk stripe: nbytes mismatch {} vs {}", src.len(), d.nbytes)));
-            }
             let ov_start = t_start.max(stripe_start);
             let ov_end = t_end.min(stripe_end);
             let src_lo = (ov_start - t_start) as usize;
             let dst_lo = (ov_start - stripe_start) as usize;
             let len = (ov_end - ov_start) as usize;
-            dst_bytes[dst_lo..dst_lo + len].copy_from_slice(&src[src_lo..src_lo + len]);
+            if packed_fp4_geom(d.dtype).is_some() {
+                pack_fp4_range(arr, d.dtype, src_lo, &mut dst_bytes[dst_lo..dst_lo + len])?;
+            } else {
+                let src = unsafe { raw_bytes(arr, d.dtype) }?;
+                if src.len() as u64 != d.nbytes {
+                    return Err(Exception::custom(format!("kv_disk stripe: nbytes mismatch {} vs {}", src.len(), d.nbytes)));
+                }
+                dst_bytes[dst_lo..dst_lo + len].copy_from_slice(&src[src_lo..src_lo + len]);
+            }
         }
     }
     let meta = StripedMeta {
@@ -398,9 +867,267 @@ pub fn extract_stripe_u32(snap: &DiskSnapshot, rank: u32, world: u32) -> Result<
     Ok((meta, out))
 }
 
+/// Extracts ONLY the requested `chunk_indices` (each in `0..canonical_world`, 4-byte aligned length
+/// `stripe_len_bytes(total_payload, canonical_world)`) from an evaluated `DiskSnapshot` without
+/// allocating a full-size payload buffer.
+pub fn extract_canonical_chunks_u32(
+    snap: &DiskSnapshot,
+    chunk_indices: &[u32],
+    canonical_world: u32,
+) -> Result<(StripedMeta, u64, Vec<u32>), Exception> {
+    let cw = canonical_world.max(1);
+    let total_payload = snap.total_payload_bytes();
+    let c_bytes = stripe_len_bytes(total_payload, cw);
+    let c_bytes_usize = c_bytes as usize;
+    let c_u32 = c_bytes_usize / 4;
+    let mut out = vec![0u32; c_u32 * chunk_indices.len()];
+    if c_bytes_usize > 0 {
+        for (slot_idx, &chunk_id) in chunk_indices.iter().enumerate() {
+            if chunk_id >= cw {
+                return Err(Exception::custom(format!(
+                    "kv_disk canonical: chunk_id {chunk_id} >= canonical_world {cw}"
+                )));
+            }
+            let chunk_start = (chunk_id as u64) * c_bytes;
+            let chunk_end = chunk_start + c_bytes;
+            let slice_u32 = &mut out[slot_idx * c_u32..(slot_idx + 1) * c_u32];
+            let dst_bytes: &mut [u8] =
+                unsafe { std::slice::from_raw_parts_mut(slice_u32.as_mut_ptr() as *mut u8, c_bytes_usize) };
+            let mut cursor = 0u64;
+            for (d, arr) in &snap.tensors {
+                let t_start = cursor;
+                let t_end = cursor + d.nbytes;
+                cursor = t_end;
+                if t_end <= chunk_start || t_start >= chunk_end {
+                    continue;
+                }
+                let ov_start = t_start.max(chunk_start);
+                let ov_end = t_end.min(chunk_end);
+                let src_lo = (ov_start - t_start) as usize;
+                let dst_lo = (ov_start - chunk_start) as usize;
+                let len = (ov_end - ov_start) as usize;
+                if packed_fp4_geom(d.dtype).is_some() {
+                    pack_fp4_range(arr, d.dtype, src_lo, &mut dst_bytes[dst_lo..dst_lo + len])?;
+                } else {
+                    let src = unsafe { raw_bytes(arr, d.dtype) }?;
+                    if src.len() as u64 != d.nbytes {
+                        return Err(Exception::custom(format!(
+                            "kv_disk canonical: nbytes mismatch {} vs {}",
+                            src.len(),
+                            d.nbytes
+                        )));
+                    }
+                    dst_bytes[dst_lo..dst_lo + len].copy_from_slice(&src[src_lo..src_lo + len]);
+                }
+            }
+        }
+    }
+    let meta = StripedMeta {
+        position: snap.position,
+        num_blocks: snap.num_blocks,
+        history: snap.history.clone(),
+        main_pos: snap.main_pos,
+        has_main: snap.has_main,
+        descs: snap.tensors.iter().map(|(d, _)| d.clone()).collect(),
+        total_payload,
+    };
+    Ok((meta, c_bytes, out))
+}
+
+/// Deterministic canonical chunk assignment for `(rank, world)` under `canonical_world` (default 4):
+/// - `TP=4`, `canonical_world=4`: rank `r` owns `[r]`
+/// - `TP=2`, `canonical_world=4`: rank `0` owns `[0, 1]`, rank `1` owns `[2, 3]`
+/// - `TP=1`, `canonical_world=4`: rank `0` owns `[0, 1, 2, 3]`
+pub fn canonical_chunks_for_rank(rank: u32, world: u32, canonical_world: u32) -> Vec<u32> {
+    let w = world.max(1);
+    let cw = canonical_world.max(w);
+    if cw % w == 0 {
+        let per = cw / w;
+        let start = rank * per;
+        (start..start + per).collect()
+    } else {
+        (0..cw).filter(|c| c % w == rank).collect()
+    }
+}
+
+/// Extracts one specific canonical chunk `want` from a multi-chunk buffer (`chunk_indices`, `chunks_u32`).
+pub fn slice_canonical_chunk(chunks_u32: &[u32], chunk_indices: &[u32], chunk_len: u64, want: u32) -> Option<Vec<u32>> {
+    let pos = chunk_indices.iter().position(|&c| c == want)?;
+    let c_u32 = (chunk_len as usize) / 4;
+    let lo = pos * c_u32;
+    let hi = lo + c_u32;
+    if hi <= chunks_u32.len() {
+        Some(chunks_u32[lo..hi].to_vec())
+    } else {
+        None
+    }
+}
+
+/// Binary codec for `StripedMeta` shared between L2 files and `kv_peer` cross-pair wire frames.
+pub fn encode_striped_meta(meta: &StripedMeta) -> Vec<u8> {
+    let cap = 21 + meta.history.len() * 24 + meta.descs.len() * 26;
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(&meta.position.to_le_bytes());
+    out.extend_from_slice(&meta.num_blocks.to_le_bytes());
+    out.extend_from_slice(&(meta.history.len() as u32).to_le_bytes());
+    for h in &meta.history {
+        for &x in h {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&meta.main_pos.to_le_bytes());
+    out.push(u8::from(meta.has_main));
+    out.extend_from_slice(&(meta.descs.len() as u32).to_le_bytes());
+    for d in &meta.descs {
+        out.extend_from_slice(&[d.tag, d.dtype, d.ndim, 0]);
+        out.extend_from_slice(&d.layer.to_le_bytes());
+        for s in d.shape {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out.extend_from_slice(&d.nbytes.to_le_bytes());
+    }
+    out.extend_from_slice(&meta.total_payload.to_le_bytes());
+    out
+}
+
+pub fn decode_striped_meta(raw: &[u8]) -> Result<StripedMeta, Exception> {
+    let mut cur = raw;
+    let io_err = |e: std::io::Error| Exception::custom(format!("decode_striped_meta: {e}"));
+    let position = read_i32(&mut cur).map_err(io_err)?;
+    let num_blocks = read_u32(&mut cur).map_err(io_err)?;
+    let num_history = read_u32(&mut cur).map_err(io_err)? as usize;
+    let mut history = Vec::with_capacity(num_history);
+    for _ in 0..num_history {
+        history.push([
+            read_i64(&mut cur).map_err(io_err)?,
+            read_i64(&mut cur).map_err(io_err)?,
+            read_i64(&mut cur).map_err(io_err)?,
+        ]);
+    }
+    let main_pos = read_i32(&mut cur).map_err(io_err)?;
+    let mut hm = [0u8; 1];
+    cur.read_exact(&mut hm).map_err(io_err)?;
+    let has_main = hm[0] != 0;
+    let n_tensors = read_u32(&mut cur).map_err(io_err)? as usize;
+    let mut descs = Vec::with_capacity(n_tensors);
+    let mut calc_payload = 0u64;
+    for _ in 0..n_tensors {
+        let mut h4 = [0u8; 4];
+        cur.read_exact(&mut h4).map_err(io_err)?;
+        let mut lb = [0u8; 2];
+        cur.read_exact(&mut lb).map_err(io_err)?;
+        let shape = [
+            read_i32(&mut cur).map_err(io_err)?,
+            read_i32(&mut cur).map_err(io_err)?,
+            read_i32(&mut cur).map_err(io_err)?,
+        ];
+        let nbytes = read_u64(&mut cur).map_err(io_err)?;
+        calc_payload = calc_payload.saturating_add(nbytes);
+        descs.push(TensorDesc {
+            tag: h4[0],
+            dtype: h4[1],
+            ndim: h4[2],
+            layer: u16::from_le_bytes(lb),
+            shape,
+            nbytes,
+        });
+    }
+    let total_payload = read_u64(&mut cur).map_err(io_err)?;
+    if total_payload != calc_payload {
+        return Err(Exception::custom(format!(
+            "decode_striped_meta: total_payload mismatch {total_payload} vs {calc_payload}"
+        )));
+    }
+    Ok(StripedMeta { position, num_blocks, history, main_pos, has_main, descs, total_payload })
+}
+
+/// Writes `snap` atomically as ADR 0006 v3 topology-agnostic canonical chunks (`chunk_indices` subset of `0..canonical_world`).
+pub fn write_canonical_snapshot(
+    dir: &Path,
+    snap: &DiskSnapshot,
+    chunk_indices: &[u32],
+    canonical_world: u32,
+) -> Result<u64, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create_dir_all {}: {e}", dir.display()))?;
+    let final_path = kv_path(dir, &snap.hash);
+    if final_path.exists() {
+        return Ok(fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0));
+    }
+    let cw = canonical_world.max(1);
+    let total_payload = snap.total_payload_bytes();
+    let c_len = stripe_len_bytes(total_payload, cw);
+    let tmp_path = dir.join(format!("{}.kv.tmp.{}", snap.hash, std::process::id()));
+    let file = File::create(&tmp_path).map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+    set_nocache(&file);
+    let mut w = BufWriter::with_capacity(4 << 20, file);
+
+    let write_res = (|| -> std::io::Result<()> {
+        w.write_all(MAGIC)?;
+        w.write_all(&VERSION_CANONICAL.to_le_bytes())?;
+        w.write_all(&cw.to_le_bytes())?;
+        w.write_all(&(chunk_indices.len() as u32).to_le_bytes())?;
+        for &cid in chunk_indices {
+            w.write_all(&cid.to_le_bytes())?;
+        }
+        w.write_all(&total_payload.to_le_bytes())?;
+        w.write_all(&c_len.to_le_bytes())?;
+        w.write_all(&snap.position.to_le_bytes())?;
+        w.write_all(&snap.num_blocks.to_le_bytes())?;
+        w.write_all(&(snap.history.len() as u32).to_le_bytes())?;
+        for h in &snap.history {
+            for &x in h {
+                w.write_all(&x.to_le_bytes())?;
+            }
+        }
+        w.write_all(&snap.main_pos.to_le_bytes())?;
+        w.write_all(&[u8::from(snap.has_main)])?;
+        w.write_all(&(snap.tokens.len() as u32).to_le_bytes())?;
+        for &t in &snap.tokens {
+            w.write_all(&t.to_le_bytes())?;
+        }
+        w.write_all(&(snap.tensors.len() as u32).to_le_bytes())?;
+        for (d, _) in &snap.tensors {
+            w.write_all(&[d.tag, d.dtype, d.ndim, 0])?;
+            w.write_all(&d.layer.to_le_bytes())?;
+            for s in d.shape {
+                w.write_all(&s.to_le_bytes())?;
+            }
+            w.write_all(&d.nbytes.to_le_bytes())?;
+        }
+        let (_, _, chunks_u32) = extract_canonical_chunks_u32(snap, chunk_indices, cw)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        let bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(chunks_u32.as_ptr() as *const u8, chunks_u32.len() * 4)
+        };
+        w.write_all(bytes)?;
+        w.flush()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("write {}: {e}", tmp_path.display()));
+    }
+    drop(w);
+    fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("rename {}: {e}", final_path.display())
+    })?;
+    let len = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+    STATS[0].fetch_add(1, Ordering::Relaxed);
+    Ok(len)
+}
+
 /// Writes `snap` atomically (`<hash>.kv.tmp.<pid>` -> `<hash>.kv`) using `F_NOCACHE` to avoid page-cache bloat.
-/// Supports both v1 full-replicated (`snap.stripe == None`) and v2 4x cluster-striped (`snap.stripe == Some((r, w))`).
+/// Supports v1 full-replicated (`snap.stripe == None`), v2 striped, and ADR 0006 v3 topology-agnostic canonical chunks.
 pub fn write_snapshot(dir: &Path, snap: &DiskSnapshot) -> Result<u64, String> {
+    if let Some((rank, world)) = snap.stripe.filter(|&(_, w)| w > 1) {
+        if canonical_enabled() {
+            let cw = canonical_world().max(world);
+            let chunks = canonical_chunks_for_rank(rank, world, cw);
+            return write_canonical_snapshot(dir, snap, &chunks, cw);
+        }
+    }
     fs::create_dir_all(dir).map_err(|e| format!("create_dir_all {}: {e}", dir.display()))?;
     let final_path = kv_path(dir, &snap.hash);
     if final_path.exists() {
@@ -456,16 +1183,25 @@ pub fn write_snapshot(dir: &Path, snap: &DiskSnapshot) -> Result<u64, String> {
             };
             w.write_all(bytes)?;
         } else {
+            let mut pack_buf = Vec::new();
             for (d, arr) in &snap.tensors {
-                let bytes = unsafe { raw_bytes(arr, d.dtype) }
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-                if bytes.len() as u64 != d.nbytes {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("nbytes mismatch: {} vs {}", bytes.len(), d.nbytes),
-                    ));
+                if packed_fp4_geom(d.dtype).is_some() {
+                    let nb = d.nbytes as usize;
+                    pack_buf.resize(nb, 0u8);
+                    pack_fp4_range(arr, d.dtype, 0, &mut pack_buf)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+                    w.write_all(&pack_buf)?;
+                } else {
+                    let bytes = unsafe { raw_bytes(arr, d.dtype) }
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+                    if bytes.len() as u64 != d.nbytes {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("nbytes mismatch: {} vs {}", bytes.len(), d.nbytes),
+                        ));
+                    }
+                    w.write_all(bytes)?;
                 }
-                w.write_all(bytes)?;
             }
         }
         w.flush()?;
@@ -512,6 +1248,35 @@ pub fn has_valid_file_for(dir: &Path, hash: &str, expected_stripe: Option<(u32, 
             match expected_stripe {
                 Some((er, ew)) => r == er && w == ew && w > 1,
                 None => w > 1 && r < w,
+            }
+        }
+        VERSION_CANONICAL => {
+            let mut sh = [0u8; 8];
+            if f.read_exact(&mut sh).is_err() {
+                return false;
+            }
+            let cw = u32::from_le_bytes([sh[0], sh[1], sh[2], sh[3]]);
+            let n = u32::from_le_bytes([sh[4], sh[5], sh[6], sh[7]]);
+            if cw == 0 || n == 0 || n > cw {
+                return false;
+            }
+            let mut cbuf = vec![0u8; (n as usize) * 4];
+            if f.read_exact(&mut cbuf).is_err() {
+                return false;
+            }
+            let chunks: Vec<u32> = cbuf
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            if chunks.iter().any(|&c| c >= cw) {
+                return false;
+            }
+            match expected_stripe {
+                Some((er, ew)) if ew > 1 => {
+                    let want = canonical_chunks_for_rank(er, ew, cw);
+                    chunks == want || (cw % ew == 0 && !chunks.is_empty())
+                }
+                _ => true,
             }
         }
         _ => false,
@@ -621,6 +1386,30 @@ pub fn evict_save_enabled() -> bool {
             on
         }
     }
+}
+
+/// ADR 0006 v3 topology-agnostic canonical chunking (`kv_disk_canonical`, `DSV41_KV_CANONICAL=0|1`, default 0):
+/// writes canonical 4-way chunks readable across both `1x TP=4` and `2x TP=2` without invalidating L2 NVMe caches.
+pub static KV_DISK_CANONICAL: AtomicU8 = AtomicU8::new(2);
+
+pub fn canonical_enabled() -> bool {
+    match KV_DISK_CANONICAL.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_KV_CANONICAL").map(|v| v == "1").unwrap_or(false);
+            KV_DISK_CANONICAL.store(on as u8, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+pub fn canonical_world() -> u32 {
+    std::env::var("DSV41_KV_CANONICAL_WORLD")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&w| w >= 2)
+        .unwrap_or(4)
 }
 
 /// 4x cluster-striped L2 SSD persistence (`kv_disk_striped`, `DSV41_KV_DISK_STRIPED=0|1`, default 1, e24 verified):
@@ -756,9 +1545,13 @@ pub fn materialize_loaded_snapshot(meta: StripedMeta, full_bytes: &[u8], file_by
         }
         let slice = &cur[..nb];
         cur = &cur[nb..];
-        let dt = code_to_dtype(d.dtype)?;
-        let sh = &d.shape[..d.ndim as usize];
-        let arr = unsafe { Array::from_raw_data(slice.as_ptr() as *const c_void, sh, dt) };
+        let arr = if packed_fp4_geom(d.dtype).is_some() {
+            unpack_fp4_to_array(&d, slice)?
+        } else {
+            let dt = code_to_dtype(d.dtype)?;
+            let sh = &d.shape[..d.ndim as usize];
+            unsafe { Array::from_raw_data(slice.as_ptr() as *const c_void, sh, dt) }
+        };
         tensors.push((d, arr));
     }
     Ok(LoadedSnapshot {
@@ -772,7 +1565,7 @@ pub fn materialize_loaded_snapshot(meta: StripedMeta, full_bytes: &[u8], file_by
     })
 }
 
-/// Parses an already-read `.kv` byte buffer (supporting BOTH v1 replicated and v2 cluster-striped formats).
+/// Parses an already-read `.kv` byte buffer (supporting v1 replicated, v2 cluster-striped, and v3 canonical).
 pub fn parse_snapshot_any(raw: &[u8], hash: &str) -> Result<ParsedSnapshot, Exception> {
     let file_bytes = raw.len() as u64;
     let mut cur: &[u8] = raw;
@@ -783,14 +1576,37 @@ pub fn parse_snapshot_any(raw: &[u8], hash: &str) -> Result<ParsedSnapshot, Exce
         return Err(Exception::custom("kv_disk: bad magic"));
     }
     let version = read_u32(&mut cur).map_err(io_err)?;
-    let stripe_hdr = match version {
-        VERSION => None,
+    enum ModeHdr {
+        Full,
+        Striped(u32, u32, u64, u64),
+        Canonical(u32, Vec<u32>, u64, u64),
+    }
+    let mode_hdr = match version {
+        VERSION => ModeHdr::Full,
         VERSION_STRIPED => {
             let sr = read_u32(&mut cur).map_err(io_err)?;
             let sw = read_u32(&mut cur).map_err(io_err)?;
             let tp = read_u64(&mut cur).map_err(io_err)?;
             let sl = read_u64(&mut cur).map_err(io_err)?;
-            Some((sr, sw, tp, sl))
+            ModeHdr::Striped(sr, sw, tp, sl)
+        }
+        VERSION_CANONICAL => {
+            let cw = read_u32(&mut cur).map_err(io_err)?;
+            let n_chunks = read_u32(&mut cur).map_err(io_err)? as usize;
+            if cw == 0 || n_chunks == 0 || n_chunks > cw as usize {
+                return Err(Exception::custom("kv_disk: corrupted canonical chunk header"));
+            }
+            let mut cids = Vec::with_capacity(n_chunks);
+            for _ in 0..n_chunks {
+                let cid = read_u32(&mut cur).map_err(io_err)?;
+                if cid >= cw {
+                    return Err(Exception::custom("kv_disk: canonical chunk index out of range"));
+                }
+                cids.push(cid);
+            }
+            let tp = read_u64(&mut cur).map_err(io_err)?;
+            let cl = read_u64(&mut cur).map_err(io_err)?;
+            ModeHdr::Canonical(cw, cids, tp, cl)
         }
         _ => return Err(Exception::custom(format!("kv_disk: unsupported version {version}"))),
     };
@@ -834,20 +1650,139 @@ pub fn parse_snapshot_any(raw: &[u8], hash: &str) -> Result<ParsedSnapshot, Exce
     }
 
     let meta = StripedMeta { position, num_blocks, history, main_pos, has_main, descs, total_payload };
-    if let Some((sr, sw, tp, sl)) = stripe_hdr {
-        if tp != total_payload || sl % 4 != 0 || cur.len() < sl as usize {
-            return Err(Exception::custom("kv_disk: corrupted striped header/payload"));
+    match mode_hdr {
+        ModeHdr::Full => Ok(ParsedSnapshot::Full(materialize_loaded_snapshot(meta, cur, file_bytes)?)),
+        ModeHdr::Striped(sr, sw, tp, sl) => {
+            if tp != total_payload || sl % 4 != 0 || cur.len() < sl as usize {
+                return Err(Exception::custom("kv_disk: corrupted striped header/payload"));
+            }
+            let s_u32 = (sl as usize) / 4;
+            let mut stripe_u32 = vec![0u32; s_u32];
+            if sl > 0 {
+                let dst: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(stripe_u32.as_mut_ptr() as *mut u8, sl as usize) };
+                dst.copy_from_slice(&cur[..sl as usize]);
+            }
+            Ok(ParsedSnapshot::Striped { meta, stripe_rank: sr, stripe_world: sw, stripe_u32, file_bytes })
         }
-        let s_u32 = (sl as usize) / 4;
-        let mut stripe_u32 = vec![0u32; s_u32];
-        if sl > 0 {
-            let dst: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(stripe_u32.as_mut_ptr() as *mut u8, sl as usize) };
-            dst.copy_from_slice(&cur[..sl as usize]);
+        ModeHdr::Canonical(cw, chunk_indices, tp, cl) => {
+            let need_bytes = cl.saturating_mul(chunk_indices.len() as u64);
+            if tp != total_payload || cl % 4 != 0 || cur.len() < need_bytes as usize {
+                return Err(Exception::custom("kv_disk: corrupted canonical header/payload"));
+            }
+            let n_u32 = (need_bytes as usize) / 4;
+            let mut chunks_u32 = vec![0u32; n_u32];
+            if need_bytes > 0 {
+                let dst: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(chunks_u32.as_mut_ptr() as *mut u8, need_bytes as usize) };
+                dst.copy_from_slice(&cur[..need_bytes as usize]);
+            }
+            Ok(ParsedSnapshot::Canonical { meta, canonical_world: cw, chunk_indices, chunk_len: cl, chunks_u32, file_bytes })
         }
-        Ok(ParsedSnapshot::Striped { meta, stripe_rank: sr, stripe_world: sw, stripe_u32, file_bytes })
-    } else {
-        Ok(ParsedSnapshot::Full(materialize_loaded_snapshot(meta, cur, file_bytes)?))
     }
+}
+
+/// Reassembles any complete permutation of `canonical_world` chunks `[(chunk_id, words)]` into a full `LoadedSnapshot`.
+/// Works identically for `TP=4 -> TP=4`, `TP=2 -> TP=2`, `TP=4 -> TP=2`, and `TP=2 -> TP=4` (ADR 0006 Decision 4).
+pub fn reassemble_canonical_chunks(
+    meta: StripedMeta,
+    chunks: &[(u32, &[u32])],
+    canonical_world: u32,
+    chunk_len: u64,
+    file_bytes: u64,
+) -> Result<LoadedSnapshot, Exception> {
+    let cw = canonical_world as usize;
+    if cw == 0 || chunk_len % 4 != 0 {
+        return Err(Exception::custom("kv_disk canonical: invalid geometry"));
+    }
+    if meta.total_payload == 0 || chunk_len == 0 {
+        return materialize_loaded_snapshot(meta, &[], file_bytes);
+    }
+    let c_u32 = (chunk_len as usize) / 4;
+    let mut seen = vec![false; cw];
+    let mut full_u32 = vec![0u32; cw * c_u32];
+    for &(cid, words) in chunks {
+        let idx = cid as usize;
+        if idx >= cw || words.len() != c_u32 {
+            return Err(Exception::custom(format!(
+                "kv_disk canonical: invalid chunk {cid} len={} expected={c_u32}",
+                words.len()
+            )));
+        }
+        seen[idx] = true;
+        full_u32[idx * c_u32..(idx + 1) * c_u32].copy_from_slice(words);
+    }
+    if !seen.iter().all(|&x| x) {
+        return Err(Exception::custom("kv_disk canonical: incomplete chunk set"));
+    }
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(full_u32.as_ptr() as *const u8, full_u32.len() * 4) };
+    materialize_loaded_snapshot(meta, bytes, file_bytes)
+}
+
+/// Reconstructs a full `LoadedSnapshot` across all ranks in `group` from each rank's local canonical chunks
+/// via TB5 JACCL `all_gather`, automatically scattering arbitrary chunk permutations (e.g., `[0,2]` + `[1,3]`)
+/// into canonical order `[0, 1, 2, 3]`.
+pub fn reconstruct_from_canonical_chunks(
+    meta: StripedMeta,
+    local_chunk_indices: &[u32],
+    local_chunks_u32: &[u32],
+    canonical_world: u32,
+    chunk_len: u64,
+    file_bytes: u64,
+    group: &crate::dist::Group,
+) -> Result<LoadedSnapshot, Exception> {
+    let world = group.size() as usize;
+    let cw = canonical_world as usize;
+    let c_u32 = (chunk_len as usize) / 4;
+    let local_k = local_chunk_indices.len();
+    if meta.total_payload == 0 || c_u32 == 0 {
+        return materialize_loaded_snapshot(meta, &[], file_bytes);
+    }
+    if local_k * world != cw || local_chunks_u32.len() != local_k * c_u32 {
+        return Err(Exception::custom(format!(
+            "kv_disk canonical: chunk count mismatch local_k={local_k} world={world} cw={cw} words={}",
+            local_chunks_u32.len()
+        )));
+    }
+    // Gather chunk index table across ranks so each rank knows which chunk ID came from which rank.
+    let idx_arr = Array::from_slice(local_chunk_indices, &[local_k as i32]);
+    let all_idx_arr = group.all_gather(&idx_arr)?;
+    all_idx_arr.eval()?;
+    let all_idx: Vec<u32> = all_idx_arr.as_slice::<u32>().to_vec();
+
+    // Fast path: if ranks already hold chunks in exact natural order [0, 1, ..., cw-1], zero-copy single gather!
+    let is_identity = all_idx.iter().enumerate().all(|(i, &c)| c as usize == i);
+    if is_identity {
+        return reconstruct_from_stripe(meta, local_chunks_u32, file_bytes, group);
+    }
+
+    // General permutation path: gather local slices in bounded chunks, then scatter into canonical order.
+    let s_u32 = local_chunks_u32.len();
+    let mut gathered_u32 = vec![0u32; world * s_u32];
+    if s_u32 <= MAX_GATHER_CHUNK_U32 {
+        let local_arr = Array::from_slice(local_chunks_u32, &[s_u32 as i32]);
+        let g_arr = group.all_gather(&local_arr)?;
+        g_arr.eval()?;
+        gathered_u32.copy_from_slice(g_arr.as_slice::<u32>());
+    } else {
+        let mut off = 0usize;
+        while off < s_u32 {
+            let len = (s_u32 - off).min(MAX_GATHER_CHUNK_U32);
+            let local_arr = Array::from_slice(&local_chunks_u32[off..off + len], &[len as i32]);
+            let g_arr = group.all_gather(&local_arr)?;
+            g_arr.eval()?;
+            let words = g_arr.as_slice::<u32>();
+            for r in 0..world {
+                gathered_u32[r * s_u32 + off..r * s_u32 + off + len].copy_from_slice(&words[r * len..(r + 1) * len]);
+            }
+            off += len;
+        }
+    }
+
+    let mut pairs: Vec<(u32, &[u32])> = Vec::with_capacity(cw);
+    for (slot, &cid) in all_idx.iter().enumerate() {
+        let lo = slot * c_u32;
+        pairs.push((cid, &gathered_u32[lo..lo + c_u32]));
+    }
+    reassemble_canonical_chunks(meta, &pairs, canonical_world, chunk_len, file_bytes)
 }
 
 /// Reconstructs the full `LoadedSnapshot` across all ranks from each rank's 1/world `local_stripe` via TB5 JACCL `all_gather`.
@@ -892,7 +1827,9 @@ pub fn reconstruct_from_stripe(
 pub fn parse_snapshot_bytes(raw: &[u8], hash: &str) -> Result<LoadedSnapshot, Exception> {
     match parse_snapshot_any(raw, hash)? {
         ParsedSnapshot::Full(s) => Ok(s),
-        ParsedSnapshot::Striped { .. } => Err(Exception::custom("kv_disk: striped snapshot requires group all_gather")),
+        ParsedSnapshot::Striped { .. } | ParsedSnapshot::Canonical { .. } => {
+            Err(Exception::custom("kv_disk: striped/canonical snapshot requires group all_gather"))
+        }
     }
 }
 
@@ -906,7 +1843,7 @@ pub fn load_snapshot(dir: &Path, hash: &str) -> Result<LoadedSnapshot, Exception
     Ok(snap)
 }
 
-/// Loads either a v1 replicated `.kv` file locally or a v2 cluster-striped `.kv` file via TB5 `all_gather`.
+/// Loads v1 replicated, v2 cluster-striped, or v3 canonical `.kv` via TB5 `all_gather`.
 /// Returns `(LoadedSnapshot, was_striped)`.
 pub fn load_snapshot_raw_with_group(
     raw: &[u8],
@@ -926,6 +1863,31 @@ pub fn load_snapshot_raw_with_group(
                 )));
             }
             (reconstruct_from_stripe(meta, &stripe_u32, file_bytes, g)?, true)
+        }
+        ParsedSnapshot::Canonical { meta, canonical_world, chunk_indices, chunk_len, chunks_u32, file_bytes } => {
+            if chunk_indices.len() == canonical_world as usize {
+                let c_u32 = (chunk_len as usize) / 4;
+                let pairs: Vec<(u32, &[u32])> = chunk_indices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &cid)| (cid, &chunks_u32[i * c_u32..(i + 1) * c_u32]))
+                    .collect();
+                (reassemble_canonical_chunks(meta, &pairs, canonical_world, chunk_len, file_bytes)?, false)
+            } else {
+                let g = group.ok_or_else(|| Exception::custom("kv_disk: canonical snapshot needs distributed group"))?;
+                (
+                    reconstruct_from_canonical_chunks(
+                        meta,
+                        &chunk_indices,
+                        &chunks_u32,
+                        canonical_world,
+                        chunk_len,
+                        file_bytes,
+                        g,
+                    )?,
+                    true,
+                )
+            }
         }
     };
     STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -1053,6 +2015,16 @@ pub fn scan_headers(dir: &Path, expected_blocks: u32) -> Vec<HeaderEntry> {
         if version == VERSION_STRIPED {
             let mut skip_stripe = [0u8; 24];
             if f.read_exact(&mut skip_stripe).is_err() {
+                continue;
+            }
+        } else if version == VERSION_CANONICAL {
+            let Ok(cw) = read_u32(&mut f) else { continue };
+            let Ok(n_chunks) = read_u32(&mut f) else { continue };
+            if cw == 0 || n_chunks == 0 || n_chunks > cw {
+                continue;
+            }
+            let mut skip = vec![0u8; (n_chunks as usize) * 4 + 16];
+            if f.read_exact(&mut skip).is_err() {
                 continue;
             }
         } else if version != VERSION {
@@ -1445,7 +2417,7 @@ mod tests {
                     }
                     per_rank_stripes.push(stripe_u32);
                 }
-                ParsedSnapshot::Full(_) => panic!("expected v2 striped file"),
+                ParsedSnapshot::Full(_) | ParsedSnapshot::Canonical { .. } => panic!("expected v2 striped file"),
             }
         }
 
@@ -1467,5 +2439,291 @@ mod tests {
             assert_eq!(diff.item::<f32>(), 0.0, "4x striped reconstructed tensor must be 100% bit-exact");
         }
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fp4_kv_nvfp4_and_mxfp4_v1_and_v2_striped_zero_bit_diff() {
+        let base = std::env::temp_dir().join(format!("dsv41_kv_fp4_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        KV_FP4.store(1, Ordering::Relaxed);
+
+        // Large tensors (>= 4096 groups each) to exercise multi-threaded pack/unpack + edge values (-0.0, 0, tiny, huge).
+        let raw_kv: Vec<f32> = (0..256 * 512)
+            .map(|i| match i % 64 {
+                0 => 0.0,
+                1 => -0.0,
+                2 => 1e-6,
+                3 => -1e-6,
+                4 => 4000.0,
+                5 => -4000.0,
+                _ => (((i * 37) % 1999) as f32 * 0.007 - 7.0) * if i % 5 == 0 { 0.05 } else { 1.0 },
+            })
+            .collect();
+        let raw_idx: Vec<f32> = (0..1024 * 128)
+            .map(|i| match i % 64 {
+                0 => 0.0,
+                1 => -0.0,
+                2 => 1e-30,
+                3 => -1e-30,
+                _ => ((i * 53) % 1511) as f32 * 0.01 - 7.5,
+            })
+            .collect();
+        let a_odd = Array::from_slice(&(0..9).map(|i| i as f32 * 0.25 - 1.0).collect::<Vec<_>>(), &[1, 9])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        // Quantize with the model's exact forward-pass FP4 quantizers (gs=16 E4M3 for SP_KV, gs=32 UE8M0 for SP_IDX).
+        let a_kv = crate::quant::quantize_activation_fp4_ops(
+            &Array::from_slice(&raw_kv, &[256, 512]).as_dtype(Dtype::Bfloat16).unwrap(),
+            16,
+            true,
+        )
+        .unwrap();
+        let a_idx = crate::quant::quantize_activation_fp4_ops(
+            &Array::from_slice(&raw_idx, &[1024, 128]).as_dtype(Dtype::Bfloat16).unwrap(),
+            32,
+            false,
+        )
+        .unwrap();
+        mlx_rs::transforms::eval([&a_odd, &a_kv, &a_idx]).unwrap();
+
+        let d_odd = desc_of_snapshot(TAG_WINDOW_KV, 0, &a_odd).unwrap();
+        let d_kv = desc_of_snapshot(TAG_SPARSE_KV, 2, &a_kv).unwrap();
+        let d_idx = desc_of_snapshot(TAG_SPARSE_INDEX_KEYS, 2, &a_idx).unwrap();
+        assert_eq!(d_odd.dtype, DTYPE_BF16);
+        assert_eq!(d_kv.dtype, DTYPE_NVFP4_GS16);
+        assert_eq!(d_idx.dtype, DTYPE_MXFP4_GS32);
+        assert_eq!(d_kv.nbytes, ((256 * 512) / 16) * 9);
+        assert_eq!(d_idx.nbytes, ((1024 * 128) / 32) * 17);
+        assert!(d_kv.nbytes * 35 < (a_kv.nbytes() as u64) * 10, "NVFP4 must achieve >3.5x compression");
+        assert!(d_idx.nbytes * 37 < (a_idx.nbytes() as u64) * 10, "MXFP4 must achieve >3.7x compression");
+
+        let tokens: Vec<i32> = (0..512).collect();
+        let hash = kv_hash(40, &tokens);
+
+        // 1) v1 unstriped roundtrip
+        let v1_dir = base.join("v1");
+        let snap_v1 = DiskSnapshot {
+            hash: hash.clone(),
+            position: 512,
+            num_blocks: 40,
+            history: vec![[1, 2, 3]],
+            main_pos: 384,
+            has_main: false,
+            tokens: tokens.clone(),
+            tensors: vec![
+                (d_odd.clone(), a_odd.clone()),
+                (d_kv.clone(), a_kv.clone()),
+                (d_idx.clone(), a_idx.clone()),
+            ],
+            stripe: None,
+        };
+        let est_v1 = snap_v1.estimated_file_bytes();
+        let w_v1 = write_snapshot(&v1_dir, &snap_v1).unwrap();
+        assert_eq!(w_v1, est_v1);
+        let loaded_v1 = load_snapshot(&v1_dir, &hash).unwrap();
+        for (orig, (_, got)) in [&a_odd, &a_kv, &a_idx].iter().zip(&loaded_v1.tensors) {
+            got.eval().unwrap();
+            let o_u16 = unsafe { raw_bf16_u16(orig).unwrap() };
+            let g_u16 = unsafe { raw_bf16_u16(got).unwrap() };
+            assert_eq!(o_u16, g_u16, "v1 FP4 KV roundtrip must be 0-bit-diff lossless (including -0.0)");
+        }
+
+        // 2) v2 4x striped + L1.5 RAM stripe roundtrip (stresses unaligned mid-group stripe splits!)
+        let world = 4u32;
+        let mut stripes = Vec::new();
+        let mut meta0 = None;
+        for r in 0..world {
+            let rdir = base.join(format!("r{r}"));
+            let snap = DiskSnapshot {
+                hash: hash.clone(),
+                position: 512,
+                num_blocks: 40,
+                history: vec![[1, 2, 3]],
+                main_pos: 384,
+                has_main: false,
+                tokens: if r == 0 { tokens.clone() } else { Vec::new() },
+                tensors: vec![
+                    (d_odd.clone(), a_odd.clone()),
+                    (d_kv.clone(), a_kv.clone()),
+                    (d_idx.clone(), a_idx.clone()),
+                ],
+                stripe: Some((r, world)),
+            };
+            let written = write_snapshot(&rdir, &snap).unwrap();
+            assert_eq!(written, snap.estimated_file_bytes());
+            let raw = read_raw_file(&rdir, &hash).unwrap();
+            match parse_snapshot_any(&raw, &hash).unwrap() {
+                ParsedSnapshot::Striped { meta, stripe_u32, .. } => {
+                    let (_, ram_stripe) = extract_stripe_u32(&snap, r, world).unwrap();
+                    assert_eq!(stripe_u32, ram_stripe);
+                    if r == 0 {
+                        meta0 = Some(meta);
+                    }
+                    stripes.push(stripe_u32);
+                }
+                ParsedSnapshot::Full(_) | ParsedSnapshot::Canonical { .. } => panic!("expected v2 striped"),
+            }
+        }
+        let mut gathered: Vec<u32> = Vec::new();
+        for s in &stripes {
+            gathered.extend_from_slice(s);
+        }
+        let full_bytes: &[u8] = unsafe { std::slice::from_raw_parts(gathered.as_ptr() as *const u8, gathered.len() * 4) };
+        let loaded_v2 = materialize_loaded_snapshot(meta0.unwrap(), full_bytes, 0).unwrap();
+        for (orig, (_, got)) in [&a_odd, &a_kv, &a_idx].iter().zip(&loaded_v2.tensors) {
+            got.eval().unwrap();
+            let o_u16 = unsafe { raw_bf16_u16(orig).unwrap() };
+            let g_u16 = unsafe { raw_bf16_u16(got).unwrap() };
+            assert_eq!(o_u16, g_u16, "v2 4x striped FP4 KV roundtrip must be 0-bit-diff lossless");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn canonical_v3_tp4_and_tp2_cross_topology_zero_bit_diff() {
+        let base = std::env::temp_dir().join(format!("dsv41_kv_canonical_v3_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        KV_FP4.store(1, Ordering::Relaxed);
+        let tokens: Vec<i32> = (0..768).map(|i| (i * 2027 + 9) % 80_000).collect();
+        let hash = kv_hash(40, &tokens);
+
+        let a_odd = Array::from_slice(&(0..13).map(|i| i as f32 * 0.5 - 2.0).collect::<Vec<_>>(), &[1, 13])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let raw_kv: Vec<f32> = (0..128 * 512).map(|i| ((i * 29) % 1009) as f32 * 0.01 - 5.0).collect();
+        let a_kv = crate::quant::quantize_activation_fp4_ops(
+            &Array::from_slice(&raw_kv, &[128, 512]).as_dtype(Dtype::Bfloat16).unwrap(),
+            16,
+            true,
+        )
+        .unwrap();
+        let a_carry = Array::from_slice(&(0..77).map(|i| i as f32 * 0.125 - 3.0).collect::<Vec<_>>(), &[1, 77]);
+        mlx_rs::transforms::eval([&a_odd, &a_kv, &a_carry]).unwrap();
+
+        let d_odd = desc_of_snapshot(TAG_WINDOW_KV, 0, &a_odd).unwrap();
+        let d_kv = desc_of_snapshot(TAG_SPARSE_KV, 2, &a_kv).unwrap();
+        let d_carry = desc_of_snapshot(TAG_SPARSE_CARRY_0, 2, &a_carry).unwrap();
+        let make_snap = |toks: Vec<i32>| DiskSnapshot {
+            hash: hash.clone(),
+            position: tokens.len() as i32,
+            num_blocks: 40,
+            history: vec![[3, 4, 5]],
+            main_pos: 700,
+            has_main: true,
+            tokens: toks,
+            tensors: vec![
+                (d_odd.clone(), a_odd.clone()),
+                (d_kv.clone(), a_kv.clone()),
+                (d_carry.clone(), a_carry.clone()),
+            ],
+            stripe: None,
+        };
+
+        // Case A: Write under 1x TP=4 (1 canonical chunk/Mac) -> read & reassemble under 2x TP=2 ([0,2] + [1,3]).
+        let cw = 4u32;
+        let mut tp4_chunks: Vec<(StripedMeta, u64, Vec<u32>)> = Vec::new();
+        for r in 0..4u32 {
+            let rdir = base.join(format!("tp4_r{r}"));
+            let cids = canonical_chunks_for_rank(r, 4, cw);
+            assert_eq!(cids, vec![r]);
+            let snap = make_snap(if r == 0 { tokens.clone() } else { Vec::new() });
+            write_canonical_snapshot(&rdir, &snap, &cids, cw).unwrap();
+            assert!(has_valid_file_for(&rdir, &hash, Some((r, 4))));
+            if r == 0 {
+                let hdrs = scan_headers(&rdir, 40);
+                assert_eq!(hdrs.len(), 1);
+                assert_eq!(hdrs[0].tokens, tokens);
+            }
+            let raw = read_raw_file(&rdir, &hash).unwrap();
+            match parse_snapshot_any(&raw, &hash).unwrap() {
+                ParsedSnapshot::Canonical { meta, canonical_world, chunk_indices, chunk_len, chunks_u32, .. } => {
+                    assert_eq!(canonical_world, 4);
+                    assert_eq!(chunk_indices, vec![r]);
+                    let enc = encode_striped_meta(&meta);
+                    let dec = decode_striped_meta(&enc).unwrap();
+                    assert_eq!(dec.total_payload, meta.total_payload);
+                    assert_eq!(dec.descs.len(), meta.descs.len());
+                    tp4_chunks.push((meta, chunk_len, chunks_u32));
+                }
+                _ => panic!("expected v3 canonical"),
+            }
+        }
+        // Reassemble as TP=2 Pair A pulling partner chunks: [0, 2] on rank 0 and [1, 3] on rank 1.
+        let cl = tp4_chunks[0].1;
+        let pairs_from_tp4 = vec![
+            (0u32, tp4_chunks[0].2.as_slice()),
+            (2u32, tp4_chunks[2].2.as_slice()),
+            (1u32, tp4_chunks[1].2.as_slice()),
+            (3u32, tp4_chunks[3].2.as_slice()),
+        ];
+        let loaded_a = reassemble_canonical_chunks(tp4_chunks[0].0.clone(), &pairs_from_tp4, cw, cl, 0).unwrap();
+        for (orig, (_, got)) in [&a_odd, &a_kv, &a_carry].iter().zip(&loaded_a.tensors) {
+            let diff = orig.as_dtype(Dtype::Float32).unwrap().subtract(&got.as_dtype(Dtype::Float32).unwrap()).unwrap().abs().unwrap().max(None).unwrap();
+            diff.eval().unwrap();
+            assert_eq!(diff.item::<f32>(), 0.0, "TP=4 -> TP=2 canonical reassembly must be bit-exact");
+        }
+
+        // Case B: Write under 2x TP=2 (2 canonical chunks/Mac: [0,1] and [2,3]) -> slice & reassemble under 1x TP=4.
+        let mut tp2_files = Vec::new();
+        for r in 0..2u32 {
+            let rdir = base.join(format!("tp2_r{r}"));
+            let cids = canonical_chunks_for_rank(r, 2, cw);
+            let snap = make_snap(if r == 0 { tokens.clone() } else { Vec::new() });
+            write_canonical_snapshot(&rdir, &snap, &cids, cw).unwrap();
+            let raw = read_raw_file(&rdir, &hash).unwrap();
+            match parse_snapshot_any(&raw, &hash).unwrap() {
+                ParsedSnapshot::Canonical { meta, chunk_indices, chunk_len, chunks_u32, .. } => {
+                    tp2_files.push((meta, chunk_indices, chunk_len, chunks_u32));
+                }
+                _ => panic!("expected v3 canonical"),
+            }
+        }
+        let s0 = slice_canonical_chunk(&tp2_files[0].3, &tp2_files[0].1, tp2_files[0].2, 0).unwrap();
+        let s1 = slice_canonical_chunk(&tp2_files[0].3, &tp2_files[0].1, tp2_files[0].2, 1).unwrap();
+        let s2 = slice_canonical_chunk(&tp2_files[1].3, &tp2_files[1].1, tp2_files[1].2, 2).unwrap();
+        let s3 = slice_canonical_chunk(&tp2_files[1].3, &tp2_files[1].1, tp2_files[1].2, 3).unwrap();
+        let pairs_from_tp2 = vec![(3u32, s3.as_slice()), (1u32, s1.as_slice()), (0u32, s0.as_slice()), (2u32, s2.as_slice())];
+        let loaded_b = reassemble_canonical_chunks(tp2_files[0].0.clone(), &pairs_from_tp2, cw, tp2_files[0].2, 0).unwrap();
+        for (orig, (_, got)) in [&a_odd, &a_kv, &a_carry].iter().zip(&loaded_b.tensors) {
+            let diff = orig.as_dtype(Dtype::Float32).unwrap().subtract(&got.as_dtype(Dtype::Float32).unwrap()).unwrap().abs().unwrap().max(None).unwrap();
+            diff.eval().unwrap();
+            assert_eq!(diff.item::<f32>(), 0.0, "TP=2 -> TP=4 canonical reassembly must be bit-exact");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn kv_hash_and_cache_key_tokens_separate_distinct_images_and_preserve_text_fast_path() {
+        let img_id = crate::vision::IMAGE_TOKEN_ID;
+        let text_prompt: Vec<i32> = (100..220).collect();
+        // Text-only fast path: zero images produces identical kv_hash and cache_key_tokens
+        assert_eq!(kv_hash_with_images(40, &text_prompt, &[]), kv_hash(40, &text_prompt));
+        assert_eq!(cache_key_tokens(&text_prompt, &[]), text_prompt);
+
+        // Two prompts with IDENTICAL token IDs (including 184 image tokens) but DIFFERENT image bytes
+        let mut mm_prompt = vec![10, 20, 30];
+        mm_prompt.extend(std::iter::repeat(img_id).take(184));
+        mm_prompt.extend([40, 50, 60]);
+
+        let sha_a = sha256_bytes(b"screenshot-A-pixels");
+        let sha_b = sha256_bytes(b"screenshot-B-pixels");
+        let spans_a = [(3usize, 184usize, sha_a)];
+        let spans_b = [(3usize, 184usize, sha_b)];
+
+        let ha = kv_hash_with_images(40, &mm_prompt, &spans_a);
+        let hb = kv_hash_with_images(40, &mm_prompt, &spans_b);
+        let h_plain = kv_hash(40, &mm_prompt);
+        assert_ne!(ha, hb, "distinct images with identical token grid must produce distinct kv_hash");
+        assert_ne!(ha, h_plain, "multimodal kv_hash must differ from text-only hash");
+        assert_eq!(ha, kv_hash_with_images(40, &mm_prompt, &spans_a), "same image must hash deterministically");
+
+        let ka = cache_key_tokens(&mm_prompt, &spans_a);
+        let kb = cache_key_tokens(&mm_prompt, &spans_b);
+        assert_eq!(ka.len(), mm_prompt.len());
+        assert_eq!(&ka[..3], &[10, 20, 30]);
+        assert_eq!(&ka[187..], &[40, 50, 60]);
+        assert!(ka[3..187].iter().all(|&t| t < 0), "image sentinels must be negative (disjoint from real vocab)");
+        assert_ne!(ka, kb, "distinct images must produce distinct cache_key_tokens");
+        assert_ne!(kv_hash(40, &ka), kv_hash(40, &kb), "kv_hash over cache_key_tokens must separate distinct images");
     }
 }

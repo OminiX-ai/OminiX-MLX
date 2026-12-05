@@ -90,7 +90,7 @@ impl Session {
                 return Ok(());
             }
             let c = if a.is_contiguous() { a.clone() } else { a.contiguous()? };
-            let desc = desc_of(tag, layer, &c)?;
+            let desc = desc_of_snapshot(tag, layer, &c)?;
             tensors.push((desc, c));
             Ok(())
         };
@@ -184,6 +184,72 @@ impl Session {
             position: loaded.position,
             all_logits: false,
         })
+    }
+
+    /// Slices a cloned `Session` back to `cut_pos` (`0 < cut_pos < self.position`) for SWA Bounded Replay:
+    /// keeps the global compressed CSA2 KV and index keys up to `cut_pos / ratio` per key-source layer,
+    /// clears all 40 SWA rings, pooling carries, `kv16`, and DSpark `main_rows`, resets `position = cut_pos`,
+    /// and restores the exact Engram `history` immediately preceding `cut_pos`.
+    ///
+    /// Callers MUST subsequently feed at least `window` (128) tokens through prompt-width prefill before
+    /// caching the session or entering a decode batch so every SWA ring and `main_rows` is rebuilt.
+    pub fn slice_global_kv(
+        &mut self,
+        cut_pos: i32,
+        layer_ratios: &[Option<(i32, bool)>],
+        history: [i64; 3],
+    ) -> Result<(), Exception> {
+        if cut_pos <= 0 || cut_pos >= self.position {
+            return Err(Exception::custom(format!(
+                "swa_replay: invalid cut_pos {} for session at position {}",
+                cut_pos, self.position
+            )));
+        }
+        if layer_ratios.len() != self.sparse.len() {
+            return Err(Exception::custom(format!(
+                "swa_replay: layer count mismatch {} vs {}",
+                layer_ratios.len(),
+                self.sparse.len()
+            )));
+        }
+        for w in &mut self.windows {
+            w.kv = None;
+        }
+        for (l, sp) in self.sparse.iter_mut().enumerate() {
+            sp.window.kv = None;
+            sp.carry = crate::attn::Carry(None);
+            sp.kv16 = crate::attn::Rows::default();
+            if let Some((ratio, has_indexer)) = layer_ratios[l] {
+                if ratio <= 0 || cut_pos % ratio != 0 {
+                    return Err(Exception::custom(format!(
+                        "swa_replay: cut_pos {cut_pos} not aligned to layer {l} ratio {ratio}"
+                    )));
+                }
+                let target_rows = cut_pos / ratio;
+                if sp.kv.used() < target_rows {
+                    return Err(Exception::custom(format!(
+                        "swa_replay: layer {l} kv has {} rows < target {target_rows}",
+                        sp.kv.used()
+                    )));
+                }
+                sp.kv.cut(target_rows);
+                if has_indexer {
+                    if sp.index_keys.used() < target_rows {
+                        return Err(Exception::custom(format!(
+                            "swa_replay: layer {l} index_keys has {} rows < target {target_rows}",
+                            sp.index_keys.used()
+                        )));
+                    }
+                    sp.index_keys.cut(target_rows);
+                }
+            }
+        }
+        self.main_rows = None;
+        for slot in &mut self.history {
+            *slot = history;
+        }
+        self.position = cut_pos;
+        Ok(())
     }
 }
 
@@ -2856,7 +2922,18 @@ impl RankModel {
 
     /// Reads `ids` after what the session holds and returns the logits [ids, vocabulary] (float32).
     pub fn extend(&self, s: &mut Session, ids: &[i32], group: Option<&Group>) -> Result<Array, Exception> {
-        self.extend_given(s, ids, group, None)
+        self.extend_given_vision(s, ids, group, None, None)
+    }
+
+    /// Reads `ids` with optional precomputed BF16 vision embeddings `[N_img, 5120]` injected at `IMAGE_TOKEN_ID` positions.
+    pub fn extend_with_vision(
+        &self,
+        s: &mut Session,
+        ids: &[i32],
+        group: Option<&Group>,
+        vision: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        self.extend_given_vision(s, ids, group, None, vision)
     }
 
     /// A prompt read in calls of `chunk` tokens (0, or a prompt no longer than that: one call), as the production
@@ -2865,11 +2942,23 @@ impl RankModel {
     /// own). One call read 32K / 64K / 128K tokens in 7.1 / 13.7 / 54.1 s on four Macs, the production server
     /// 3.9 / 7.0 / 14.6 s (window 69, 2026-11-28). Returns the last call's logits.
     pub fn extend_chunked(&self, s: &mut Session, ids: &[i32], group: Option<&Group>, chunk: usize) -> Result<Array, Exception> {
+        self.extend_chunked_vision(s, ids, group, chunk, None)
+    }
+
+    /// Like `extend_chunked`, slicing and injecting optional vision embeddings `[N_img, 5120]` across chunks.
+    pub fn extend_chunked_vision(
+        &self,
+        s: &mut Session,
+        ids: &[i32],
+        group: Option<&Group>,
+        chunk: usize,
+        vision: Option<&Array>,
+    ) -> Result<Array, Exception> {
         let widths = prompt_call_widths(ids.len(), chunk);
         if widths.len() <= 1 {
-            return self.extend(s, ids, group);
+            return self.extend_with_vision(s, ids, group, vision);
         }
-        self.extend_calls(s, ids, &widths, group, false)
+        Ok(self.extend_calls_ahead_vision(s, ids, &widths, group, false, None, None, vision)?.0)
     }
 
     /// `extend_chunked`'s calls over `ids` with these widths (`prompt_call_widths` of the whole read, or a run of them):
@@ -2877,7 +2966,7 @@ impl RankModel {
     /// whose last call is still to come); the Engram rows of each call after the first read behind the call before.
     /// The same widths and deferral give the same session whether the calls run in one go or in parts.
     pub fn extend_calls(&self, s: &mut Session, ids: &[i32], widths: &[usize], group: Option<&Group>, last_defers: bool) -> Result<Array, Exception> {
-        Ok(self.extend_calls_ahead(s, ids, widths, group, last_defers, None, None)?.0)
+        Ok(self.extend_calls_ahead_vision(s, ids, widths, group, last_defers, None, None, None)?.0)
     }
 
     /// `extend_calls` with the Engram read-ahead carried across parts of a long read: `first_given` are the first call's
@@ -2891,11 +2980,37 @@ impl RankModel {
         widths: &[usize],
         group: Option<&Group>,
         last_defers: bool,
+        first_given: Option<Vec<crate::engram::RawRows>>,
+        next_first: Option<&[i32]>,
+    ) -> Result<(Array, Option<Vec<crate::engram::RawRows>>), Exception> {
+        self.extend_calls_ahead_vision(s, ids, widths, group, last_defers, first_given, next_first, None)
+    }
+
+    /// Like `extend_calls_ahead`, slicing and injecting optional precomputed vision embeddings `[N_img, 5120]`
+    /// into each chunk that contains `IMAGE_TOKEN_ID` placeholders.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extend_calls_ahead_vision(
+        &self,
+        s: &mut Session,
+        ids: &[i32],
+        widths: &[usize],
+        group: Option<&Group>,
+        last_defers: bool,
         mut first_given: Option<Vec<crate::engram::RawRows>>,
         next_first: Option<&[i32]>,
+        vision: Option<&Array>,
     ) -> Result<(Array, Option<Vec<crate::engram::RawRows>>), Exception> {
         if widths.iter().sum::<usize>() != ids.len() || widths.is_empty() || widths.contains(&0) {
             return Err(Exception::custom("extend_calls: the widths do not cover the tokens"));
+        }
+        if let Some(v) = vision {
+            let total_img = ids.iter().filter(|&&id| id == crate::vision::IMAGE_TOKEN_ID).count();
+            if v.ndim() != 2 || v.shape()[0] as usize != total_img {
+                return Err(Exception::custom(format!(
+                    "extend_calls_ahead_vision: vision shape {:?} does not match {total_img} IMAGE_TOKEN_ID tokens",
+                    v.shape()
+                )));
+            }
         }
         let mut parts: Vec<&[i32]> = Vec::with_capacity(widths.len());
         let mut off = 0;
@@ -2922,6 +3037,7 @@ impl RankModel {
             let srcs = &sources;
             let mut next: Option<std::thread::ScopedJoinHandle<'_, Result<Vec<crate::engram::RawRows>, Exception>>> = None;
             let mut logits = None;
+            let mut vis_off = 0i32;
             // `DSV41_CHUNK_TIME=1`: each call's time on stderr; the GPU timeline's phases carry the call's number
             let timed = std::env::var("DSV41_CHUNK_TIME").is_ok();
             let prefix = timeline::prefix();
@@ -2965,11 +3081,24 @@ impl RankModel {
                             .collect()
                     }));
                 }
+                let chunk_vis = match vision {
+                    Some(v) => {
+                        let k = p.iter().filter(|&&id| id == crate::vision::IMAGE_TOKEN_ID).count() as i32;
+                        if k > 0 {
+                            let sl = v.index((vis_off..vis_off + k, ..));
+                            vis_off += k;
+                            Some(sl)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
                 // every call but the last defers its decoder tail (`DSV41_CED_DEFER=0`: each call runs its own)
                 static DEFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let defer = (i + 1 < parts.len() || last_defers) && *DEFER.get_or_init(|| std::env::var("DSV41_CED_DEFER").map(|v| v != "0").unwrap_or(true));
                 CED_DEFER_TAIL.with(|c| c.set(defer));
-                let out = self.extend_given(s, p, group, given);
+                let out = self.extend_given_vision(s, p, group, given, chunk_vis.as_ref());
                 CED_DEFER_TAIL.with(|c| c.set(false));
                 logits = Some(out?);
                 if timed {
@@ -3008,18 +3137,37 @@ impl RankModel {
     /// `extend_chunked` skipping the final `lm_head` + `all_gather` + blocking `eval` when the caller discards logits
     /// (e.g., `stable` prefix prefill before `opening` when `skip_stable_logits()` is enabled).
     pub fn extend_chunked_no_logits(&self, s: &mut Session, ids: &[i32], group: Option<&Group>, chunk: usize) -> Result<Array, Exception> {
+        self.extend_chunked_no_logits_vision(s, ids, group, chunk, None)
+    }
+
+    /// Like `extend_chunked_no_logits`, with optional vision embeddings `[N_img, 5120]`.
+    pub fn extend_chunked_no_logits_vision(
+        &self,
+        s: &mut Session,
+        ids: &[i32],
+        group: Option<&Group>,
+        chunk: usize,
+        vision: Option<&Array>,
+    ) -> Result<Array, Exception> {
         if !skip_stable_logits() {
-            return self.extend_chunked(s, ids, group, chunk);
+            return self.extend_chunked_vision(s, ids, group, chunk, vision);
         }
         SKIP_LOGITS_TL.with(|c| c.set(true));
-        let out = self.extend_chunked(s, ids, group, chunk);
+        let out = self.extend_chunked_vision(s, ids, group, chunk, vision);
         SKIP_LOGITS_TL.with(|c| c.set(false));
         out
     }
 
     /// `extend` with the call's Engram rows already read (`extend_chunked`), or None to read them in the call.
-    fn extend_given(&self, s: &mut Session, ids: &[i32], group: Option<&Group>, given: Option<Vec<crate::engram::RawRows>>) -> Result<Array, Exception> {
-        let mut logits = self.extend_lazy_given(s, ids, group, None, given)?;
+    fn extend_given_vision(
+        &self,
+        s: &mut Session,
+        ids: &[i32],
+        group: Option<&Group>,
+        given: Option<Vec<crate::engram::RawRows>>,
+        vision: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        let mut logits = self.extend_lazy_given_vision(s, ids, group, None, given, vision)?;
         if SKIP_LOGITS_TL.with(|c| c.get()) {
             return Ok(logits);
         }
@@ -3045,10 +3193,18 @@ impl RankModel {
     /// of steps can be timed under one evaluation with every step's whole output on it (fused decode steps only
     /// stay lazy; other paths evaluate a layer at a time as before).
     pub fn extend_lazy(&self, s: &mut Session, ids: &[i32], group: Option<&Group>, dep: Option<&Array>) -> Result<Array, Exception> {
-        self.extend_lazy_given(s, ids, group, dep, None)
+        self.extend_lazy_given_vision(s, ids, group, dep, None, None)
     }
 
-    fn extend_lazy_given(&self, s: &mut Session, ids: &[i32], group: Option<&Group>, dep: Option<&Array>, given: Option<Vec<crate::engram::RawRows>>) -> Result<Array, Exception> {
+    fn extend_lazy_given_vision(
+        &self,
+        s: &mut Session,
+        ids: &[i32],
+        group: Option<&Group>,
+        dep: Option<&Array>,
+        given: Option<Vec<crate::engram::RawRows>>,
+        vision: Option<&Array>,
+    ) -> Result<Array, Exception> {
         // a prompt-width call shares its index rows across the group (`attn::SplitGuard`; `DSV41_IDX_ROW_SPLIT=0` off)
         let _split = crate::attn::SplitGuard::set(if ids.len() > 16 { group } else { None });
         // rows read ahead, a table each (the prompt path only)
@@ -3079,7 +3235,7 @@ impl RankModel {
             timeline::mark("decode");
         }
         let t_all = std::time::Instant::now();
-        let (mut h, mut pre) = self.ends.begin(ids)?;
+        let (mut h, mut pre) = self.ends.begin_with_vision(ids, vision)?;
         if let Some(d) = dep {
             let z = d.sum(None)?.multiply(Array::from_slice(&[0.0f32], &[1]))?.as_dtype(h.dtype())?;
             h = h.add(z.reshape(&[1, 1, 1])?)?;
@@ -4283,11 +4439,49 @@ impl RankModel {
     }
 
     /// The sliding window of the trunk's layers.
-    fn window(&self) -> i32 {
+    pub fn window(&self) -> i32 {
         match &self.blocks[0] {
             Block::Window(b) => b.attn.window,
             Block::Sparse(b) => b.attn.base.window,
         }
+    }
+
+    /// LCM of all key-source compression ratios (2 on DeepSeek-V4.1-Flash: L2/L8/L14 use ratio 2, L20 uses ratio 1).
+    /// Slicing at a multiple of this alignment guarantees every pooling compressor's `carry` is empty.
+    pub fn kv_ratio_lcm(&self) -> i32 {
+        fn gcd(mut a: i32, mut b: i32) -> i32 {
+            while b != 0 {
+                let t = a % b;
+                a = b;
+                b = t;
+            }
+            a.max(1)
+        }
+        let mut lcm = 1i32;
+        for block in &self.blocks {
+            if let Block::Sparse(b) = block {
+                if let Some(c) = &b.attn.compressor {
+                    let r = c.ratio.max(1);
+                    lcm = (lcm / gcd(lcm, r)) * r;
+                }
+            }
+        }
+        lcm
+    }
+
+    /// Slices a cloned `Session` at `cut_pos` for partial-prefix SWA Bounded Replay, preserving global CSA2
+    /// compressed KV + index keys up to `cut_pos / ratio` and reconstructing exact Engram history from `prev_tokens`.
+    pub fn slice_for_swa_replay(&self, s: &mut Session, cut_pos: i32, prev_tokens: &[i32]) -> Result<(), Exception> {
+        let layer_ratios: Vec<Option<(i32, bool)>> = self
+            .blocks
+            .iter()
+            .map(|block| match block {
+                Block::Window(_) => None,
+                Block::Sparse(b) => b.attn.compressor.as_ref().map(|c| (c.ratio, b.attn.indexer.is_some())),
+            })
+            .collect();
+        let history = self.hasher.history_for(prev_tokens);
+        s.slice_global_kv(cut_pos, &layer_ratios, history)
     }
 
     pub fn greedy(logits: &Array) -> Result<i32, Exception> {
@@ -4543,5 +4737,95 @@ mod tests {
             diff.eval().unwrap();
             assert!(diff.item::<f32>() < 1e-6, "k={step_k} sc_out diff {}", diff.item::<f32>());
         }
+    }
+
+    #[test]
+    fn session_slice_global_kv_preserves_parent_and_aligns_mixed_ratios() {
+        use crate::attn::{Carry, Rows, SparseState, WindowState};
+        use mlx_rs::Dtype;
+        let nb = 40usize;
+        let pos = 2048i32;
+        let mut windows = vec![WindowState::default(); nb];
+        let mut sparse = vec![SparseState::default(); nb];
+        let win_arr = Array::from_slice(&vec![1.0f32; 128 * 16], &[128, 16]).as_dtype(Dtype::Bfloat16).unwrap();
+        let kv_r2 = Array::from_slice(&(0..1024 * 16).map(|i| (i % 100) as f32).collect::<Vec<_>>(), &[1024, 16])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let idx_r2 = Array::from_slice(&(0..1024 * 8).map(|i| (i % 50) as f32).collect::<Vec<_>>(), &[1024, 8])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let kv_r1 = Array::from_slice(&(0..2048 * 16).map(|i| (i % 200) as f32).collect::<Vec<_>>(), &[2048, 16])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let idx_r1 = Array::from_slice(&(0..2048 * 8).map(|i| (i % 75) as f32).collect::<Vec<_>>(), &[2048, 8])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let carry = Array::from_slice(&vec![2.0f32; 16], &[1, 16]);
+        let main_a = Array::from_slice(&vec![3.0f32; 128 * 32], &[128, 32]).as_dtype(Dtype::Bfloat16).unwrap();
+        eval([&win_arr, &kv_r2, &idx_r2, &kv_r1, &idx_r1, &carry, &main_a]).unwrap();
+
+        windows[0].kv = Some(win_arr.clone());
+        windows[1].kv = Some(win_arr.clone());
+        for l in 2..nb {
+            sparse[l].window.kv = Some(win_arr.clone());
+        }
+        for l in [2usize, 8, 14] {
+            sparse[l].kv = Rows::of(Some(kv_r2.clone()));
+            sparse[l].index_keys = Rows::of(Some(idx_r2.clone()));
+            sparse[l].carry = Carry(Some((carry.clone(), carry.clone())));
+        }
+        sparse[20].kv = Rows::of(Some(kv_r1.clone()));
+        sparse[20].index_keys = Rows::of(Some(idx_r1.clone()));
+
+        let parent = Session {
+            windows,
+            sparse,
+            history: vec![[11, 22, 33], [11, 22, 33]],
+            main_rows: Some((1920, main_a)),
+            position: pos,
+            all_logits: false,
+        };
+        let mut ratios: Vec<Option<(i32, bool)>> = vec![None; nb];
+        ratios[2] = Some((2, true));
+        ratios[8] = Some((2, true));
+        ratios[14] = Some((2, true));
+        ratios[20] = Some((1, true));
+
+        // Invalid cut positions are rejected cleanly.
+        assert!(parent.clone().slice_global_kv(0, &ratios, [1, 2, 3]).is_err());
+        assert!(parent.clone().slice_global_kv(pos, &ratios, [1, 2, 3]).is_err());
+        assert!(parent.clone().slice_global_kv(1537, &ratios, [1, 2, 3]).is_err(), "odd cut_pos must fail ratio-2 alignment");
+
+        // Valid cut at 1536: ratio-2 layers -> 768 rows, ratio-1 layer (L20) -> 1536 rows.
+        let mut child = parent.clone();
+        child.slice_global_kv(1536, &ratios, [7, 8, 9]).unwrap();
+        assert_eq!(child.position, 1536);
+        assert_eq!(child.history, vec![[7, 8, 9], [7, 8, 9]]);
+        assert!(child.main_rows.is_none());
+        assert!(child.windows.iter().all(|w| w.kv.is_none()));
+        assert!(child.sparse.iter().all(|sp| sp.window.kv.is_none() && sp.carry.0.is_none() && sp.kv16.used() == 0));
+        for l in [2usize, 8, 14] {
+            assert_eq!(child.sparse[l].kv.used(), 768);
+            assert_eq!(child.sparse[l].index_keys.used(), 768);
+        }
+        assert_eq!(child.sparse[20].kv.used(), 1536);
+        assert_eq!(child.sparse[20].index_keys.used(), 1536);
+
+        // Mutating child via Rows::put must NOT corrupt the cloned parent's buffers (MLX COW safety).
+        let new_r = Array::from_slice(&vec![999.0f32; 4 * 16], &[4, 16]).as_dtype(Dtype::Bfloat16).unwrap();
+        child.sparse[2].kv.put(768, &new_r).unwrap();
+        child.sparse[20].kv.put(1536, &new_r).unwrap();
+        let p2 = parent.sparse[2].kv.view().unwrap();
+        let p20 = parent.sparse[20].kv.view().unwrap();
+        let c2 = child.sparse[2].kv.view().unwrap();
+        eval([&p2, &p20, &c2]).unwrap();
+        assert_eq!(p2.shape(), &[1024, 16]);
+        assert_eq!(p20.shape(), &[2048, 16]);
+        assert_eq!(c2.shape(), &[772, 16]);
+        let diff_p2 = p2.as_dtype(Dtype::Float32).unwrap().subtract(&kv_r2.as_dtype(Dtype::Float32).unwrap()).unwrap().abs().unwrap().max(None).unwrap();
+        let diff_p20 = p20.as_dtype(Dtype::Float32).unwrap().subtract(&kv_r1.as_dtype(Dtype::Float32).unwrap()).unwrap().abs().unwrap().max(None).unwrap();
+        eval([&diff_p2, &diff_p20]).unwrap();
+        assert_eq!(diff_p2.item::<f32>(), 0.0, "parent L2 KV must remain untouched after child slice+put");
+        assert_eq!(diff_p20.item::<f32>(), 0.0, "parent L20 KV must remain untouched after child slice+put");
     }
 }

@@ -8,6 +8,8 @@
 
 use serde_json::Value;
 
+use crate::vision::IMAGE_TOKEN_STR;
+
 /// The template, with mlx-serve's attribution line first.
 pub const TEMPLATE: &str = include_str!("../assets/dsv41_chat_template.jinja");
 
@@ -117,7 +119,10 @@ fn field<'a>(root: &'a Value, name: &str) -> Option<&'a Value> {
 /// `reasoning_effort` ("none" is off, any other word or a number on). With none of them, DeepSeek V4.1 thinks (the
 /// endpoint's default: every logged request ran with thinking on).
 pub fn thinking_of(root: &Value) -> (bool, Option<Value>) {
-    let effort = field(root, "reasoning_effort").filter(|e| !e.is_null()).cloned();
+    let effort = field(root, "reasoning_effort")
+        .or_else(|| root.get("reasoning").and_then(|r| r.get("effort")))
+        .filter(|e| !e.is_null())
+        .cloned();
     let explicit = if let Some(m) = field(root, "thinking_mode").and_then(|v| v.as_str()) {
         Some(m == "thinking")
     } else if let Some(b) = field(root, "enable_thinking").and_then(|v| v.as_bool()) {
@@ -366,6 +371,459 @@ impl ThinkSplit {
     }
 }
 
+/// Extracts an image URL / data URI string from a multipart content item (`image_url`, `input_image`, `image`).
+fn extract_image_url(part: &Value) -> Option<String> {
+    let ty = part.get("type").and_then(Value::as_str).unwrap_or("");
+    if !matches!(ty, "image_url" | "input_image" | "image") {
+        return None;
+    }
+    if let Some(iu) = part.get("image_url") {
+        if let Some(s) = iu.as_str() {
+            return Some(s.to_string());
+        }
+        if let Some(s) = iu.get("url").and_then(Value::as_str) {
+            return Some(s.to_string());
+        }
+    }
+    if let Some(s) = part.get("url").and_then(Value::as_str) {
+        return Some(s.to_string());
+    }
+    if let Some(s) = part.get("image").and_then(Value::as_str) {
+        return Some(s.to_string());
+    }
+    None
+}
+
+/// Extract plain text from a Responses/Chat message `content` field (string or array of content parts),
+/// optionally collecting any `image_url` / `input_image` parts and inserting a single `<｜deepseek_image｜>`
+/// placeholder token at each image's exact position.
+fn extract_content_parts(v: Option<&Value>, mut images: Option<&mut Vec<String>>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => {
+            let mut out = String::new();
+            for p in parts {
+                if let Some(url) = extract_image_url(p) {
+                    if let Some(imgs) = images.as_deref_mut() {
+                        imgs.push(url);
+                        out.push_str(IMAGE_TOKEN_STR);
+                    }
+                    continue;
+                }
+                if let Some(t) = p.get("text").and_then(Value::as_str).or_else(|| p.as_str()) {
+                    out.push_str(t);
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+/// Extract plain text from a Responses/Chat message `content` field (string or array of content parts).
+fn extract_content_text(v: Option<&Value>) -> String {
+    extract_content_parts(v, None)
+}
+
+/// Normalize OpenAI Chat Completions `messages` for `dsv41_chat_template.jinja`, preserving multipart
+/// `image_url` / `input_image` parts as ordered `(normalized_messages, image_urls)` with one
+/// `<｜deepseek_image｜>` placeholder inserted where each image appeared.
+pub fn normalize_chat_messages_multimodal(messages: &Value) -> (Value, Vec<String>) {
+    let Some(arr) = messages.as_array() else {
+        return (messages.clone(), Vec::new());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    let mut images = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            out.push(item.clone());
+            continue;
+        };
+        let mut msg = obj.clone();
+        if msg.get("role").and_then(Value::as_str) == Some("developer") {
+            msg.insert("role".into(), Value::String("system".into()));
+        }
+        if let Some(content) = msg.get("content") {
+            if content.is_array() || content.is_null() {
+                let text = extract_content_parts(Some(content), Some(&mut images));
+                msg.insert("content".into(), Value::String(text));
+            }
+        }
+        if let Some(tcs) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            for tc in tcs.iter_mut() {
+                if let Some(func) = tc.get_mut("function").and_then(Value::as_object_mut) {
+                    if let Some(Value::String(s)) = func.get("arguments") {
+                        let parsed = serde_json::from_str::<Value>(s)
+                            .ok()
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        func.insert("arguments".into(), parsed);
+                    }
+                }
+            }
+        }
+        out.push(Value::Object(msg));
+    }
+    (Value::Array(out), images)
+}
+
+/// Normalize OpenAI Chat Completions `messages` for `dsv41_chat_template.jinja`:
+/// flattens array `content` parts to text, maps `developer` -> `system`, parses JSON-string
+/// `tool_calls[*].function.arguments` into JSON objects (required by `| items` in the template),
+/// and preserves `reasoning_content` verbatim for DeepSeek interleaved thinking across tool turns.
+pub fn normalize_chat_messages(messages: &Value) -> Value {
+    let Some(arr) = messages.as_array() else {
+        return messages.clone();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            out.push(item.clone());
+            continue;
+        };
+        let mut msg = obj.clone();
+        if msg.get("role").and_then(Value::as_str) == Some("developer") {
+            msg.insert("role".into(), Value::String("system".into()));
+        }
+        if let Some(content) = msg.get("content") {
+            if content.is_array() || content.is_null() {
+                msg.insert("content".into(), Value::String(extract_content_text(Some(content))));
+            }
+        }
+        if let Some(tcs) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            for tc in tcs.iter_mut() {
+                if let Some(func) = tc.get_mut("function").and_then(Value::as_object_mut) {
+                    if let Some(Value::String(s)) = func.get("arguments") {
+                        let parsed = serde_json::from_str::<Value>(s)
+                            .ok()
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        func.insert("arguments".into(), parsed);
+                    }
+                }
+            }
+        }
+        out.push(Value::Object(msg));
+    }
+    Value::Array(out)
+}
+
+/// Normalize OpenAI Responses API `input` (string or typed items array) + optional `instructions`
+/// into `(messages, image_urls)` for `dsv41_chat_template.jinja`, preserving `input_image` / `image_url`
+/// items (both inside multipart message `content` arrays, top-level items, and multimodal `function_call_output`).
+pub fn responses_input_to_messages_multimodal(
+    input: Option<&Value>,
+    instructions: Option<&str>,
+) -> Result<(Vec<Value>, Vec<String>), String> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut images: Vec<String> = Vec::new();
+    let mut pending_reasoning: Option<String> = None;
+
+    if let Some(inst) = instructions.filter(|s| !s.is_empty()) {
+        out.push(serde_json::json!({"role": "system", "content": inst}));
+    }
+
+    let Some(input) = input else {
+        return Ok((out, images));
+    };
+
+    match input {
+        Value::String(s) => {
+            out.push(serde_json::json!({"role": "user", "content": s}));
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    out.push(serde_json::json!({"role": "user", "content": s}));
+                    continue;
+                }
+                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                match item_type {
+                    "input_image" | "image_url" | "image" => {
+                        let url = extract_image_url(item)
+                            .ok_or_else(|| format!("Responses image item missing image_url: {item}"))?;
+                        images.push(url);
+                        out.push(serde_json::json!({"role": "user", "content": IMAGE_TOKEN_STR}));
+                    }
+                    "function_call" => {
+                        let call_id = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("call_0");
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                        let args_val = match item.get("arguments") {
+                            Some(Value::String(s)) => {
+                                serde_json::from_str::<Value>(s).unwrap_or_else(|_| serde_json::json!({}))
+                            }
+                            Some(Value::Object(m)) => Value::Object(m.clone()),
+                            _ => serde_json::json!({}),
+                        };
+                        let tc = serde_json::json!({
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": args_val,
+                            }
+                        });
+                        let attach_to_last = out
+                            .last()
+                            .and_then(|m| m.get("role"))
+                            .and_then(Value::as_str)
+                            == Some("assistant");
+                        if attach_to_last {
+                            let last = out.last_mut().unwrap();
+                            if !last.get("tool_calls").is_some_and(Value::is_array) {
+                                last["tool_calls"] = serde_json::json!([]);
+                            }
+                            last["tool_calls"].as_array_mut().unwrap().push(tc);
+                            if let Some(r) = pending_reasoning.take() {
+                                if !last.get("reasoning_content").is_some_and(Value::is_string) {
+                                    last["reasoning_content"] = Value::String(r);
+                                }
+                            }
+                        } else {
+                            let mut msg = serde_json::json!({
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [tc],
+                            });
+                            if let Some(r) = pending_reasoning.take() {
+                                msg["reasoning_content"] = Value::String(r);
+                            }
+                            out.push(msg);
+                        }
+                    }
+                    "function_call_output" => {
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("call_0");
+                        let content = match item.get("output") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(arr @ Value::Array(_)) => extract_content_parts(Some(arr), Some(&mut images)),
+                            Some(other) => other.to_string(),
+                            None => String::new(),
+                        };
+                        out.push(serde_json::json!({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": content,
+                        }));
+                    }
+                    "reasoning" => {
+                        let text = extract_content_text(
+                            item.get("content").or_else(|| item.get("summary")),
+                        );
+                        if !text.is_empty() {
+                            pending_reasoning = Some(text);
+                        }
+                    }
+                    _ => {
+                        let raw_role = item
+                            .get("role")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| format!("Responses input item missing role/type: {item}"))?;
+                        let role = if raw_role == "developer" { "system" } else { raw_role };
+                        let content = extract_content_parts(item.get("content"), Some(&mut images));
+                        let mut msg = serde_json::json!({"role": role, "content": content});
+                        if role == "assistant" {
+                            if let Some(r) = item
+                                .get("reasoning_content")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .or_else(|| pending_reasoning.take())
+                            {
+                                msg["reasoning_content"] = Value::String(r);
+                            }
+                            if let Some(tcs) = item.get("tool_calls") {
+                                msg["tool_calls"] = tcs.clone();
+                            }
+                        }
+                        if role == "tool" {
+                            if let Some(cid) = item.get("tool_call_id").and_then(Value::as_str) {
+                                msg["tool_call_id"] = Value::String(cid.to_string());
+                            }
+                        }
+                        out.push(msg);
+                    }
+                }
+            }
+        }
+        _ => return Err("input must be a string or an array of items".into()),
+    }
+
+    Ok((out, images))
+}
+
+/// Normalize OpenAI Responses API `input` (string or typed items array) + optional `instructions`
+/// into the `messages` array consumed by `dsv41_chat_template.jinja`.
+pub fn responses_input_to_messages(
+    input: Option<&Value>,
+    instructions: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    Ok(responses_input_to_messages_multimodal(input, instructions)?.0)
+}
+
+/// Expands each single `image_token_id` placeholder (`129264`) in `ids` to its exact `counts[k]`
+/// grid of `image_token_id` tokens, returning `(expanded_ids, spans)` where `spans[k] = (start_idx, counts[k])`.
+///
+/// When `counts` is empty, returns `(ids.to_vec(), Vec::new())` unchanged.
+pub fn expand_image_tokens(
+    ids: &[i32],
+    counts: &[usize],
+    image_token_id: i32,
+) -> Result<(Vec<i32>, Vec<(usize, usize)>), String> {
+    if counts.is_empty() {
+        return Ok((ids.to_vec(), Vec::new()));
+    }
+    let extra: usize = counts.iter().map(|&c| c.saturating_sub(1)).sum();
+    let mut out = Vec::with_capacity(ids.len() + extra);
+    let mut spans = Vec::with_capacity(counts.len());
+    let mut img_idx = 0usize;
+    for &id in ids {
+        if id == image_token_id {
+            let Some(&n) = counts.get(img_idx) else {
+                return Err(format!(
+                    "prompt contains more image placeholders than provided images ({})",
+                    counts.len()
+                ));
+            };
+            let start = out.len();
+            out.extend(std::iter::repeat(image_token_id).take(n));
+            spans.push((start, n));
+            img_idx += 1;
+        } else {
+            out.push(id);
+        }
+    }
+    if img_idx != counts.len() {
+        return Err(format!(
+            "prompt had {img_idx} image placeholder(s), expected {}",
+            counts.len()
+        ));
+    }
+    Ok((out, spans))
+}
+
+/// A parsed DeepSeek V4.1 DSML tool invocation emitted in assistant output.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedToolCall {
+    pub name: String,
+    pub arguments: Value,
+}
+
+/// Extract `<｜DSML｜calls>...</｜DSML｜calls>` blocks from model output, returning
+/// `(remaining_text, parsed_tool_calls)`. Tolerates optional space after `｜DSML｜`.
+pub fn parse_dsml_tool_calls(content: &str) -> (String, Vec<ParsedToolCall>) {
+    const DSML: &str = "｜DSML｜";
+    if !content.contains(DSML) {
+        return (content.to_string(), Vec::new());
+    }
+    let mut text = String::new();
+    let mut calls = Vec::new();
+    let mut rest = content;
+
+    while let Some(open_pos) = find_dsml_tag(rest, "calls") {
+        text.push_str(&rest[..open_pos.0]);
+        let after_open = &rest[open_pos.1..];
+        let (block, next_rest) = match find_dsml_close_tag(after_open, "calls") {
+            Some((end_s, end_e)) => (&after_open[..end_s], &after_open[end_e..]),
+            None => (after_open, ""),
+        };
+        parse_dsml_invokes(block, &mut calls);
+        rest = next_rest;
+    }
+    text.push_str(rest);
+    (text.trim().to_string(), calls)
+}
+
+fn find_dsml_tag(s: &str, name: &str) -> Option<(usize, usize)> {
+    let mut off = 0;
+    while let Some(idx) = s[off..].find("<｜DSML｜") {
+        let start = off + idx;
+        let after = &s[start + "<｜DSML｜".len()..];
+        let trimmed = after.trim_start_matches(' ');
+        if let Some(after_name) = trimmed.strip_prefix(name) {
+            if after_name.starts_with('>') || after_name.starts_with(' ') {
+                if let Some(gt) = after_name.find('>') {
+                    let end = s.len() - after_name.len() + gt + 1;
+                    return Some((start, end));
+                }
+            }
+        }
+        off = start + "<｜DSML｜".len();
+    }
+    None
+}
+
+fn find_dsml_close_tag(s: &str, name: &str) -> Option<(usize, usize)> {
+    let mut off = 0;
+    while let Some(idx) = s[off..].find("</｜DSML｜") {
+        let start = off + idx;
+        let after = &s[start + "</｜DSML｜".len()..];
+        let trimmed = after.trim_start_matches(' ');
+        if let Some(after_name) = trimmed.strip_prefix(name) {
+            if let Some(gt) = after_name.find('>') {
+                let end = s.len() - after_name.len() + gt + 1;
+                return Some((start, end));
+            }
+        }
+        off = start + "</｜DSML｜".len();
+    }
+    None
+}
+
+fn extract_attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("{key}=\"");
+    let pos = tag.find(&pat)? + pat.len();
+    let end = tag[pos..].find('"')? + pos;
+    Some(&tag[pos..end])
+}
+
+fn parse_dsml_invokes(block: &str, out: &mut Vec<ParsedToolCall>) {
+    let mut rest = block;
+    while let Some((open_s, open_e)) = find_dsml_tag(rest, "invoke") {
+        let tag = &rest[open_s..open_e];
+        let name = extract_attr(tag, "name").unwrap_or("").to_string();
+        let body_start = &rest[open_e..];
+        let (body, next_rest) = match find_dsml_close_tag(body_start, "invoke") {
+            Some((cs, ce)) => (&body_start[..cs], &body_start[ce..]),
+            None => (body_start, ""),
+        };
+        let mut args = serde_json::Map::new();
+        let mut p_rest = body;
+        while let Some((ps, pe)) = find_dsml_tag(p_rest, "parameter") {
+            let ptag = &p_rest[ps..pe];
+            let pname = extract_attr(ptag, "name").unwrap_or("").to_string();
+            let is_str = extract_attr(ptag, "string") == Some("true");
+            let pbody_start = &p_rest[pe..];
+            let (pval_raw, p_next) = match find_dsml_close_tag(pbody_start, "parameter") {
+                Some((cs, ce)) => (&pbody_start[..cs], &pbody_start[ce..]),
+                None => (pbody_start, ""),
+            };
+            if !pname.is_empty() {
+                let val = if is_str {
+                    Value::String(pval_raw.to_string())
+                } else {
+                    serde_json::from_str::<Value>(pval_raw.trim())
+                        .unwrap_or_else(|_| Value::String(pval_raw.to_string()))
+                };
+                args.insert(pname, val);
+            }
+            p_rest = p_next;
+        }
+        if !name.is_empty() {
+            out.push(ParsedToolCall {
+                name,
+                arguments: Value::Object(args),
+            });
+        }
+        rest = next_rest;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,6 +917,77 @@ mod tests {
         assert!(!thinking_of(&j(r#"{"thinking": {"type": "disabled"}}"#)).0);
         assert!(!thinking_of(&j(r#"{"reasoning_effort": "none"}"#)).0);
         assert_eq!(thinking_of(&j(r#"{"reasoning_effort": "max"}"#)).1, Some(j(r#""max""#)));
+        assert!(!thinking_of(&j(r#"{"reasoning": {"effort": "none"}}"#)).0);
+        assert_eq!(thinking_of(&j(r#"{"reasoning": {"effort": "max"}}"#)).1, Some(j(r#""max""#)));
+    }
+
+    #[test]
+    fn responses_input_and_dsml_tool_calls_round_trip() {
+        let input = serde_json::json!([
+            {"role": "developer", "content": "Be concise."},
+            {"role": "user", "content": [{"type": "input_text", "text": "Read Cargo.toml"}]},
+            {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_file", "arguments": "{\"path\":\"Cargo.toml\",\"limit\":20}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "[package]\nname = \"demo\""}
+        ]);
+        let msgs = responses_input_to_messages(Some(&input), None).unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["content"], "Read Cargo.toml");
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["tool_calls"][0]["function"]["name"], "read_file");
+        assert_eq!(msgs[2]["tool_calls"][0]["function"]["arguments"]["limit"], 20);
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[3]["tool_call_id"], "call_1");
+
+        // Ensure converted messages render cleanly through dsv41_chat_template.jinja
+        let t = Template::new().unwrap();
+        let rendered = t.render(&ChatRequest {
+            messages: Value::Array(msgs),
+            tools: Some(serde_json::json!([{"type": "function", "name": "read_file", "description": "Read a file", "parameters": {"type": "object"}}])),
+            thinking: true,
+            effort: Some(serde_json::json!("high")),
+        }).unwrap();
+        assert!(rendered.text.contains("<｜DSML｜ invoke name=\"read_file\">"));
+        assert!(rendered.text.contains("<tool_result>[package]\nname = \"demo\"</tool_result>"));
+
+        let model_out = "Checking file.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">src/main.rs</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"limit\" string=\"false\">42</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        let (text, calls) = parse_dsml_tool_calls(model_out);
+        assert_eq!(text, "Checking file.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments["path"], "src/main.rs");
+        assert_eq!(calls[0].arguments["limit"], 42);
+    }
+
+    #[test]
+    fn chat_messages_normalize_string_tool_args_and_preserve_reasoning() {
+        let raw = serde_json::json!([
+            {"role": "developer", "content": [{"type": "text", "text": "You are a coder."}]},
+            {"role": "user", "content": [{"type": "text", "text": "List /app"}]},
+            {
+                "role": "assistant",
+                "content": null,
+                "reasoning_content": "Let me inspect /app first.",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "exec_command", "arguments": "{\"cmd\":\"ls -la /app\"}"}
+                }]
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "main.py"}
+        ]);
+        let norm = normalize_chat_messages(&raw);
+        let t = Template::new().unwrap();
+        let rendered = t.render(&ChatRequest {
+            messages: norm,
+            tools: Some(serde_json::json!([{"type": "function", "function": {"name": "exec_command", "description": "Run cmd", "parameters": {"type": "object"}}}])),
+            thinking: true,
+            effort: Some(serde_json::json!("low")),
+        }).unwrap();
+        assert!(rendered.text.contains("Let me inspect /app first.</think>"));
+        assert!(rendered.text.contains("<｜DSML｜ invoke name=\"exec_command\">"));
+        assert!(rendered.text.contains("ls -la /app"));
+        assert!(rendered.text.contains("<tool_result>main.py</tool_result>"));
     }
 
     #[test]
@@ -476,5 +1005,98 @@ mod tests {
         c += &b;
         assert_eq!(r, "We need to think.");
         assert_eq!(c, "The answer is 4.");
+    }
+
+    #[test]
+    fn multimodal_chat_and_responses_parsing_and_token_expansion() {
+        use crate::vision::{IMAGE_TOKEN_ID, IMAGE_TOKEN_STR};
+
+        // 1. OpenAI /v1/chat/completions multipart content with image_url object, bare string, and text
+        let chat_msgs = serde_json::json!([
+            {"role": "developer", "content": "Be exact."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Compare "},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "detail": "high"}},
+                    {"type": "text", "text": " with "},
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64,BBBB"}
+                ]
+            }
+        ]);
+        let (norm, urls) = normalize_chat_messages_multimodal(&chat_msgs);
+        assert_eq!(urls, vec!["data:image/png;base64,AAAA", "data:image/jpeg;base64,BBBB"]);
+        assert_eq!(norm[0]["role"], "system");
+        assert_eq!(
+            norm[1]["content"].as_str().unwrap(),
+            format!("Compare {IMAGE_TOKEN_STR} with {IMAGE_TOKEN_STR}")
+        );
+
+        // Template rendering preserves both placeholders inside stable prefix
+        let tpl = Template::new().unwrap();
+        let rendered = tpl
+            .render(&ChatRequest { messages: norm, tools: None, thinking: true, effort: None })
+            .unwrap();
+        assert_eq!(rendered.text.matches(IMAGE_TOKEN_STR).count(), 2);
+        assert_eq!(rendered.stable.matches(IMAGE_TOKEN_STR).count(), 2);
+
+        // 2. OpenAI /v1/responses multipart input_text + input_image + top-level input_image + multimodal tool output
+        let resp_input = serde_json::json!([
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Look at this screen:"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,CCCC"}
+                ]
+            },
+            {"type": "input_image", "image_url": {"url": "data:image/png;base64,DDDD"}},
+            {
+                "type": "function_call_output",
+                "call_id": "call_shot",
+                "output": [
+                    {"type": "input_text", "text": "Screenshot captured: "},
+                    {"type": "input_image", "image_url": "data:image/png;base64,EEEE"}
+                ]
+            }
+        ]);
+        let (resp_msgs, resp_urls) = responses_input_to_messages_multimodal(Some(&resp_input), Some("Vision agent.")).unwrap();
+        assert_eq!(resp_urls, vec![
+            "data:image/png;base64,CCCC",
+            "data:image/png;base64,DDDD",
+            "data:image/png;base64,EEEE",
+        ]);
+        assert_eq!(resp_msgs.len(), 4); // system + user + user + tool
+        assert_eq!(resp_msgs[1]["content"], format!("Look at this screen:{IMAGE_TOKEN_STR}"));
+        assert_eq!(resp_msgs[2]["content"], IMAGE_TOKEN_STR);
+        assert_eq!(resp_msgs[3]["role"], "tool");
+        assert_eq!(resp_msgs[3]["content"], format!("Screenshot captured: {IMAGE_TOKEN_STR}"));
+
+        // 3. Token expansion expands each single IMAGE_TOKEN_ID placeholder to its exact grid size
+        let raw_ids = vec![10, 20, IMAGE_TOKEN_ID, 30, IMAGE_TOKEN_ID, 40];
+        let (expanded, spans) = expand_image_tokens(&raw_ids, &[184, 96], IMAGE_TOKEN_ID).unwrap();
+        assert_eq!(expanded.len(), 4 + 184 + 96);
+        assert_eq!(spans, vec![(2, 184), (187, 96)]);
+        assert_eq!(&expanded[0..2], &[10, 20]);
+        assert!(expanded[2..186].iter().all(|&id| id == IMAGE_TOKEN_ID));
+        assert_eq!(expanded[186], 30);
+        assert!(expanded[187..283].iter().all(|&id| id == IMAGE_TOKEN_ID));
+        assert_eq!(expanded[283], 40);
+
+        // Mismatched placeholder count fails cleanly
+        assert!(expand_image_tokens(&raw_ids, &[184], IMAGE_TOKEN_ID).is_err());
+        assert!(expand_image_tokens(&raw_ids, &[184, 96, 10], IMAGE_TOKEN_ID).is_err());
+
+        // Real tokenizer check when model directory is accessible
+        let model_dir = std::env::var("DSV41_TEST_MODEL_DIR")
+            .unwrap_or_else(|_| "/Users/Shared/models/DeepSeek-V4.1-Flash-1017-oQ4e-ngram-mtp".to_string());
+        if std::path::Path::new(&model_dir).join("tokenizer.json").exists() {
+            let tok = Tokens::load(&model_dir).unwrap();
+            let enc_ids = tok.encode(&rendered.text).unwrap();
+            assert_eq!(
+                enc_ids.iter().filter(|&&id| id == IMAGE_TOKEN_ID).count(),
+                2,
+                "tokenizer must map <｜deepseek_image｜> to IMAGE_TOKEN_ID=129264"
+            );
+        }
     }
 }

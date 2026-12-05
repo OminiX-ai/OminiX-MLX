@@ -83,6 +83,19 @@ impl Hasher {
         history.copy_from_slice(&joined[n - DEPTH..]);
         out
     }
+
+    /// Reconstructs the exact `DEPTH`-element compressed-token history immediately after `prefix_tail`
+    /// (the last `<= DEPTH` tokens before a slice cut position), matching what `rows()` leaves after
+    /// reading the full prefix up to that position.
+    pub fn history_for(&self, prefix_tail: &[i32]) -> [i64; DEPTH] {
+        let mut h = [-1i64; DEPTH];
+        let take = prefix_tail.len().min(DEPTH);
+        let src = &prefix_tail[prefix_tail.len() - take..];
+        for (i, &id) in src.iter().enumerate() {
+            h[DEPTH - take + i] = self.token_map[id as usize] as i64;
+        }
+        h
+    }
 }
 
 /// One safetensors file read by row: the tables are never loaded whole.
@@ -515,6 +528,25 @@ mod tests {
             let diff = a.as_dtype(Dtype::Float32).unwrap().subtract(&b.as_dtype(Dtype::Float32).unwrap()).unwrap().abs().unwrap().max(None).unwrap();
             diff.eval().unwrap();
             assert_eq!(diff.item::<f32>(), 0.0, "fused rows_summed_many must be bit-identical");
+        }
+    }
+
+    #[test]
+    fn history_for_matches_incremental_rows_scan() {
+        let hasher = Hasher {
+            token_map: (0..100).map(|i| i * 3 + 7).collect(),
+            primes: vec![101; ROWS],
+            multipliers: vec![13, 17, 19, 23],
+            offsets: vec![0; ROWS],
+            pad_id: 999,
+            layer_ids: vec![1],
+        };
+        let prefix: Vec<i32> = vec![5, 12, 42, 7, 19, 3, 88];
+        for cut in 0..=prefix.len() {
+            let mut h_scan = [-1i64; DEPTH];
+            let _ = hasher.rows(0, &prefix[..cut], &mut h_scan);
+            let tail = &prefix[cut.saturating_sub(DEPTH)..cut];
+            assert_eq!(hasher.history_for(tail), h_scan, "history_for mismatch at cut={cut}");
         }
     }
 }

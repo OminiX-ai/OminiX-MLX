@@ -99,5 +99,9 @@ name = "dsv41-chat-check"
 path = "src/bin/chat_check.rs"
 
 [[bin]]
+name = "dsv41-kv-peer-bench"
+path = "src/bin/kv_peer_bench.rs"
+
+[[bin]]
 name = "dsv41-serve"
 path = "src/bin/serve.rs"

@@ -120,6 +120,61 @@ impl Ends {
         Ok((h, Array::from_slice(&first, &[t, n])))
     }
 
+    /// Like `begin`, injecting precomputed vision embeddings `[N_img, dim]` at every `IMAGE_TOKEN_ID` (129264)
+    /// position prior to hyper-connection stream expansion. Text-only calls (`vision: None`) take `begin` directly.
+    pub fn begin_with_vision(&self, ids: &[i32], vision: Option<&Array>) -> Result<(Array, Array), Exception> {
+        let Some(vis) = vision else {
+            return self.begin(ids);
+        };
+        if vis.ndim() != 2 {
+            return Err(Exception::custom(format!(
+                "begin_with_vision: vision embeddings must be 2D [N_img, dim], got {:?}",
+                vis.shape()
+            )));
+        }
+        let t = ids.len() as i32;
+        let n = self.copies;
+        let text_rows = self.embed.take_axis(Array::from_slice(ids, &[t]), 0)?;
+        let dim = text_rows.shape()[1];
+        if vis.shape()[1] != dim {
+            return Err(Exception::custom(format!(
+                "begin_with_vision: vision dim {} != model hidden_size {dim}",
+                vis.shape()[1]
+            )));
+        }
+        let n_img = vis.shape()[0] as usize;
+        let mut gather_idx = Vec::with_capacity(ids.len());
+        let mut cursor = 0usize;
+        for (pos, &id) in ids.iter().enumerate() {
+            if id == crate::vision::IMAGE_TOKEN_ID {
+                if cursor >= n_img {
+                    return Err(Exception::custom(format!(
+                        "begin_with_vision: more IMAGE_TOKEN_ID ({}) tokens than vision rows ({n_img})",
+                        crate::vision::IMAGE_TOKEN_ID
+                    )));
+                }
+                gather_idx.push(t + cursor as i32);
+                cursor += 1;
+            } else {
+                gather_idx.push(pos as i32);
+            }
+        }
+        if cursor != n_img {
+            return Err(Exception::custom(format!(
+                "begin_with_vision: found {cursor} IMAGE_TOKEN_ID tokens, expected {n_img} vision rows"
+            )));
+        }
+        let vis_cast = vis.as_dtype(text_rows.dtype())?;
+        let combined = mlx_rs::ops::concatenate_axis(&[&text_rows, &vis_cast], 0)?;
+        let rows = combined.take_axis(Array::from_slice(&gather_idx, &[t]), 0)?;
+        let h = mlx_rs::ops::broadcast_to(rows.expand_dims(-2)?, &[t, n, dim])?;
+        let mut first = vec![0.0f32; (t * n) as usize];
+        for r in 0..t as usize {
+            first[r * n as usize] = 1.0;
+        }
+        Ok((h, Array::from_slice(&first, &[t, n])))
+    }
+
     /// The final norm's output [tokens, dim] for the last stream and mix.
     pub fn hidden(&self, h: &Array, pre: &Array) -> Result<Array, Exception> {
         rms_norm(&hc_pre(h, pre)?, &self.norm_weight, self.norm_eps)
@@ -348,5 +403,80 @@ mod tests {
             assert!(max_err / max_mag < 1e-5, "head_rows_nax rows={rows}: rel err {:.3e} (max {max_err:.3e})", max_err / max_mag);
             assert!(max_err_sk / max_mag < 1e-5, "head_rows_nax_sk rows={rows}: rel err {:.3e} (max {max_err_sk:.3e})", max_err_sk / max_mag);
         }
+    }
+
+    #[test]
+    fn begin_with_vision_injects_exact_rows_at_image_token_ids() {
+        let (vocab, dim) = (16i32, 8i32);
+        // Distinct embed row per token id (row r has values r*10 + c)
+        let mut emb_data = vec![0.0f32; (vocab * dim) as usize];
+        for r in 0..vocab as usize {
+            for c in 0..dim as usize {
+                emb_data[r * dim as usize + c] = (r * 10 + c) as f32;
+            }
+        }
+        // Build an embedding table big enough to index IMAGE_TOKEN_ID? Wait: embed table in prod has 129280 rows;
+        // for lightweight unit test, allocate 129280 x 8 (~2 MB BF16) so real IMAGE_TOKEN_ID=129264 works verbatim!
+        let big_vocab = (crate::vision::IMAGE_TOKEN_ID + 16) as i32;
+        let mut big_emb = vec![0.0f32; (big_vocab * dim) as usize];
+        big_emb[..emb_data.len()].copy_from_slice(&emb_data);
+        let embed = Array::from_slice(&big_emb, &[big_vocab, dim]).as_dtype(Dtype::Bfloat16).unwrap();
+        embed.eval().unwrap();
+        let ends = Ends {
+            embed,
+            norm_weight: Array::ones::<f32>(&[dim]).unwrap(),
+            head_f32: Array::zeros::<f32>(&[1, dim]).unwrap(),
+            head16: None,
+            head_rows: None,
+            head_nax: None,
+            head_nax_sk: None,
+            head_fp8: std::sync::OnceLock::new(),
+            vocab_lo: 0,
+            vocab_shards: 1,
+            norm_eps: 1e-6,
+            copies: 4,
+        };
+
+        let img_id = crate::vision::IMAGE_TOKEN_ID;
+        let ids = [2i32, img_id, img_id, 5, img_id, 9];
+        // Vision embeddings [3, 8] with distinct negative markers (exact in BF16)
+        let mut vis_data = vec![0.0f32; 3 * dim as usize];
+        for r in 0..3 {
+            for c in 0..dim as usize {
+                vis_data[r * dim as usize + c] = -(((r + 1) * 16 + c) as f32);
+            }
+        }
+        let vis = Array::from_slice(&vis_data, &[3, dim]).as_dtype(Dtype::Bfloat16).unwrap();
+
+        let (h, pre) = ends.begin_with_vision(&ids, Some(&vis)).unwrap();
+        let h_f32 = h.as_dtype(Dtype::Float32).unwrap().contiguous().unwrap();
+        mlx_rs::transforms::eval([&h_f32, &pre]).unwrap();
+        assert_eq!(h_f32.shape(), &[6, 4, dim]);
+        assert_eq!(pre.shape(), &[6, 4]);
+        let sl = h_f32.as_slice::<f32>();
+
+        let expect_row = |tok_idx: usize, expected: &[f32]| {
+            for copy in 0..4usize {
+                let off = (tok_idx * 4 + copy) * dim as usize;
+                assert_eq!(&sl[off..off + dim as usize], expected, "mismatch at tok={tok_idx} copy={copy}");
+            }
+        };
+        expect_row(0, &emb_data[2 * 8..3 * 8]);
+        expect_row(1, &vis_data[0..8]);
+        expect_row(2, &vis_data[8..16]);
+        expect_row(3, &emb_data[5 * 8..6 * 8]);
+        expect_row(4, &vis_data[16..24]);
+        expect_row(5, &emb_data[9 * 8..10 * 8]);
+
+        // Text-only (vision: None) equals begin() identically
+        let (h_txt, pre_txt) = ends.begin_with_vision(&[2, 5, 9], None).unwrap();
+        let (h_ref, pre_ref) = ends.begin(&[2, 5, 9]).unwrap();
+        let d = h_txt.as_dtype(Dtype::Float32).unwrap().subtract(&h_ref.as_dtype(Dtype::Float32).unwrap()).unwrap().abs().unwrap().max(None).unwrap();
+        mlx_rs::transforms::eval([&d, &pre_txt, &pre_ref]).unwrap();
+        assert_eq!(d.item::<f32>(), 0.0);
+        assert_eq!(pre_txt.as_slice::<f32>(), pre_ref.as_slice::<f32>());
+
+        // Count mismatch must return an error
+        assert!(ends.begin_with_vision(&[2, img_id, 5], Some(&vis)).is_err());
     }
 }

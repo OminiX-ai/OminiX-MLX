@@ -288,3 +288,76 @@ impl FusedAttn {
         self.merge(&p, rows, sink, inverse, q.dtype())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mlx_rs::ops::indexing::IndexOp;
+
+    /// Verifies `attn_rows_wide.metal` and `attn_rows_flash.metal` handle `first > 0` (`old == None`,
+    /// SWA Bounded Replay boundary condition where `pos - window + 1 < first`) without out-of-bounds reads,
+    /// matching exact masked attention over `kv[0 ..= pos - first]` plus global compressed picks `comp`.
+    #[test]
+    fn wide_and_flash_respect_nonzero_first_floor_for_swa_replay() {
+        let fa = FusedAttn::new().unwrap();
+        let (t, h, d, window, first, nc, k) = (160i32, 16i32, D, 128i32, 4096i32, 64i32, 16i32);
+        let scale = (d as f64).powf(-0.5) as f32;
+        let q = Array::from_slice(
+            &(0..(t * h * d) as usize).map(|i| (((i * 17) % 101) as f32 - 50.0) * 0.01).collect::<Vec<_>>(),
+            &[t, h, d],
+        )
+        .as_dtype(Dtype::Bfloat16)
+        .unwrap();
+        let kv = Array::from_slice(
+            &(0..(t * d) as usize).map(|i| (((i * 29) % 97) as f32 - 48.0) * 0.01).collect::<Vec<_>>(),
+            &[t, d],
+        )
+        .as_dtype(Dtype::Bfloat16)
+        .unwrap();
+        let comp = Array::from_slice(
+            &(0..(nc * d) as usize).map(|i| (((i * 31) % 89) as f32 - 44.0) * 0.01).collect::<Vec<_>>(),
+            &[nc, d],
+        )
+        .as_dtype(Dtype::Bfloat16)
+        .unwrap();
+        let topk_v: Vec<i32> = (0..t).flat_map(|r| (0..k).map(move |j| (r + j) % nc)).collect();
+        let topk = Array::from_slice(&topk_v, &[t, k]);
+        let sink = Array::from_slice(&vec![-2.0f32; h as usize], &[h]);
+        let pos: Vec<i32> = (0..t).map(|i| first + i).collect();
+        let rows: Vec<AttnRow> = (0..t).map(|i| AttnRow { kpos: first + i, rpos: first + i, slot: 0, nc, trow: i }).collect();
+        let splits = fewest_splits(window + k).unwrap();
+
+        let p = fa.partials_wide(&q, &pos, &kv, first, Some(&comp), Some(&topk), nc, k, window, scale, splits).unwrap();
+        let o_wide = fa.merge(&p, &rows, &sink, None, Dtype::Float32).unwrap();
+        let o_flash = fa.rows_flash(&q, &pos, &kv, first, Some(&comp), Some(&topk), nc, k, window, scale, splits, &sink, None, Dtype::Float32).unwrap();
+
+        // Exact reference at row 0 (nw = 1: only key 0!) and row 50 (nw = 51 < 128) and row 150 (nw = 128 full window).
+        mlx_rs::transforms::eval([&q, &kv, &comp, &o_wide, &o_flash]).unwrap();
+        let qf = q.as_dtype(Dtype::Float32).unwrap();
+        let kvf = kv.as_dtype(Dtype::Float32).unwrap();
+        let compf = comp.as_dtype(Dtype::Float32).unwrap();
+        for &r in &[0i32, 50, 150] {
+            let p_at = first + r;
+            let lo = first.max(p_at - window + 1);
+            let kw = kvf.index((lo - first..p_at - first + 1, ..)); // [nw, d]
+            let picks_r: Vec<i32> = (0..k).map(|j| (r + j) % nc).collect();
+            let kc = compf.take_axis(Array::from_slice(&picks_r, &[k]), 0).unwrap(); // [k, d]
+            let keys = mlx_rs::ops::concatenate_axis(&[kw, kc], 0).unwrap(); // [nw + k, d]
+            let qr = qf.index((r, .., ..)); // [h, d]
+            let scores = qr.matmul(keys.t()).unwrap().multiply(Array::from_slice(&[scale], &[1])).unwrap(); // [h, nw + k]
+            let sink_col = sink.reshape(&[h, 1]).unwrap();
+            let all_logits = mlx_rs::ops::concatenate_axis(&[scores, sink_col], 1).unwrap();
+            let probs = mlx_rs::ops::softmax_axis(&all_logits, 1, None).unwrap();
+            let p_keys = probs.index((.., ..keys.shape()[0]));
+            let expected = p_keys.matmul(&keys).unwrap(); // [h, d]
+
+            let got_w = o_wide.index((r, .., ..));
+            let got_f = o_flash.index((r, .., ..));
+            let err_w = expected.subtract(&got_w).unwrap().abs().unwrap().max(None).unwrap();
+            let err_f = expected.subtract(&got_f).unwrap().abs().unwrap().max(None).unwrap();
+            mlx_rs::transforms::eval([&err_w, &err_f]).unwrap();
+            assert!(err_w.item::<f32>() < 1e-3, "wide row {r} (first={first}) err={}", err_w.item::<f32>());
+            assert!(err_f.item::<f32>() < 1e-3, "flash row {r} (first={first}) err={}", err_f.item::<f32>());
+        }
+    }
+}

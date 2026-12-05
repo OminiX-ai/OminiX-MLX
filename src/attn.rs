@@ -657,9 +657,13 @@ impl WindowAttention {
         // the span path.
         let floor_free = first <= (start - (self.window - 1)).max(0);
         let check = std::env::var("DSV41_WIDE_CHECK").is_ok();
+        // `attn_rows_wide` / `attn_rows_flash` clamp `lo = max(first, pos - window + 1)`, so large partial-prefix
+        // SWA replay chunks (`t > window`, `old == None`, `start > 0`) stay on the fast tiled kernel while keeping
+        // CED tails (`t == window`) on the existing span path unchanged.
+        let can_wide = floor_free || (t > self.window && attn_wide_mode() > 0 && !check);
         let mut tiled = None;
         attn_prof(2, &[&q, &kv_new], &mut prof)?;
-        if floor_free && std::env::var("DSV41_WIDE_SPANS").is_err() {
+        if can_wide && std::env::var("DSV41_WIDE_SPANS").is_err() {
             // `DSV41_ABLATE_ATTN=core` (timing only, values wrong): zero heads in place of the tile path's attention
             // `coreq`: the query itself in place of the heads, so the query chain (wq_a, norm, wq_b, rope) still runs and
             // only the attention launches drop out (with `core`'s zeros MLX never computes the query at all)
