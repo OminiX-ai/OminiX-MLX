@@ -54,6 +54,7 @@ members = [
     "paddleocr-vl-mlx",
     "qwen3-vl-mlx",
     "gemma4-mlx",
+    "qwen4-ple-mtp",
     "xtask",
 ]
 
