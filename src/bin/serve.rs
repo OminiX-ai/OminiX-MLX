@@ -2915,6 +2915,26 @@ fn read_model_limits(model_dir: &str) -> (Option<u64>, Option<u64>) {
     (max_model_len, max_output_tokens)
 }
 
+/// Default generation limit when a request omits `max_tokens` / `max_completion_tokens` /
+/// `max_output_tokens`. Uses explicit `max_output_tokens` (from `DSV41_MAX_OUTPUT_TOKENS` or
+/// `generation_config.json` / `config.json`) when configured; otherwise allows generating up to
+/// the full remaining `max_model_len` context window (`max_model_len - prompt_len`) with no
+/// artificial silent fallback cap.
+fn default_max_tokens(
+    max_model_len: Option<u64>,
+    max_output_tokens: Option<u64>,
+    prompt_len: usize,
+) -> usize {
+    let remaining = max_model_len
+        .map(|ctx| ctx.saturating_sub(prompt_len as u64))
+        .unwrap_or(u64::MAX);
+    let limit = match max_output_tokens {
+        Some(out) => out.min(remaining),
+        None => remaining,
+    };
+    limit.max(1).min(usize::MAX as u64) as usize
+}
+
 struct Front {
     tpl: Template,
     tokens: Arc<Tokens>,
@@ -3089,7 +3109,7 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
                     map.insert("max_model_len".into(), json!(ctx));
                     map.insert("context_length".into(), json!(ctx));
                 }
-                if let Some(out) = front.max_output_tokens {
+                if let Some(out) = front.max_output_tokens.or(front.max_model_len) {
                     map.insert("max_output_tokens".into(), json!(out));
                 }
             }
@@ -3449,7 +3469,12 @@ fn generate(c: &mut TcpStream, front: &Front, body: &Value, chat: bool) -> Resul
     if prompt.is_empty() {
         return Err("an empty prompt".into());
     }
-    let max_tokens = body.get("max_completion_tokens").or_else(|| body.get("max_tokens")).and_then(|v| v.as_u64()).unwrap_or(65_536).max(1) as usize;
+    let max_tokens = body
+        .get("max_completion_tokens")
+        .or_else(|| body.get("max_tokens"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v.max(1).min(usize::MAX as u64) as usize)
+        .unwrap_or_else(|| default_max_tokens(front.max_model_len, front.max_output_tokens, prompt.len()));
     let temperature = body.get("temperature").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
     let seed = body.get("seed").and_then(|v| v.as_u64()).unwrap_or_else(|| {
         let n = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7);
@@ -3824,8 +3849,8 @@ fn generate_responses(c: &mut TcpStream, front: &Front, body: &Value) -> Result<
         .get("max_output_tokens")
         .or_else(|| body.get("max_tokens"))
         .and_then(Value::as_u64)
-        .unwrap_or(65_536)
-        .max(1) as usize;
+        .map(|v| v.max(1).min(usize::MAX as u64) as usize)
+        .unwrap_or_else(|| default_max_tokens(front.max_model_len, front.max_output_tokens, prompt.len()));
     let temperature = body.get("temperature").and_then(Value::as_f64).unwrap_or(1.0) as f32;
     let seed = body.get("seed").and_then(Value::as_u64).unwrap_or_else(|| {
         let n = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7);
@@ -5020,5 +5045,18 @@ mod tests {
             let (ctx, _) = super::read_model_limits(real_dir);
             assert_eq!(ctx, Some(1_048_576));
         }
+    }
+
+    #[test]
+    fn default_max_tokens_uses_remaining_context_without_silent_cap() {
+        // No explicit max_output_tokens -> full remaining 1M context window.
+        assert_eq!(super::default_max_tokens(Some(1_048_576), None, 200), 1_048_376);
+        // Explicit operator cap -> honored unless remaining context is smaller.
+        assert_eq!(super::default_max_tokens(Some(1_048_576), Some(262_144), 200), 262_144);
+        assert_eq!(super::default_max_tokens(Some(1_048_576), Some(262_144), 1_000_000), 48_576);
+        // Unknown model limits -> unbounded up to usize::MAX (no arbitrary cap).
+        assert_eq!(super::default_max_tokens(None, None, 100), usize::MAX);
+        // Prompt at or past context window still clamps to at least 1 token.
+        assert_eq!(super::default_max_tokens(Some(1024), None, 2048), 1);
     }
 }
