@@ -28,7 +28,7 @@ pub mod model;
 pub mod qwen;
 
 pub use error::Error;
-pub use model::{Qwen3ASR, Qwen3ASRConfig, SamplingConfig};
+pub use model::{is_context_echo, Qwen3ASR, Qwen3ASRConfig, SamplingConfig};
 pub use audio::{AudioConfig, MelFrontend};
 pub use mlx_rs_core::{KVCache, ConcatKeyValueCache};
 

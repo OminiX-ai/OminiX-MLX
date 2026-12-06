@@ -169,6 +169,18 @@ fn copy_metallib_to_target_dir(metallib_src: &PathBuf) {
                 fs::copy(metallib_src, &dest)
                     .expect("Failed to copy mlx.metallib to target directory");
             }
+            // MLX looks for the metallib next to the executable, and example binaries live in
+            // <profile>/examples: link it there too, or every `cargo run --example` fails with
+            // "Failed to load the default metallib" when MLX comes from the pre-built archive.
+            let examples_dir = target_profile_dir.join("examples");
+            let example_metallib = examples_dir.join("mlx.metallib");
+            if !example_metallib.exists() {
+                let _ = fs::remove_file(&example_metallib); // a dangling link from an old target dir
+                let _ = fs::create_dir_all(&examples_dir);
+                if std::os::unix::fs::symlink("../mlx.metallib", &example_metallib).is_err() {
+                    let _ = fs::copy(&dest, &example_metallib);
+                }
+            }
             return;
         }
         dir = parent;

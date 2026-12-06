@@ -9,6 +9,7 @@ Supports all Qwen3-ASR model sizes (0.6B, 1.7B) with 8-bit quantization. Archite
 - **30+ languages** — Chinese, English, Japanese, Korean, French, German, Spanish, and 23 more
 - **30x–50x realtime** on Apple Silicon (M-series) with 8-bit quantized models
 - **Long-form audio** — automatic 30-second chunking for files of any length
+- **Context biasing** — pass names and domain terms (`--keywords`, `--context`) to steer spellings; see §4 below
 - **Config-driven** — one crate supports 0.6B and 1.7B; dimensions parsed from `config.json`
 - **Tokenizer auto-build** — generates `tokenizer.json` from `vocab.json` + `merges.txt` if missing
 - **Zero Python** — pure Rust, no Python runtime needed
@@ -60,14 +61,97 @@ let text = model.transcribe_with_language("audio.wav", "English")?;
 let text = model.transcribe_samples(&samples, "Chinese")?;
 ```
 
+### 4. Context biasing (keywords)
+
+Qwen3-ASR accepts a context string in the chat template's system turn — names, product names and
+domain terms you expect in the audio — and steers recognition towards those spellings (the same
+mechanism as `context=` in the official `qwen-asr` toolkit). This fixes the model's most common
+class of error on technical speech: homophones of domain terms (机械**币**→机械**臂**, 巨深→具身, 仓结→仓颉).
+
+```bash
+# a few terms for this recording
+cargo run --release --example transcribe -- talk.wav --keywords 具身智能,仓颉,vLLM,机械臂
+
+# a term list file (one per line; '#' comments and a trailing tab-separated count are ignored)
+cargo run --release --example transcribe -- talk.wav --keywords-file finetune/gosim_terms.txt --max-keywords 40
+
+# free-form context, e.g. the talk title
+cargo run --release --example transcribe -- talk.wav --context "GOSIM 2025 杭州：Zenoh 与 ROS 2 机器人通信"
+```
+
+```rust
+let ctx = Qwen3ASR::keywords_prompt(&["具身智能".into(), "仓颉".into(), "vLLM".into()], "Chinese");
+let text = model.transcribe_with_context("talk.wav", "Chinese", Some(&ctx))?;
+// or: transcribe_samples_with_context(&samples, "Chinese", Some(&ctx))
+```
+
+Keep lists short and relevant (≤ ~15-40 terms that belong to *this* recording: title, abstract,
+speaker and product names). Measured on 2,935 held-out GOSIM clips (`finetune/RESULTS.md`): with
+per-talk lists built from each talk's title and description, recall of the listed terms goes from
+86% to 96% (LLaMA Factory 50→100%, Dora 60→96%, MemOS 75→99%), terms *not* in the list lose about
+3 points, and whole-transcript CER rises slightly (1.74% → 1.96%: the model alters some fillers and
+occasionally drops an English sentence). A generic list that is not tied to the recording pays that
+cost for no gain and pulls the model towards listed words that were not spoken, so prompt only when
+you have real terms. `finetune/gosim_terms.txt` holds the 150 terms the base model most often
+mis-transcribes in GOSIM talks, as a source to pick from, not as a list to pass whole.
+
+The GOSIM numbers in `finetune/RESULTS.md` were measured with the list passed as a bare comma-separated
+context (`--context "OpenHarmony, ArkWeb, OpenSeek"`). `--keywords` wraps the same list in a Chinese
+sentence, which measured slightly worse (pooled CER 2.10% vs 1.96%, similar recall).
+
+On near-silent audio the model can print the keyword list back instead of transcribing. The
+`*_with_context` methods detect this (`is_context_echo`) and re-transcribe that clip without context.
+
+### 5. Decoding guards (on by default)
+
+An ASR decoder has nothing to anchor on when the audio holds no speech (silence, music, a caption
+card), and then it either loops on a phrase or "transcribes" a plausible sentence out of nothing.
+`SamplingConfig` therefore carries two guards, both measured on the Wenzhou dialect model
+(`finetune/RESULTS.md`, 300 test clips, 8-bit export):
+
+| guard | default | what it does |
+|---|---|---|
+| `repetition_penalty` / `repetition_context_size` | 1.05 / 100 | mlx-lm's CTRL-style penalty on the tokens of the last 100 generated: removes the degenerate loops (牙疼，牙疼，牙疼…) that hit ~1% of clips on the quantized dialect model, CER 56% → 37%; costs 0.08 pt on the base model (GOSIM 2.81 → 2.89) |
+| `max_tokens_per_second` / `max_tokens_slack` | 6.0 / 12 | stops generation after `6 × seconds + 12` tokens: subtitle-rate Mandarin is ~3 tokens/s (p99.9 7.6), so this only cuts text invented on non-speech audio (a 1.6 s caption card no longer yields a 24-character COVID bulletin) |
+
+```bash
+cargo run --release --example transcribe -- clip.wav --unguarded              # both off (pre-guard behaviour)
+cargo run --release --example transcribe -- clip.wav --rep-penalty 1.0        # penalty off
+cargo run --release --example transcribe -- clip.wav --max-tokens-per-sec 0   # length guard off
+```
+
+In code: `SamplingConfig::default()` has both on, `SamplingConfig::unguarded()` has both off, and
+`transcribe_samples_with_context_and_config` takes the config (with 30 s chunking). A triggered
+length guard logs `length guard: stopped at N tokens` on stderr. The 10-identical-tokens stop and
+the context-echo re-transcription stay as before.
+
+### 6. Many clips in one run
+
+`batch_transcribe` loads the model once and transcribes a JSONL manifest (one
+`{"audio": "clip.wav", "context": "optional keywords"}` per line) into JSONL (`audio`, `hyp`, `secs`,
+`elapsed`). A re-run skips clips already in the output, so an interrupted run resumes. Decoding and guards
+are the same as `transcribe`; MLX's buffer cache is capped (`--cache-limit-gb`, default 4), because with
+clips of varying length it otherwise grows by gigabytes per clip.
+
+```bash
+cargo run --release --example batch_transcribe -- ~/.OminiX/models/qwen3-asr-1.7b manifest.jsonl hyps.jsonl
+```
+
 ## Supported Models
 
 | Model | HuggingFace Repo | Size | Speed |
 |-------|-----------------|------|-------|
 | **Qwen3-ASR-1.7B-8bit** | `mlx-community/Qwen3-ASR-1.7B-8bit` | 2.46 GB | ~30x RT |
 | Qwen3-ASR-0.6B-8bit | `mlx-community/Qwen3-ASR-0.6B-8bit` | 1.01 GB | ~22x RT |
+| Qwen3-ASR-1.7B-TermFT-8bit (Chinese tech talks) | [`MoYoYoTech/Qwen3-ASR-1.7B-TermFT-MLX-8bit`](https://huggingface.co/MoYoYoTech/Qwen3-ASR-1.7B-TermFT-MLX-8bit) | 2.46 GB | as 1.7B |
 
 Speed measured on Apple M4 Max with 37-minute Chinese business meeting audio.
+
+Qwen3-ASR-1.7B-TermFT is Qwen3-ASR-1.7B fine-tuned for Chinese technical talks that mix in English
+product names and terms (`finetune/`). On 16 held-out GOSIM talks, scored against the organisers'
+subtitles with this crate (8-bit, per-talk keywords), it lowers English WER from 55.0% to 46.6% and raises
+term recall from 82.6% to 93.8%. The model card has the full table and an `eval/` folder for re-running
+the evaluation.
 
 ## Architecture
 
@@ -159,9 +243,11 @@ let text = model.transcribe_with_language("audio.wav", "English")?;
 let text = model.transcribe_samples(&samples, "Japanese")?;
 
 // Full control: custom sampling config + chunked processing
-let config = SamplingConfig { temperature: 0.0, max_tokens: 8192 };
+let config = SamplingConfig { repetition_penalty: 1.1, max_tokens_per_second: 8.0, ..SamplingConfig::default() };
 let text = model.transcribe_samples_with_config(&samples, "Chinese", &config)?;
 let text = model.transcribe_samples_chunked(&samples, "Chinese", &config, 30.0)?;
+let text = model.transcribe_samples_with_context_and_config(&samples, "Chinese", Some("keywords…"), &config)?;
+let text = model.transcribe_samples_with_config(&samples, "Chinese", &SamplingConfig::unguarded())?; // no guards
 ```
 
 ### Model Path Resolution

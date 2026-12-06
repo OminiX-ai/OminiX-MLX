@@ -1,0 +1,1148 @@
+term	count	segments	base_recall	split
+AI	2965	1979	0.98	train
+Rust	1155	736	0.976	train
+API	433	302	0.911	train
+GPU	409	283	0.954	train
+Web	364	243	0.951	train
+CPU	357	254	0.957	train
+仓颉	308	308	0.981	train
+OS	283	193	0.906	train
+Dora	282	179	0.838	train
+Llama	273	188	0.75	train
+Python	272	178	0.978	train
+MCP	262	154	0.805	train
+GitHub	249	197	0.97	train
+Linux	239	179	0.983	train
+鸿蒙	230	230	0.983	train
+ChatGPT	209	169	0.81	train
+WebAssembly	197	109	0.78	train
+具身	192	232	0.336	train
+DeepSeek	189	132	0.97	train
+Diffusion	175	124	0.968	train
+ARM	174	124	0.984	train
+RAG	169	104	0.846	train
+GPT	167	126	0.976	train
+UI	166	117	0.932	train
+Git	165	101	0.97	train
+Stable	153	106	0.972	heldout
+ROS	151	99	0.727	train
+GoSim	132	102	0.44	train
+OpenXR	128	80	0.65	train
+Cache	125	92	0.891	train
+XR	124	91	0.934	train
+PyTorch	122	78	0.846	train
+Stable Diffusion	118	103	0.961	heldout
+OpenAI	117	100	0.86	train
+vLLM	113	77	0.026	train
+OpenHarmony	111	85	0.506	train
+Carla	103	65	0.708	train
+KV	102	77	0.987	train
+Hugging Face	97	74	0.878	heldout
+千问	95	95	0.926	train
+Docker	93	56	0.911	train
+Cargo	91	51	0.941	train
+VLM	89	61	0.915	train
+CPU GPU	89	1	0.0	train
+VM	85	55	0.982	train
+LoRA	83	48	0.833	train
+Markdown	81	58	0.983	train
+PPT	80	67	1.0	train
+Java	78	59	1.0	train
+Meta	78	67	0.985	heldout
+Ray	78	38	0.921	train
+VR	78	60	0.95	train
+Sim	76	51	0.804	train
+Google	74	66	0.955	train
+Kotlin	71	52	0.692	train
+Solid	71	30	1.0	train
+iOS	70	59	0.949	heldout
+SFT	69	50	0.86	train
+SGLang	68	51	0.137	train
+MOE	65	50	0.78	train
+NPU	64	47	0.936	train
+LLM	64	55	0.509	train
+AGI	63	55	0.545	train
+ID	61	52	1.0	train
+HTTP	61	47	0.936	heldout
+Kubernetes	61	46	0.891	train
+XLang	60	34	0.765	train
+CUDA	59	39	0.769	train
+AR	59	45	1.0	train
+Cross	59	38	1.0	train
+C++	58	51	0.431	train
+wasm	57	38	0.579	train
+SaaS	57	39	0.974	train
+ArkTS	56	36	0.5	train
+PR	56	44	0.886	train
+CSDN	55	49	0.857	train
+SDK	54	42	1.0	train
+CPS	54	36	0.972	train
+prefill	53	33	0.667	train
+worker	53	33	0.879	train
+host	51	42	0.857	train
+JSON	51	39	0.821	heldout
+Core	51	38	0.974	train
+IDE	50	39	0.795	train
+Apache	50	39	1.0	train
+Me	50	31	0.871	heldout
+JS	49	33	0.727	train
+NVIDIA	49	46	0.804	train
+Zenoh	49	32	0.0	train
+KV Cache	49	62	0.887	train
+宇树	49	44	0.295	train
+机理	49	49	0.98	train
+PC	48	43	0.86	train
+RTOS	48	30	0.933	train
+URL	47	32	0.812	train
+Foundation	47	43	0.977	train
+device	47	39	0.897	train
+key	47	29	0.862	train
+SBI	47	25	0.88	train
+机械臂	47	47	1.0	train
+RISC-V	46	33	0.727	train
+ArkUI	46	32	0.688	train
+law	45	36	0.806	train
+Intel	45	34	0.971	heldout
+Bridge	44	31	0.968	train
+Cosmos	44	35	0.943	train
+VLA	44	35	0.886	train
+MemOS	44	30	0.621	train
+HTML	43	27	0.963	train
+Windows	43	32	1.0	train
+Pod	43	24	0.917	train
+Mac	42	32	1.0	heldout
+Mobile	42	33	0.939	train
+Factory	42	38	0.737	heldout
+MCP Server	42	40	0.75	train
+RLHF	41	37	0.568	train
+Chrome	41	24	0.958	heldout
+LM	40	35	0.657	train
+升腾	40	40	1.0	train
+Next	39	35	0.943	train
+OpenVINO	39	26	0.923	train
+Oracle	39	19	1.0	train
+MindSpore	39	29	0.483	train
+KMP	39	23	0.783	train
+Open Source	39	83	0.976	train
+YouTube	38	34	1.0	train
+MR	38	30	0.967	train
+Hypervisor	38	27	0.852	heldout
+Cross AI	38	27	1.0	heldout
+IP	37	34	0.941	train
+iPhone	36	26	1.0	train
+issue	36	30	0.833	heldout
+DDS	36	30	0.967	train
+agent	36	566	0.931	train
+GitCode	35	28	0.75	train
+Studio	35	25	1.0	heldout
+Android	35	24	0.875	train
+Solana	35	20	0.65	train
+C Rust	35	0	None	train
+Rust C	35	14	1.0	heldout
+GPU CPU	35	0	None	train
+端侧	35	86	0.733	train
+infra	34	28	0.571	train
+RTS	34	26	0.808	heldout
+Cocos	34	24	0.792	train
+agentic	33	26	0.808	train
+crate	33	24	0.792	train
+AutoWare	33	28	0.5	train
+Isaac Sim	33	17	0.353	heldout
+Rust OS	33	0	None	heldout
+GB	32	26	0.885	heldout
+Pi	32	23	0.957	heldout
+DMA	32	15	1.0	heldout
+BigDL-LLM	32	21	0.0	train
+Llama B	32	1	0.0	heldout
+AIGC	31	29	0.448	train
+PPO	31	18	0.944	train
+JavaScript	31	28	0.964	train
+fine-tune	31	21	0.19	train
+Hub	30	22	0.955	train
+sparse	30	22	0.864	train
+World	30	27	0.815	train
+Swift	29	22	1.0	train
+ArkUI-X	29	22	0.0	train
+Volcano	29	17	0.765	train
+具身智能	29	192	0.38	train
+Copilot	28	25	0.92	train
+Cursor	28	26	0.808	train
+Color	28	13	1.0	heldout
+main	28	19	0.889	train
+TensorFlow	28	26	0.962	train
+plugin	28	22	0.864	train
+Makepad	28	23	0.435	train
+OSI	28	22	0.909	train
+Diffusion Stable	28	0	None	train
+React	27	20	0.9	train
+side	27	16	0.875	train
+AI Agent	27	52	0.923	train
+tool	26	22	0.773	heldout
+BERT	26	18	0.889	train
+DeFi	26	17	0.941	train
+RL	26	22	0.455	train
+YAML	26	21	0.857	train
+path	26	25	0.72	train
+Magic	26	21	0.952	heldout
+Ops	26	22	0.955	heldout
+Robo	26	15	1.0	train
+智源	26	49	0.776	train
+CI	25	22	0.818	train
+MTP	25	17	0.588	train
+IO	25	18	0.722	heldout
+TSP	25	20	0.85	train
+GC	25	18	0.944	train
+Pico	25	14	0.714	train
+Rust SBI	25	10	0.8	heldout
+HarmonyOS	24	18	0.833	train
+RPC	24	20	0.95	train
+UE	24	16	1.0	train
+expert	24	14	0.786	train
+CPP	24	14	0.5	train
+reinforcement	24	19	0.895	train
+OS Rust	24	0	None	heldout
+Chromium	23	12	0.833	train
+shared	23	19	0.789	train
+GPL	23	15	1.0	train
+Dora-rs	23	20	0.0	train
+Blink	23	16	1.0	train
+Electron	23	11	1.0	train
+dataset	23	21	0.857	train
+JVM	23	15	1.0	train
+Coze	23	10	0.0	train
+Multiplatform	23	19	0.684	heldout
+CTH	23	15	0.867	train
+Web MCP	23	11	0.545	train
+思维链	23	10	1.0	train
+GUI	22	21	0.952	train
+Assembly	22	13	1.0	train
+KubeCon	22	21	0.048	train
+Internet	22	17	1.0	train
+Panda	22	19	1.0	train
+TS	22	19	0.895	heldout
+BMC	22	15	0.867	train
+Crates.io	22	16	0.25	train
+Web Agent	22	19	1.0	train
+Raspberry Pi	22	16	0.938	train
+昇腾	22	22	0.136	train
+开源之夏	22	21	0.095	train
+Triton	21	16	0.812	train
+Transformers	21	16	1.0	train
+AMD	21	21	0.952	heldout
+LangChain	21	15	0.4	train
+Gemini	21	20	0.75	train
+Pro	21	17	1.0	train
+Compose	21	15	1.0	train
+ground	21	15	0.8	train
+MIT	21	21	1.0	train
+head	21	14	0.857	train
+RoboBrain	21	20	0.368	train
+Facebook	21	17	1.0	train
+MCU	21	18	1.0	train
+SMMU	21	9	0.556	heldout
+V8	21	12	0.917	train
+Dify	21	14	0.071	train
+Rust WebAssembly	21	0	None	train
+Markdown Flow	21	20	1.0	train
+倚天	21	21	1.0	train
+Flash	20	15	0.933	train
+Lidar	20	18	0.667	train
+VAE	20	12	0.917	train
+Megatron	20	17	0.882	heldout
+Kimi	20	18	0.889	train
+mesh	20	19	0.789	train
+Vulkan	20	16	0.625	train
+DeepSpeed	20	18	0.833	train
+AI Markdown	20	0	None	heldout
+Torch	19	15	0.8	train
+CEO	19	19	1.0	heldout
+CTO	19	18	0.889	train
+structure	19	16	0.875	train
+TP	19	14	0.929	heldout
+K8S	19	14	1.0	heldout
+truth	19	13	0.769	train
+LLVM	19	15	0.933	train
+Hyper	19	12	1.0	train
+AIKG	19	10	0.7	train
+苍颉	19	19	1.0	train
+Forum	18	18	0.944	train
+AWS	18	18	0.944	train
+instance	18	16	0.875	train
+EP	18	15	0.733	train
+Mistral	18	13	0.692	heldout
+serving	18	17	0.882	train
+Midjourney	18	18	0.333	train
+TCP	18	16	1.0	train
+TTS	18	14	1.0	train
+Chris	18	11	1.0	train
+Tokyo	18	11	1.0	train
+Qwen	18	12	0.083	train
+Jerry	18	15	1.0	train
+CUDA Graph	18	11	0.818	train
+Docker WebAssembly	18	0	None	train
+AI SaaS	18	1	1.0	train
+Rust Python	18	3	1.0	train
+Kotlin Multiplatform	18	17	0.588	train
+naive	17	14	0.786	heldout
+thread	17	13	0.846	train
+DSL	17	14	0.929	train
+Unreal	17	13	1.0	heldout
+Matrix	17	16	0.875	heldout
+GMC	17	11	1.0	train
+BP	17	14	0.714	train
+SUMO	17	15	0.733	heldout
+CNCF	17	15	0.933	train
+Ego	17	8	0.625	train
+Shader	17	13	0.769	heldout
+liveness	17	14	0.786	heldout
+SIG	16	11	0.636	train
+PDF	16	15	1.0	heldout
+chunk	16	16	0.688	train
+Michael	16	13	1.0	train
+P2P	16	15	1.0	train
+SOC	16	12	0.833	train
+ML	16	12	0.917	train
+length	16	13	0.769	train
+S3	16	10	1.0	train
+QLoRA	16	12	0.667	train
+Python C	16	3	1.0	train
+ChatGPT AI	16	0	None	train
+Web Assembly	16	12	1.0	heldout
+Face Hugging	16	0	None	train
+Chat GPT	16	12	0.917	train
+Dora ROS	16	0	None	train
+ARM AI	16	2	1.0	train
+ARM CPU	16	4	1.0	train
+句号	16	0	None	train
+serverless	15	11	0.636	train
+Twitter	15	12	1.0	heldout
+Oasis	15	10	1.0	train
+Molly	15	8	1.0	heldout
+Richard	15	12	1.0	train
+social	15	11	0.818	heldout
+Alan	15	12	1.0	train
+Harmony	15	13	0.923	train
+MediaPipe	15	11	0.818	train
+Whisper	15	11	0.909	train
+ArcTS	15	9	0.778	train
+Zephyr	15	9	0.889	train
+lib	15	12	0.833	train
+Spaces	15	8	1.0	heldout
+ResNet	15	11	1.0	train
+daemon	15	10	0.8	train
+Vue	15	11	0.636	train
+pack	15	9	0.889	train
+SFL	15	9	1.0	train
+CodeGeeX	15	9	0.0	train
+GitHub Star	15	10	1.0	train
+Rust AI	15	0	None	train
+C OS	15	3	1.0	train
+OS C	15	2	0.0	heldout
+Web Coding	15	19	0.947	train
+LLaMA Factory	15	28	0.393	train
+AI Cross	15	0	None	train
+Control CPS	15	7	0.857	train
+Ubuntu	14	12	0.917	heldout
+Lab	14	14	0.929	heldout
+DSP	14	8	1.0	train
+L2	14	7	1.0	heldout
+FPGA	14	12	1.0	train
+PD	14	12	0.75	heldout
+Meetup	14	10	0.9	train
+Excel	14	11	1.0	heldout
+define	14	8	0.875	train
+NPC	14	9	0.667	train
+Kit	14	10	0.8	train
+Transfer	14	11	0.909	train
+Delta	14	9	0.889	heldout
+Robotics	14	11	0.909	heldout
+content	14	12	0.833	train
+DHT	14	10	1.0	train
+Day	14	11	1.0	train
+Cron	14	4	0.75	train
+Pingcap	14	9	0.889	heldout
+DOM	14	7	0.429	train
+process	14	7	0.857	train
+Open AGI	14	14	0.071	train
+AGI Forum	14	15	0.067	train
+C AI	14	7	0.857	heldout
+Python Rust	14	0	None	train
+Open AI	14	15	1.0	train
+Rust Git	14	0	None	train
+GPU NPU	14	1	0.0	train
+智元	14	12	1.0	train
+full	13	12	0.833	train
+Queen	13	10	1.0	heldout
+MQTT	13	12	1.0	train
+Manus	13	11	0.364	train
+Slack	13	9	1.0	train
+NLP	13	11	0.818	train
+section	13	8	0.875	train
+ZTM	13	9	0.889	train
+TVM	13	10	1.0	train
+Apple	13	11	1.0	train
+GoSum	13	11	0.909	train
+RAGFlow	13	11	0.0	train
+Unix	13	12	1.0	train
+Avatar	13	6	1.0	train
+QuickJS	13	9	0.889	train
+waker	13	9	0.778	heldout
+UniApp	13	9	0.556	train
+binding	13	9	0.778	train
+Mind	13	8	0.75	train
+Director	13	12	1.0	train
+XPU	13	8	1.0	train
+BOM	13	7	0.571	train
+WebAssembly Docker	13	0	None	train
+ROS Dora	13	0	None	heldout
+OpenXR API	13	6	0.333	train
+解释性	13	43	0.767	train
+CogVideoX	13	4	0.0	train
+pre	12	8	0.875	train
+Shapley	12	7	0.286	train
+ONNX	12	6	0.667	heldout
+DevOps	12	11	0.909	train
+Red	12	10	1.0	train
+Redis	12	10	0.9	train
+L3	12	9	1.0	train
+NeRF	12	12	0.75	train
+support	12	9	0.889	train
+Futurewei	12	12	0.917	train
+DeepMind	12	11	0.909	train
+Node.js	12	8	0.75	heldout
+states	12	11	0.818	train
+FFI	12	11	1.0	train
+V3	12	10	1.0	train
+insight	12	10	0.8	train
+Fire	12	10	1.0	train
+scheduling	12	11	0.818	train
+PBR	12	10	1.0	train
+poll	12	6	0.833	train
+Arc	12	11	0.818	train
+UEFI	12	5	1.0	train
+Volo	12	9	0.667	heldout
+AIPC	12	7	0.571	train
+OpenMind	12	10	0.6	train
+AI Web	12	1	1.0	train
+Agent AI	12	4	1.0	train
+Linux Foundation	12	11	0.909	train
+PyTorch TensorFlow	12	1	0.0	train
+AR VR	12	0	None	train
+Server MCP	12	0	None	train
+Deep Research	12	11	0.909	train
+Mobile Rust	12	9	1.0	train
+C Python	12	0	None	train
+Llama CPP	12	10	0.2	train
+WebAssembly AI	12	0	None	train
+Apache Arrow	12	9	1.0	heldout
+Linux Rust	12	0	None	train
+Rust API	12	3	1.0	train
+MCP Web	12	1	1.0	train
+W3C	11	9	1.0	train
+SQL	11	9	1.0	heldout
+Lang	11	9	1.0	train
+Bench	11	9	1.0	train
+Plus	11	9	0.889	train
+Bazel	11	7	0.571	train
+Spark	11	10	0.9	train
+SpecForge	11	8	0.875	heldout
+Touch	11	8	1.0	heldout
+trust	11	11	0.818	train
+affordance	11	9	0.889	heldout
+WiFi	11	10	1.0	train
+Hackathon	11	8	0.625	train
+Mega	11	6	1.0	train
+Compute	11	9	0.889	train
+OpenCV	11	9	0.889	heldout
+iPad	11	7	1.0	train
+Anthropic	11	10	0.7	train
+ROI	11	10	0.9	train
+MMU	11	9	1.0	train
+Labs	11	9	1.0	train
+SIMD	11	10	0.7	train
+CVE	11	10	0.9	train
+modeling	11	10	0.8	train
+CTS	11	5	0.8	train
+GIL	11	4	1.0	train
+throughput	11	9	0.889	train
+HIS	11	8	0.625	train
+CrossAI	11	8	1.0	train
+Screen	11	5	1.0	train
+GRPO	11	8	0.5	train
+AI Open	11	3	1.0	train
+C C++	11	0	None	train
+C++ Rust	11	0	None	train
+Cloud Code	11	12	1.0	train
+Carla Leaderboard	11	6	0.333	train
+Flash Attention	11	9	1.0	train
+Python AI	11	0	None	heldout
+AI Python	11	0	None	heldout
+Alan Kay	11	8	0.75	heldout
+Rust Cargo	11	1	1.0	train
+PPT AI	11	0	None	train
+SBI Rust	11	0	None	train
+昌捷	11	9	0.889	train
+简体	11	1	1.0	train
+kernel	11	116	0.914	train
+XML	10	9	0.889	train
+Render	10	8	0.875	train
+CSS	10	6	1.0	train
+Lambda	10	8	0.625	train
+metadata	10	8	0.875	train
+Science	10	9	1.0	heldout
+precision	10	8	0.625	train
+OCR	10	6	0.833	train
+route	10	9	0.778	train
+ChatGLM	10	8	0.375	train
+Lite	10	9	0.667	train
+GTC	10	9	0.778	train
+prefix	10	8	0.875	train
+RHF	10	7	0.857	train
+Claude	10	9	0.556	heldout
+rule	10	8	0.875	heldout
+SOTA	10	9	1.0	train
+left	10	6	0.833	train
+speed	10	8	0.875	train
+FP	10	4	0.75	train
+decoder	10	7	0.857	train
+IOT	10	10	1.0	train
+Colossal	10	7	0.714	train
+TikTok	10	9	1.0	train
+station	10	8	0.875	train
+UAV	10	6	1.0	train
+Smalltalk	10	5	1.0	train
+QoS	10	9	1.0	train
+DevEco	10	9	0.222	train
+MPU	10	9	0.889	heldout
+position	10	7	0.857	train
+CSN	10	9	0.667	train
+know-how	10	6	0.0	train
+ASTC	10	6	0.833	train
+SBOM	10	6	0.167	train
+CP	10	8	0.5	train
+P1	10	6	0.833	train
+Spanner	10	6	0.667	train
+transport	10	8	0.875	train
+causal	10	10	0.7	train
+JetBrains	10	8	0.625	heldout
+Mooncake	10	9	0.778	train
+WebXR	10	6	1.0	train
+bytes	10	7	0.857	train
+DPO	10	8	0.875	train
+chatbot	10	8	0.875	heldout
+KubeEdge	10	6	0.167	train
+common	10	8	0.875	train
+LiveSim	10	8	1.0	train
+Bing	10	8	0.5	train
+Coder	10	7	0.857	train
+Web UI	10	5	1.0	train
+UI Web	10	0	None	train
+AI DeepSeek	10	0	None	train
+OpenAI API	10	3	0.667	train
+B Llama	10	0	None	train
+Function B	10	8	1.0	heldout
+AI PPT	10	3	1.0	train
+GPU AI	10	0	None	train
+AI ARM	10	0	None	train
+AI Rust	10	0	None	heldout
+Open Harmony	10	9	1.0	heldout
+API Rust	10	0	None	train
+AI ChatGPT	10	1	1.0	heldout
+Mono Repo	10	7	1.0	train
+Design Pattern	10	16	1.0	train
+粒度	10	30	0.667	train
+CLIP	9	8	1.0	heldout
+Gen	9	7	0.714	train
+Gateway	9	6	0.833	heldout
+IR	9	9	0.889	train
+ring	9	5	0.6	train
+NOA	9	8	0.625	train
+README	9	6	1.0	train
+MySQL	9	5	1.0	train
+QQ	9	8	1.0	train
+Sora	9	9	0.889	heldout
+Omni	9	7	0.857	train
+REST	9	8	0.75	heldout
+China	9	9	1.0	train
+verify	9	9	0.889	train
+Mastodon	9	5	0.8	heldout
+Kafka	9	6	0.833	train
+POC	9	8	0.875	heldout
+QA	9	6	0.833	heldout
+IMU	9	9	0.444	train
+CV	9	8	0.75	train
+tick	9	4	0.75	heldout
+PMF	9	8	0.875	heldout
+GLTF	9	5	1.0	heldout
+CMake	9	7	0.571	train
+WebKit	9	5	1.0	train
+AlphaGo	9	9	0.5	train
+Hadoop	9	6	0.667	train
+IDF	9	4	1.0	train
+HAL	9	4	0.75	train
+layout	9	9	0.889	train
+ACE	9	8	0.375	train
+RFC	9	8	1.0	train
+Observable	9	3	1.0	train
+Tokio	9	7	0.571	train
+programming	9	9	0.778	train
+Piper	9	8	0.75	train
+BigDL	9	7	1.0	train
+Spear	9	9	1.0	train
+ITSC	9	5	0.8	train
+Web AI	9	1	1.0	train
+AI GitHub	9	0	None	heldout
+Llama C	9	11	0.545	train
+Agentic Web	9	12	0.667	train
+React Flow	9	6	0.833	train
+OS Linux	9	0	None	train
+Rust Linux	9	0	None	train
+OpenXR XR	9	0	None	train
+Rust C++	9	0	None	train
+MCP Director	9	9	0.778	train
+Sim Dora	9	1	0.0	train
+技术栈	9	40	0.75	train
+云侧	9	13	0.308	train
+train	9	142	0.993	train
+fine-tuning	9	2	0.0	train
+function	9	68	0.912	train
+training	9	88	0.989	train
+ArkWeb	8	5	0.8	heldout
+Endpoint	8	8	0.875	train
+middleware	8	8	0.875	train
+ORM	8	6	0.333	heldout
+softmax	8	8	0.5	train
+A10	8	6	1.0	train
+NV	8	8	1.0	heldout
+Eval	8	4	1.0	train
+GoCM	8	6	1.0	train
+SLAM	8	8	1.0	heldout
+Runner	8	8	1.0	train
+YOLO	8	8	0.375	train
+TensorRT	8	8	0.875	train
+GLM	8	6	0.167	heldout
+IBM	8	8	1.0	train
+wheel	8	6	0.667	heldout
+TOPS	8	5	1.0	train
+GAN	8	8	0.75	train
+FBX	8	6	1.0	train
+Office	8	7	1.0	train
+CVPR	8	7	0.833	heldout
+linked	8	6	0.667	heldout
+power	8	8	0.875	train
+RoboOS	8	7	0.143	heldout
+IPFS	8	6	0.833	train
+ERP	8	5	0.8	train
+AIoT	8	4	1.0	train
+TB	8	7	0.857	train
+spanning	8	5	0.8	train
+survey	8	7	0.857	heldout
+RDF	8	5	1.0	train
+PCIe	8	7	0.857	train
+Board	8	8	0.875	train
+Document	8	5	1.0	heldout
+Mark	8	7	1.0	train
+TypeScript	8	6	1.0	train
+WasmEdge	8	7	0.143	train
+RS	8	8	0.75	train
+KCC	8	5	1.0	heldout
+Super	8	6	0.833	train
+JIT	8	7	0.714	heldout
+Flutter	8	7	1.0	train
+BEV	8	3	0.667	train
+byte	8	6	0.833	train
+WS	8	4	1.0	train
+Alex	8	6	0.833	heldout
+HR	8	8	1.0	train
+management	8	8	0.875	heldout
+overflow	8	6	0.833	train
+hold	8	7	0.857	heldout
+GitLab	8	7	1.0	train
+PG	8	8	1.0	train
+term	8	5	0.8	train
+MD	8	5	1.0	train
+pool	8	7	0.857	heldout
+DP	8	5	0.8	train
+ROS2	8	7	0.857	heldout
+Py	8	7	0.571	train
+Dify.AI	8	5	0.0	train
+Fleet	8	6	1.0	train
+Emily	8	6	0.833	train
+Kotlin Swift	8	0	None	train
+GitHub Copilot	8	4	1.0	train
+AI AGI	8	0	None	train
+Color Leaderboard	8	5	1.0	heldout
+Face Transformers	8	1	1.0	train
+AI PC	8	6	0.667	train
+B Function	8	1	0.0	train
+Java C	8	0	None	train
+AI C	8	38	0.947	train
+Digital Twin	8	12	1.0	train
+AR MR	8	0	None	train
+Molly Kit	8	5	1.0	heldout
+Draft Model	8	13	0.923	heldout
+Server Web	8	0	None	train
+RAG Agent	8	0	None	train
+Agent MCP	8	0	None	train
+VR MR	8	0	None	train
+Sim Isaac	8	0	None	train
+Batch Size	8	30	0.933	train
+Flow AI	8	0	None	train
+Java JVM	8	1	1.0	train
+Pod Group	8	6	1.0	train
+Dora Isaac	8	0	None	heldout
+API OpenXR	8	0	None	train
+Seed	7	5	1.0	train
+Snap	7	5	1.0	train
+realistic	7	7	0.857	train
+MLA	7	6	1.0	train
+TTFT	7	7	0.857	train
+OPEA	7	4	1.0	train
+Istio	7	6	0.667	heldout
+GM	7	4	1.0	train
+StarCoder	7	6	1.0	train
+ACT	7	6	1.0	heldout
+best	7	6	0.667	train
+CNN	7	7	1.0	train
+PhD	7	7	1.0	train
+Unicode	7	3	1.0	train
+Simple	7	6	1.0	train
+Banana	7	6	1.0	heldout
+AEB	7	7	0.857	train
+Orin	7	6	0.667	train
+embodied	7	7	0.857	train
+Stream	7	7	0.714	heldout
+PLG	7	3	0.667	train
+ZeroTier	7	3	0.667	train
+HTTPS	7	7	0.429	train
+ISO	7	7	0.857	train
+stop	7	7	0.857	train
+M2	7	6	1.0	train
+Pub	7	6	0.833	heldout
+MPC	7	4	1.0	train
+vCPU	7	3	0.667	train
+Flink	7	4	1.0	train
+FP16	7	4	1.0	train
+CC	7	6	0.833	train
+GGML	7	5	1.0	train
+GoSing	7	5	1.0	train
+install	7	7	0.714	train
+GDP	7	6	0.833	train
+OpenCL	7	6	0.833	train
+ArgTS	7	3	0.333	heldout
+Rose	7	4	0.75	train
+USB	7	6	1.0	train
+ping	7	4	0.5	heldout
+DB	7	7	1.0	train
+vendor	7	7	0.714	train
+OmniX	7	7	0.571	heldout
+handler	7	6	0.833	heldout
+ESP32	7	4	1.0	train
+VAD	7	3	1.0	train
+backend	7	5	0.8	heldout
+scene	7	6	0.667	train
+annotation	7	6	0.833	train
+V2	7	4	1.0	train
+RVP	7	7	0.857	train
+callback	7	7	0.857	train
+ImageNet	7	5	0.2	train
+uni-app	7	6	0.0	train
+MIR	7	5	1.0	train
+Discord	7	6	1.0	train
+networking	7	5	0.8	heldout
+CodeX	7	6	1.0	train
+Vivian	7	6	1.0	train
+copyleft	7	7	0.571	train
+Pip	7	6	0.667	train
+OMS	7	7	0.857	train
+FP8	7	2	1.0	train
+Weights	7	4	0.75	train
+Diffusers	7	4	0.75	train
+Mamba	7	2	1.0	train
+Gang	7	6	0.167	heldout
+LimSim	7	5	0.4	train
+Ball	7	2	1.0	train
+Open API	7	5	1.0	heldout
+C Java	7	1	1.0	train
+DeepSeek AI	7	0	None	train
+AI Linux	7	0	None	train
+AI MCP	7	0	None	train
+Unreal Engine	7	6	1.0	train
+Tensor Core	7	10	0.9	heldout
+WebAssembly Ray	7	0	None	train
+Agent Web	7	1	1.0	heldout
+SaaS AI	7	0	None	train
+CPU ARM	7	0	None	train
+ARM IP	7	5	0.8	train
+Colossal AI	7	6	0.5	train
+AI OpenAI	7	1	0.0	train
+Python Docker	7	0	None	train
+AI Paris	7	7	1.0	train
+RAG Flow	7	11	0.909	train
+GoSim AI	7	3	0.0	train
+Rust Dora	7	0	None	train
+App Store	7	7	1.0	train
+Dora Rust	7	0	None	train
+MR AR	7	0	None	train
+AI GPT	7	0	None	train
+Core ML	7	4	1.0	train
+Eleven Labs	7	5	1.0	train
+Web User	7	9	1.0	heldout
+C API	7	7	1.0	train
+LoRA QLoRA	7	0	None	heldout
+AI GPU	7	0	None	heldout
+Cache KV	7	0	None	train
+URL MCP	7	0	None	heldout
+BigDL-LLM Intel	7	0	None	train
+GPT AI	7	0	None	train
+AI BOM	7	6	0.833	train
+Class AI	7	4	1.0	train
+GS	6	5	0.8	heldout
+MVC	6	6	1.0	train
+scratch	6	3	0.667	heldout
+SM	6	6	0.667	heldout
+Berkeley	6	6	0.833	train
+MVP	6	6	1.0	train
+L4	6	6	1.0	train
+end-to-end	6	6	0.833	train
+bandwidth	6	4	0.75	train
+Moonshot	6	4	0.75	train
+RDMA	6	6	1.0	heldout
+gRPC	6	6	0.333	train
+CRD	6	3	1.0	train
+GoLang	6	6	1.0	train
+FASM	6	2	1.0	train
+Air	6	6	1.0	train
+Wasmtime	6	2	0.0	train
+NN	6	4	0.25	train
+V2X	6	4	1.0	train
+Alice	6	5	1.0	train
+Unity	6	5	1.0	train
+MollyKit	6	5	0.0	heldout
+Nano	6	5	1.0	train
+AMP	6	6	1.0	train
+Summit	6	6	0.667	train
+CPM	6	6	0.833	train
+VPN	6	5	1.0	heldout
+Siri	6	5	1.0	train
+Cortex	6	5	1.0	heldout
+MLIR	6	4	0.5	train
+OEM	6	6	1.0	train
+TLS	6	6	0.667	train
+Diaspora	6	4	1.0	train
+Tim	6	4	0.75	train
+Salesforce	6	6	0.833	train
+flops	6	5	0.8	heldout
+NVMe	6	5	0.8	heldout
+Elasticsearch	6	2	0.0	train
+Mojo	6	4	0.25	train
+Mozilla	6	6	1.0	train
+RViz	6	6	0.333	heldout
+Rayon	6	5	0.8	train
+Hinton	6	6	0.667	train
+HDR	6	3	1.0	train
+ICT	6	6	0.833	train
+Kronos	6	5	0.2	heldout
+LSP	6	4	1.0	heldout
+ability	6	5	0.8	train
+Minecraft	6	6	1.0	train
+OpenRA	6	4	0.5	train
+AIOS	6	4	1.0	train
+FOV	6	6	0.167	train
+ArcUI	6	4	1.0	heldout
+MU	6	4	1.0	train
+Circle	6	4	0.75	train
+Microsoft	6	6	1.0	heldout
+radar	6	4	0.75	heldout
+ScanNet	6	5	0.6	train
+FFN	6	4	1.0	train
+JPEG	6	4	1.0	train
+A3	6	5	1.0	train
+IOC	6	3	0.667	train
+WebGPU	6	5	0.6	train
+Blender	6	5	1.0	heldout
+ABI	6	6	0.833	train
+Cyclone	6	3	0.667	train
+ST	6	4	0.5	heldout
+CCF	6	5	0.8	train
+NP-hard	6	4	1.0	train
+Hamiltonian	6	6	0.833	heldout
+Sync	6	6	0.5	train
+maintainer	6	6	0.833	train
+CubeCon	6	2	1.0	train
+anchor	6	6	0.833	heldout
+active	6	6	0.833	train
+Amazon	6	3	1.0	heldout
+Flex	6	5	1.0	train
+CFG	6	5	1.0	train
+Wiki	6	5	1.0	train
+Rlib	6	5	0.8	train
+rustc	6	4	0.0	train
+OpenRank	6	5	0.2	train
+NAPI	6	5	0.8	train
+EGL	6	5	0.8	train
+IntelliJ	6	6	0.333	train
+VMware	6	4	0.75	heldout
+Juno	6	3	1.0	train
+AutoSar	6	4	1.0	heldout
+R1	6	5	1.0	train
+Triple	6	5	0.8	heldout
+InfoQ	6	5	1.0	heldout
+Ktor	6	5	0.2	train
+x1x2	6	2	1.0	heldout
+Stefano	6	6	1.0	train
+GraphQL	6	3	1.0	train
+OpenMan	6	6	0.833	heldout
+TensorRT-LLM	6	4	0.0	train
+Web HTTP	6	1	1.0	train
+Source AI	6	8	1.0	train
+Java Python	6	0	None	train
+B DeepSeek	6	0	None	heldout
+X YouTube	6	1	1.0	train
+NPU AI	6	0	None	train
+API OpenAI	6	0	None	train
+LLM AI	6	1	1.0	train
+AI G	6	8	1.0	train
+PC AI	6	0	None	heldout
+SFT RL	6	0	None	train
+Ray Core	6	2	1.0	train
+TensorFlow PyTorch	6	0	None	train
+Llama Mistral	6	0	None	train
+ChatGPT API	6	1	1.0	train
+AI CPU	6	0	None	heldout
+Compute Library	6	5	0.8	train
+Solid Web	6	1	1.0	train
+Web Solid	6	0	None	train
+Solid Pod	6	4	0.75	train
+ROS Bridge	6	6	0.833	train
+GitHub CSDN	6	0	None	train
+Rust OpenHarmony	6	0	None	train
+Python API	6	2	1.0	train
+CSDN AI	6	0	None	train
+CI CD	6	0	None	train
+Cargo Rust	6	0	None	train
+C CPU	6	0	None	heldout
+R Core	6	16	0.938	train
+Chris Io	6	4	1.0	train
+GitCode AI	6	3	1.0	train
+MCP AI	6	0	None	train
+Chat Law	6	5	1.0	train
+BigDL LLM	6	5	0.2	heldout
+PyTorch Llama	6	0	None	train
+K Star	6	0	None	heldout
+C Eval	6	2	1.0	heldout
+AI YouTube	6	0	None	heldout
+Leader Worker	6	3	1.0	train
+Hybrid Automata	6	8	1.0	train
+IDM Mobile	6	0	None	train
+Robo Brain	6	5	1.0	train
+Rust Solana	6	1	1.0	train
+TEE	5	3	0.333	train
+OpenAPI	5	3	0.0	train
+MOF	5	4	0.5	train
+Stanford	5	4	1.0	train
+topology	5	5	0.8	train
+SOP	5	5	1.0	heldout
+Road	5	5	0.8	heldout
+Ask	5	4	1.0	train
+AVIF	5	3	0.333	heldout
+HDC	5	4	0.75	heldout
+metrics	5	5	0.8	train
+curl	5	4	0.25	train
+GAI	5	4	0.75	train
+Thank	5	3	1.0	heldout
+ILHF	5	3	1.0	train
+Word	5	3	1.0	train
+Photoshop	5	5	1.0	train
+Web3	5	3	0.667	train
+Defy	5	5	1.0	heldout
+OpenScenario	5	5	0.4	train
+OSS	5	5	0.8	train
+Crytek	5	5	0.6	train
+OSD	5	3	0.667	train
+PHP	5	5	1.0	train
+FSDP	5	5	0.8	train
+Zenno	5	3	1.0	train
+FPS	5	5	1.0	train
+Zeno	5	3	0.667	train
+RESTful	5	5	1.0	train
+Jack	5	5	1.0	heldout
+GEMM	5	3	0.0	train
+Moxin	5	4	0.75	train
+Pajama	5	3	0.667	heldout
+Slim	5	3	1.0	heldout
+InternLM	5	4	0.5	heldout
+Fair	5	3	0.333	train
+SDXL	5	2	1.0	train
+Turbo	5	4	1.0	train
+credentials	5	3	0.667	train
+POS	5	5	1.0	train
+ORCA	5	3	1.0	train
+OpenStack	5	5	1.0	heldout
+Founder	5	5	1.0	train
+NUMA	5	3	1.0	train
+HPC	5	4	1.0	train
+Int8	5	5	1.0	train
+Perf	5	4	1.0	train
+BF	5	4	0.75	train
+Josh	5	3	1.0	train
+Gitee	5	5	0.2	train
+Clang	5	5	0.2	train
+Learn	5	4	1.0	train
+GOCN	5	3	0.333	train
+RSI	5	4	0.75	train
+crates	5	5	0.6	train
+MobileNet	5	4	0.25	train
+OpenSora	5	4	0.25	train
+Ascend	5	4	0.75	train
+Builder	5	5	1.0	train
+ES	5	5	0.8	train
+USD	5	3	1.0	heldout
+Ark	5	4	0.75	train
+Promise	5	3	1.0	train
+TBC	5	4	1.0	train
+KB	5	5	1.0	train
+Databricks	5	4	0.75	train
+dataflow	5	4	0.75	train
+Taro	5	3	0.667	train
+Prometheus	5	3	0.667	train
+WebView	5	4	0.5	train
+RGB	5	4	0.75	train
+NDT	5	3	1.0	train
+GoSem	5	3	1.0	heldout
+ICP	5	4	0.75	train
+RTK	5	4	1.0	train
+NumPy	5	5	0.8	train
+GPT-4	5	4	0.25	train
+SD	5	5	1.0	train
+comment	5	5	0.6	train
+Costco	5	1	1.0	heldout
+RAM	5	4	1.0	train
+FlexScale	5	5	0.4	train
+Megatron-LM	5	5	0.8	heldout
+SpatialLM	5	5	0.4	train
+structured	5	5	0.6	heldout
+Reality	5	5	1.0	train
+Zebra	5	5	1.0	train
+PRD	5	4	0.75	heldout
+Reddit	5	5	0.8	train
+Lava	5	5	1.0	train
+Executor	5	3	0.667	train
+bean	5	1	0.0	train
+swap	5	5	0.6	train
+killer	5	4	0.5	train
+Rusting	5	3	1.0	heldout
+Special	5	4	1.0	train
+v1	5	5	1.0	heldout
+SGen	5	3	0.333	train
+Neo	5	5	1.0	train
+RustSBI	5	4	0.25	train
+SFP	5	5	1.0	train
+Quiz.io	5	1	1.0	train
+Bob	5	4	1.0	train
+NVLink	5	5	1.0	train
+H100	5	5	1.0	train
+Arena	5	4	1.0	heldout
+CMT	5	2	1.0	train
+V9	5	3	1.0	heldout
+Colo	5	2	1.0	train
+A8W8	5	3	1.0	heldout
+A100	5	5	1.0	train
+Adam	5	5	0.75	heldout
+Mosaic	5	2	1.0	train
+Eich	5	4	0.25	train
+PaddlePaddle	5	5	0.4	train
+NCF	5	5	1.0	train
+BASH	5	2	0.5	train
+OpenRAIL	5	2	0.0	train
+OpenCompass	5	5	0.0	heldout
+ModelScope	5	3	1.0	train
+Angry	5	4	1.0	train
+TLB	5	4	0.5	heldout
+Rustu	5	1	1.0	train
+drone	5	2	0.0	train
+Web API	5	1	1.0	train
+Markdown HTML	5	0	None	train
+Linux Windows	5	0	None	train
+Windows Mac	5	1	1.0	train
+YouTube AI	5	1	1.0	train
+CEO AI	5	0	None	heldout
+Leaderboard Carla	5	0	None	train
+Fine Tune	5	28	0.929	train
+Red Hat	5	5	1.0	train
+Linux Container	5	5	1.0	heldout
+Python JavaScript	5	0	None	train
+Python Java	5	0	None	train
+C Llama	5	0	None	train
+Web WebAssembly	5	3	1.0	train
+TensorFlow OpenVINO	5	0	None	train
+Vision Pro	5	4	0.75	train
+AI Chat	5	4	1.0	train
+AI Cursor	5	0	None	train
+Michael Yuan	5	4	0.5	heldout
+Dora S	5	3	1.0	train
+CSDN GoSim	5	0	None	train
+Meta Llama	5	1	0.0	heldout
+AI Agents	5	6	1.0	train
+Web Server	5	5	0.8	heldout
+Mini App	5	5	1.0	train
+CPU NPU	5	0	None	train
+Android Studio	5	4	1.0	train
+Foundation Model	5	9	0.889	train
+CSDN GitHub	5	0	None	train
+CPP Llama	5	0	None	train
+Rust MediaPipe	5	0	None	heldout
+Rust Foundation	5	3	1.0	heldout
+B AI	5	1	1.0	train
+Windows Linux	5	0	None	train
+Linux AI	5	0	None	train
+NPU GPU	5	0	None	train
+API Agent	5	0	None	train
+OpenAI AI	5	0	None	train
+Chromium Night	5	3	1.0	train
+Mini Electron	5	3	1.0	heldout
+Electron Mini	5	0	None	train
+TCP IP	5	0	None	train
+Dora YAML	5	0	None	train
+Data Flow	5	21	1.0	train
+Forum CSN	5	0	None	train
+ESP IDF	5	2	1.0	train
+DeepSeek V2	5	3	1.0	train
+Diffusion XL	5	5	1.0	train
+API OS	5	0	None	heldout
+HarmonyOS Next	5	5	1.0	train
+API Open	5	0	None	heldout
+Rust RPC	5	4	1.0	train
+O CPU	5	2	0.5	train
+Coding Web	5	0	None	train
+User Research	5	7	0.857	train
+Git GitHub	5	0	None	train
+Cargo Crates.io	5	0	None	heldout
+MCP API	5	0	None	train
+Language Modeling	5	8	0.75	train
+Markdown AI	5	0	None	heldout
+Intel CPU	5	1	1.0	heldout
+XR OpenXR	5	0	None	train
+OpenXR CTS	5	0	None	train
+AI GC	5	4	1.0	train
+Apache License	5	5	1.0	heldout
+ChatGPT GPT	5	0	None	train
+DOM Tree	5	2	0.0	train
+Intel XPU	5	3	1.0	train
+PyTorch API	5	2	1.0	train
+DeepSeek V3	5	4	1.0	train
+Rust UI	5	4	1.0	train
+Robo OMS	5	5	0.8	heldout
+Transformer AI	5	0	None	train
+KubeEdge AI	5	0	None	train
+OpenVINO AI	5	0	None	train
+Assembly Web	5	0	None	train
+KMP Kotlin	5	0	None	train
+Compose Multiplatform	5	5	0.6	train
+Cut AI	5	1	1.0	train
+Python XLang	5	0	None	train
+X Lang	5	6	1.0	train
+Pattern Design	5	0	None	train
+CPS Control	5	0	None	train
+MindSpore SGLang	5	0	None	train
+Math Ball	5	1	1.0	train

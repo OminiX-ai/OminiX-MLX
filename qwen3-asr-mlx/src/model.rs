@@ -129,10 +129,31 @@ impl Qwen3ASRConfig {
 }
 
 /// Sampling configuration for text generation.
+///
+/// The two guards exist because an ASR decoder has nothing to anchor on when the audio holds no
+/// speech (silence, music, a caption card) and then either loops on a phrase or "transcribes" a
+/// plausible sentence out of nothing. Both were measured on the Wenzhou dialect model
+/// (`finetune/RESULTS.md`): the 8-bit export loops on ~1% of clips (56% → 37% CER on 300 clips
+/// once the loops are gone) and hallucinates whole news sentences on sub-5 s non-speech clips.
 #[derive(Debug, Clone)]
 pub struct SamplingConfig {
     pub temperature: f32,
+    /// Hard ceiling on generated tokens, regardless of audio length.
     pub max_tokens: usize,
+    /// CTRL-style repetition penalty (same formula as mlx-lm / mlx-audio): the logits of every
+    /// token that occurs in the last `repetition_context_size` generated tokens are divided by
+    /// this value when positive and multiplied by it when negative. `1.0` = off. `1.05` removes the
+    /// degenerate loops of the quantized dialect model without changing normal output.
+    pub repetition_penalty: f32,
+    /// Window (in generated tokens) the repetition penalty looks back over.
+    pub repetition_context_size: usize,
+    /// Length guard: generation stops after `max_tokens_per_second × audio seconds +
+    /// max_tokens_slack` tokens (`0.0` = off). Subtitle-rate Mandarin is ~3 tokens/s (p99 5.6,
+    /// p99.9 7.6 on 42k clips; English is lower), so 6/s + 12 only ever cuts text the model made up
+    /// on silent or non-speech audio.
+    pub max_tokens_per_second: f32,
+    /// Extra tokens allowed on top of the per-second budget (covers very short clips).
+    pub max_tokens_slack: usize,
 }
 
 impl Default for SamplingConfig {
@@ -140,7 +161,96 @@ impl Default for SamplingConfig {
         Self {
             temperature: 0.0,  // Greedy
             max_tokens: 8192,
+            repetition_penalty: 1.05,
+            repetition_context_size: 100,
+            max_tokens_per_second: 6.0,
+            max_tokens_slack: 12,
         }
+    }
+}
+
+impl SamplingConfig {
+    /// Greedy decoding with both guards off (the behaviour before they existed).
+    pub fn unguarded() -> Self {
+        Self { repetition_penalty: 1.0, max_tokens_per_second: 0.0, ..Self::default() }
+    }
+
+    /// Token budget for a clip of `audio_seconds`: the smaller of `max_tokens` and the length guard.
+    pub fn token_budget(&self, audio_seconds: f32) -> usize {
+        if self.max_tokens_per_second > 0.0 {
+            let guard = (self.max_tokens_per_second * audio_seconds.max(0.0)).ceil() as usize
+                + self.max_tokens_slack;
+            self.max_tokens.min(guard)
+        } else {
+            self.max_tokens
+        }
+    }
+}
+
+/// Repetition penalty over a sliding window of generated tokens, kept as a vocab-sized mask on
+/// the GPU so applying it is three elementwise ops and no CPU round trip per step.
+struct RepetitionPenalty {
+    penalty: Array,
+    /// [vocab] f32, 1.0 where the token occurs in `window`
+    mask: Array,
+    /// [vocab] i32, `0..vocab`, for building one-hot rows
+    indices: Array,
+    window: std::collections::VecDeque<i32>,
+    counts: HashMap<i32, usize>,
+    context_size: usize,
+}
+
+impl RepetitionPenalty {
+    fn new(vocab_size: i32, penalty: f32, context_size: usize) -> std::result::Result<Self, mlx_rs::error::Exception> {
+        Ok(Self {
+            penalty: Array::from(penalty),
+            mask: Array::zeros::<f32>(&[vocab_size])?,
+            indices: Array::arange::<_, i32>(None, vocab_size, None)?,
+            window: std::collections::VecDeque::with_capacity(context_size + 1),
+            counts: HashMap::new(),
+            context_size: context_size.max(1),
+        })
+    }
+
+    fn one_hot(&self, token: i32) -> std::result::Result<Array, mlx_rs::error::Exception> {
+        self.indices.eq(Array::from(token))?.as_dtype(mlx_rs::Dtype::Float32)
+    }
+
+    /// Add a generated token to the window; drop the oldest one when the window is full.
+    fn record(&mut self, token: i32) -> std::result::Result<(), mlx_rs::error::Exception> {
+        self.window.push_back(token);
+        if self.window.len() > self.context_size {
+            let old = self.window.pop_front().unwrap();
+            let n = self.counts.entry(old).or_insert(1);
+            *n -= 1;
+            if *n == 0 {
+                self.counts.remove(&old);
+                let gone = self.one_hot(old)?;
+                self.mask = mlx_rs::ops::maximum(&self.mask.subtract(&gone)?, Array::from(0.0f32))?;
+            }
+        }
+        let n = self.counts.entry(token).or_insert(0);
+        *n += 1;
+        if *n == 1 {
+            let new = self.one_hot(token)?;
+            self.mask = mlx_rs::ops::maximum(&self.mask, &new)?;
+        }
+        Ok(())
+    }
+
+    /// `logits`: [.., vocab]. Positive logits of windowed tokens are divided by the penalty,
+    /// negative ones multiplied (Keskar et al. 2019, as in mlx-lm's `make_repetition_penalty`).
+    fn apply(&self, logits: &Array) -> std::result::Result<Array, mlx_rs::error::Exception> {
+        if self.window.is_empty() {
+            return Ok(logits.clone());
+        }
+        let zero = Array::from(0.0f32);
+        let penalized = mlx_rs::ops::r#where(
+            &logits.gt(&zero)?,
+            &logits.divide(&self.penalty)?,
+            &logits.multiply(&self.penalty)?,
+        )?;
+        mlx_rs::ops::r#where(&self.mask.gt(&zero)?, &penalized, logits)
     }
 }
 
@@ -595,12 +705,72 @@ impl Qwen3ASR {
         samples: &[f32],
         language: &str,
     ) -> Result<String> {
-        let config = SamplingConfig::default();
+        self.transcribe_samples_with_context(samples, language, None)
+    }
+
+    /// Transcribe audio samples with an optional context string (names, product names, domain
+    /// terms) that biases recognition towards those spellings. The context is placed in the chat
+    /// template's system turn, exactly like `context=` in the official `qwen-asr` toolkit.
+    /// Build one from a keyword list with [`Qwen3ASR::keywords_prompt`]. Keep lists short and
+    /// relevant (tens of terms): terms that never occur in the audio dilute the effect.
+    pub fn transcribe_samples_with_context(
+        &mut self,
+        samples: &[f32],
+        language: &str,
+        context: Option<&str>,
+    ) -> Result<String> {
+        self.transcribe_samples_with_context_and_config(samples, language, context, &SamplingConfig::default())
+    }
+
+    /// Same as [`Qwen3ASR::transcribe_samples_with_context`] with an explicit [`SamplingConfig`];
+    /// audio longer than 30 s is transcribed in 30 s chunks.
+    pub fn transcribe_samples_with_context_and_config(
+        &mut self,
+        samples: &[f32],
+        language: &str,
+        context: Option<&str>,
+        config: &SamplingConfig,
+    ) -> Result<String> {
         let chunk_threshold = 30 * 16000; // 30 seconds at 16kHz
         if samples.len() > chunk_threshold {
-            self.transcribe_samples_chunked(samples, language, &config, 30.0)
+            self.transcribe_samples_chunked_with_context(samples, language, context, config, 30.0)
         } else {
-            self.transcribe_samples_with_config(samples, language, &config)
+            self.transcribe_samples_with_config_and_context(samples, language, context, config)
+        }
+    }
+
+    /// Transcribe an audio file with an optional context string.
+    /// See [`Qwen3ASR::transcribe_samples_with_context`].
+    pub fn transcribe_with_context(
+        &mut self,
+        audio_path: impl AsRef<Path>,
+        language: &str,
+        context: Option<&str>,
+    ) -> Result<String> {
+        let (samples, sample_rate) = audio::load_wav(audio_path)?;
+        let samples = audio::resample(&samples, sample_rate, 16000)?;
+        self.transcribe_samples_with_context(&samples, language, context)
+    }
+
+    /// Turn a keyword list into a context sentence in the phrasing of `language`
+    /// (Chinese for Chinese/Cantonese, English otherwise). Empty list -> empty string.
+    pub fn keywords_prompt(keywords: &[String], language: &str) -> String {
+        let kws: Vec<&str> = keywords
+            .iter()
+            .map(|k| k.trim())
+            .filter(|k| !k.is_empty())
+            .collect();
+        if kws.is_empty() {
+            return String::new();
+        }
+        match language {
+            "Chinese" | "Cantonese" | "zh" | "yue" => {
+                format!("以下是音频中可能出现的专有名词、人名和术语：{}。", kws.join("、"))
+            }
+            _ => format!(
+                "The following names and terms may appear in the audio: {}.",
+                kws.join(", ")
+            ),
         }
     }
 
@@ -610,6 +780,18 @@ impl Qwen3ASR {
         &mut self,
         samples: &[f32],
         language: &str,
+        config: &SamplingConfig,
+        chunk_duration_secs: f32,
+    ) -> Result<String> {
+        self.transcribe_samples_chunked_with_context(samples, language, None, config, chunk_duration_secs)
+    }
+
+    /// Chunked transcription with an optional context string applied to every chunk.
+    pub fn transcribe_samples_chunked_with_context(
+        &mut self,
+        samples: &[f32],
+        language: &str,
+        context: Option<&str>,
         config: &SamplingConfig,
         chunk_duration_secs: f32,
     ) -> Result<String> {
@@ -645,7 +827,7 @@ impl Qwen3ASR {
             );
 
             let chunk_start = std::time::Instant::now();
-            match self.transcribe_samples_with_config(chunk_samples, language, config) {
+            match self.transcribe_samples_with_config_and_context(chunk_samples, language, context, config) {
                 Ok(text) => {
                     let elapsed = chunk_start.elapsed().as_secs_f32();
                     let preview: String = text.chars().take(40).collect();
@@ -676,6 +858,39 @@ impl Qwen3ASR {
         language: &str,
         config: &SamplingConfig,
     ) -> Result<String> {
+        self.transcribe_samples_with_config_and_context(samples, language, None, config)
+    }
+
+    /// Transcribe with full configuration and an optional context string.
+    ///
+    /// Echo guard: on near-silent or non-speech audio the model sometimes "transcribes" the context
+    /// itself (e.g. prints the keyword list). When the output looks like such an echo
+    /// (see [`is_context_echo`]), the audio is transcribed again without context and that result is
+    /// returned. On GOSIM test talks this hit 4 of 2,935 clips with a per-talk keyword list.
+    pub fn transcribe_samples_with_config_and_context(
+        &mut self,
+        samples: &[f32],
+        language: &str,
+        context: Option<&str>,
+        config: &SamplingConfig,
+    ) -> Result<String> {
+        let text = self.transcribe_once(samples, language, context, config)?;
+        match context {
+            Some(ctx) if is_context_echo(&text, ctx) => {
+                eprintln!("  context echo detected, re-transcribing without context");
+                self.transcribe_once(samples, language, None, config)
+            }
+            _ => Ok(text),
+        }
+    }
+
+    fn transcribe_once(
+        &mut self,
+        samples: &[f32],
+        language: &str,
+        context: Option<&str>,
+        config: &SamplingConfig,
+    ) -> Result<String> {
         // 1. Compute mel spectrogram (CPU-side FFT, already concrete)
         let mel = self.mel_frontend.compute_mel_spectrogram(samples)?;
 
@@ -687,14 +902,14 @@ impl Qwen3ASR {
         eprintln!("Audio: {} mel frames -> {} audio tokens", mel.shape()[1], num_audio_tokens);
 
         // 3. Build prompt (from_slice, already concrete)
-        let input_ids = self.build_prompt(num_audio_tokens, language)?;
+        let input_ids = self.build_prompt(num_audio_tokens, language, context)?;
 
         // 4. Build input embeddings with audio merged in
         let inputs_embeds = self.build_inputs_embeds(&input_ids, &audio_features)?;
         eval([&inputs_embeds])?;
 
-        // 5. Autoregressive generation
-        self.generate(&inputs_embeds, config)
+        // 5. Autoregressive generation (the length guard is scaled by the audio duration)
+        self.generate(&inputs_embeds, config, samples.len() as f32 / 16000.0)
     }
 
     /// Transcribe several utterances in one batch.
@@ -716,6 +931,10 @@ impl Qwen3ASR {
     /// front-end. Decode is where the win is.
     ///
     /// Returns one transcript per input, in the order supplied.
+    ///
+    /// Only the 10-identical-tokens stop applies here: the repetition penalty, the length guard
+    /// and context biasing of the single-utterance path (`transcribe_samples_with_context_and_config`)
+    /// are not implemented for batches yet.
     pub fn transcribe_batch(
         &mut self,
         batch: &[&[f32]],
@@ -738,7 +957,7 @@ impl Qwen3ASR {
             eval([&audio_features])?;
 
             let num_audio_tokens = audio_features.shape()[0];
-            let input_ids = self.build_prompt(num_audio_tokens, language)?;
+            let input_ids = self.build_prompt(num_audio_tokens, language, None)?;
             let embeds = self.build_inputs_embeds(&input_ids, &audio_features)?;
             per_item.push(embeds);
         }
@@ -909,13 +1128,15 @@ impl Qwen3ASR {
         Ok(slice.to_vec())
     }
 
-    /// Build prompt token IDs.
-    fn build_prompt(&self, num_audio_tokens: i32, language: &str) -> Result<Array> {
+    /// Build prompt token IDs. `context` (if any) becomes the system turn's content, matching
+    /// the official toolkit's chat template; an empty system turn is the model's default.
+    fn build_prompt(&self, num_audio_tokens: i32, language: &str, context: Option<&str>) -> Result<Array> {
         let tokenizer = self.tokenizer.as_ref()
             .ok_or_else(|| Error::Tokenizer("Tokenizer not loaded".to_string()))?;
 
         let prompt = format!(
-            "<|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|audio_start|>{}<|audio_end|><|im_end|>\n<|im_start|>assistant\nlanguage {}<asr_text>",
+            "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n<|audio_start|>{}<|audio_end|><|im_end|>\n<|im_start|>assistant\nlanguage {}<asr_text>",
+            context.unwrap_or("").trim(),
             "<|audio_pad|>".repeat(num_audio_tokens as usize),
             language,
         );
@@ -979,15 +1200,18 @@ impl Qwen3ASR {
         }
     }
 
-    /// Autoregressive text generation.
+    /// Autoregressive text generation. `audio_seconds` sizes the length guard
+    /// (see [`SamplingConfig::token_budget`]).
     fn generate(
         &mut self,
         inputs_embeds: &Array,
         config: &SamplingConfig,
+        audio_seconds: f32,
     ) -> Result<String> {
         let mut cache: Vec<Option<KVCache>> = Vec::new();
         let mut tokens: Vec<i32> = Vec::new();
         let eos_tokens = &self.eos_token_ids;
+        let budget = config.token_budget(audio_seconds);
 
         // First forward pass with full prompt
         let hidden_states = self.model.forward_embeddings(inputs_embeds, &mut cache)?;
@@ -998,14 +1222,25 @@ impl Qwen3ASR {
         let logits = self.model.compute_logits(&last_hidden)?;
 
         let last_logits = logits.index((.., -1, ..));
+        let vocab_size = last_logits.shape()[last_logits.ndim() - 1];
+        let mut penalty = if config.repetition_penalty > 0.0 && config.repetition_penalty != 1.0 {
+            Some(RepetitionPenalty::new(vocab_size, config.repetition_penalty, config.repetition_context_size)?)
+        } else {
+            None
+        };
         let token = Self::sample(&last_logits, config)?;
         eval([&token])?;
         let mut token_id = token.item::<i32>();
 
         let mut recent_tokens: std::collections::VecDeque<i32> = std::collections::VecDeque::with_capacity(11);
+        let mut guard_hit = false;
 
-        for _ in 0..config.max_tokens {
+        loop {
             if eos_tokens.contains(&token_id) {
+                break;
+            }
+            if tokens.len() >= budget {
+                guard_hit = budget < config.max_tokens;
                 break;
             }
 
@@ -1019,6 +1254,9 @@ impl Qwen3ASR {
             }
 
             tokens.push(token_id);
+            if let Some(p) = penalty.as_mut() {
+                p.record(token_id)?;
+            }
 
             // Get embedding for next token
             let token_array = Array::from_slice(&[token_id], &[1, 1]);
@@ -1031,9 +1269,20 @@ impl Qwen3ASR {
             let logits = self.model.compute_logits(&last_hidden)?;
 
             let last_logits = logits.index((.., -1, ..));
+            let last_logits = match penalty.as_ref() {
+                Some(p) => p.apply(&last_logits)?,
+                None => last_logits,
+            };
             let token = Self::sample(&last_logits, config)?;
             eval([&token])?;
             token_id = token.item::<i32>();
+        }
+
+        if guard_hit {
+            eprintln!(
+                "  length guard: stopped at {} tokens for {:.1}s of audio (no speech, or set max_tokens_per_second higher)",
+                tokens.len(), audio_seconds
+            );
         }
 
         // Decode tokens
@@ -1063,5 +1312,69 @@ impl Qwen3ASR {
         } else {
             Ok(tokens.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "))
         }
+    }
+}
+
+/// Lowercase and keep only letters/digits/CJK (drop whitespace and punctuation).
+fn echo_norm(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// True when a transcription is (mostly) a copy of the context rather than speech:
+/// - it is a list of >= 3 items (split on 、,，;；/ newlines) and >= 70% of the items occur verbatim
+///   in the context, or
+/// - the whole output (>= 8 letters/characters) occurs verbatim inside the context.
+///
+/// Ordinary sentences that merely mention a few keywords are not flagged.
+pub fn is_context_echo(text: &str, context: &str) -> bool {
+    let ctx = echo_norm(context);
+    let out = echo_norm(text);
+    if ctx.is_empty() || out.is_empty() {
+        return false;
+    }
+    if out.chars().count() >= 8 && ctx.contains(&out) {
+        return true;
+    }
+    let items: Vec<String> = text
+        .split(['、', ',', '，', ';', '；', '\n'])
+        .map(echo_norm)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.len() < 3 {
+        return false;
+    }
+    let hits = items.iter().filter(|it| ctx.contains(it.as_str())).count();
+    hits as f32 >= 0.7 * items.len() as f32
+}
+
+#[cfg(test)]
+mod echo_tests {
+    use super::*;
+
+    fn ctx() -> String {
+        let kws: Vec<String> = ["AI", "Sora", "OpenSora", "GitHub", "Diffusion", "OpenAI", "PyTorch", "GPU", "具身智能"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        Qwen3ASR::keywords_prompt(&kws, "Chinese")
+    }
+
+    #[test]
+    fn flags_keyword_list_echo() {
+        assert!(is_context_echo("AI、Sora、OpenSora、GitHub、Diffusion、OpenAI、PyTorch、GPU。", &ctx()));
+        assert!(is_context_echo("Sora, GitHub, PyTorch", &ctx()));
+        assert!(is_context_echo("以下是音频中可能出现的专有名词、人名和术语", &ctx()));
+    }
+
+    #[test]
+    fn keeps_real_speech() {
+        assert!(!is_context_echo("我们用 PyTorch 在 GPU 上训练了 OpenSora。", &ctx()));
+        assert!(!is_context_echo("嗯。", &ctx()));
+        assert!(!is_context_echo("GPU", &ctx()));
+        assert!(!is_context_echo("具身智能、机器人、还有自动驾驶，这些方向都很火。", &ctx()));
+        assert!(!is_context_echo("AI、GPU、Rust", &String::new()));
     }
 }

@@ -1,0 +1,45 @@
+term	sentences	base_recall	segments
+RISC-V	40		
+eBPF	40		
+Cranelift	40		
+dynasm	40		
+BTB	40		
+PMP	40		
+retpoline	40		
+Wasmer	40		
+Wasmtime	40		
+QEMU	40		
+KVM	40		
+unwrap	40		
+Option	40		
+trap	40		
+X86	40		
+ARM64	40		
+AArch64	40		
+Safari	40		
+Spectre	40		
+SeaORM	40		
+Zino	40		
+crossbeam	40		
+RcuCell	40		
+TechEmpower	40		
+MongoDB	40		
+May-rs	40		
+async	40		
+trait	40		
+clippy	40		
+no_std	40		
+borrow checker	40		
+lifetime	40		
+unsafe	40		
+V8	40		
+M1	40		
+rustc	40		
+JavaScriptCore	40		
+LuaJIT	40		
+Singlepass	40		
+Bytecode Alliance	40		
+Rosetta	40		
+Firecracker	40		
+Diesel	40		
+sqlx	40		

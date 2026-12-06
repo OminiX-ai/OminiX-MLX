@@ -49,9 +49,10 @@ pub fn build_eos_unit_mask(vocab_size: usize, eos_token: u32) -> Array {
 ///   No early suppression — let the model decide naturally.
 ///   After the expected frame count, gently encourage EOS to prevent
 ///   generation loops from quantized models overshooting past text.
-///   - Before target: no bias (0.0)
-///   - 100%-150% of target: gentle linear ramp (0 → 15)
-///   - After 150% of target: strong encouragement (40)
+///   - Before 2.5x target: no bias (0.0). The 4 frames/token average is often exceeded by real
+///     speech (English terms, acronyms, numbers read in Chinese: up to ~2x observed), and
+///     encouraging EOS there cut the last 1-3 words of ~1/3 of sentences.
+///   - 2.5x-3x target: linear ramp (0 -> 25); 3x-3.5x: ramp to 40; after 3.5x: 40 (true loops only)
 ///
 /// Returns a bias value to multiply with the EOS unit mask.
 pub fn compute_eos_steering_bias(step: usize, target_frames: usize, speed_factor: f32) -> f32 {
@@ -64,15 +65,16 @@ pub fn compute_eos_steering_bias(step: usize, target_frames: usize, speed_factor
 
     if (speed_factor - 1.0).abs() < 0.01 {
         // Anti-loop mode: no suppression, gentle encouragement after target
-        let soft_end = 1.3 * target;
-        let hard_end = 1.6 * target;
+        let start = 2.5 * target;
+        let soft_end = 3.0 * target;
+        let hard_end = 3.5 * target;
         let soft_strength = 25.0;
         let hard_strength = 40.0;
 
-        if t < target {
+        if t < start {
             0.0
         } else if t < soft_end {
-            let progress = (t - target) / (soft_end - target);
+            let progress = (t - start) / (soft_end - start);
             soft_strength * progress
         } else if t < hard_end {
             let progress = (t - soft_end) / (hard_end - soft_end);
@@ -85,15 +87,17 @@ pub fn compute_eos_steering_bias(step: usize, target_frames: usize, speed_factor
         let suppress_strength = -30.0;
         let encourage_strength = 40.0;
         let phase_start = 0.6 * target;
-        let phase_end = 1.4 * target;
+        let phase_end = 2.2 * target;
 
         if t < phase_start {
             suppress_strength
         } else if t < target {
             let progress = (t - phase_start) / (target - phase_start);
             suppress_strength * (1.0 - progress)
+        } else if t < 1.5 * target {
+            0.0 // neutral: let the model finish the sentence (encouraging here truncated endings)
         } else if t < phase_end {
-            let progress = (t - target) / (phase_end - target);
+            let progress = (t - 1.5 * target) / (phase_end - 1.5 * target);
             encourage_strength * progress
         } else {
             encourage_strength

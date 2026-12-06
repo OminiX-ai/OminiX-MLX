@@ -2,6 +2,17 @@
 //!
 //! Usage:
 //!   cargo run --release --example transcribe [model_dir] <audio_path> [--language LANG]
+//!       [--context "free text"] [--keywords a,b,c] [--keywords-file terms.txt] [--max-keywords N]
+//!       [--rep-penalty 1.05] [--max-tokens-per-sec 6] [--max-tokens N] [--unguarded]
+//!
+//! Context biasing: names, product names and domain terms given via --context/--keywords are
+//! placed in the prompt's system turn (as the official qwen-asr toolkit does), steering the
+//! model towards those spellings. --keywords-file takes one term per line ('#' comments and a
+//! trailing tab-separated count are ignored); the first --max-keywords (default 50) are used.
+//!
+//! Decoding guards (on by default, see `SamplingConfig`): a repetition penalty against loops and a
+//! token budget proportional to the audio length against hallucinated text on non-speech audio.
+//! --unguarded turns both off; --rep-penalty 1.0 / --max-tokens-per-sec 0 turn one off.
 //!
 //! Model path resolution:
 //!   1. Command line argument (e.g. ~/.OminiX/models/qwen3-asr-0.6b)
@@ -10,7 +21,7 @@
 //!
 //! Supports: WAV, FLAC, MP3, M4A, OGG (non-WAV requires ffmpeg)
 
-use qwen3_asr_mlx::{Qwen3ASR, default_model_path};
+use qwen3_asr_mlx::{Qwen3ASR, SamplingConfig, default_model_path};
 use qwen3_asr_mlx::audio;
 use std::time::Instant;
 
@@ -20,14 +31,69 @@ fn main() {
     let mut model_dir = None;
     let mut audio_path = None;
     let mut language = "Chinese".to_string();
+    let mut context: Option<String> = None;
+    let mut keywords: Vec<String> = Vec::new();
+    let mut max_keywords = 50usize;
+    let mut config = SamplingConfig::default();
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--rep-penalty" => {
+                i += 1;
+                if i < args.len() {
+                    config.repetition_penalty = args[i].parse().unwrap_or(config.repetition_penalty);
+                }
+            }
+            "--max-tokens-per-sec" => {
+                i += 1;
+                if i < args.len() {
+                    config.max_tokens_per_second = args[i].parse().unwrap_or(config.max_tokens_per_second);
+                }
+            }
+            "--max-tokens" => {
+                i += 1;
+                if i < args.len() {
+                    config.max_tokens = args[i].parse().unwrap_or(config.max_tokens);
+                }
+            }
+            "--unguarded" => {
+                config = SamplingConfig::unguarded();
+            }
             "--language" | "--lang" | "-l" => {
                 i += 1;
                 if i < args.len() {
                     language = args[i].clone();
+                }
+            }
+            "--context" | "-c" => {
+                i += 1;
+                if i < args.len() {
+                    context = Some(args[i].clone());
+                }
+            }
+            "--keywords" | "-k" => {
+                i += 1;
+                if i < args.len() {
+                    keywords.extend(args[i].split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+                }
+            }
+            "--keywords-file" => {
+                i += 1;
+                if i < args.len() {
+                    let text = std::fs::read_to_string(&args[i])
+                        .unwrap_or_else(|e| { eprintln!("Cannot read {}: {}", args[i], e); std::process::exit(1) });
+                    keywords.extend(
+                        text.lines()
+                            .map(|l| l.split('\t').next().unwrap_or("").trim().to_string())
+                            .filter(|l| !l.is_empty() && !l.starts_with('#')),
+                    );
+                }
+            }
+            "--max-keywords" => {
+                i += 1;
+                if i < args.len() {
+                    max_keywords = args[i].parse().unwrap_or(max_keywords);
                 }
             }
             s if !s.starts_with("--") => {
@@ -52,13 +118,30 @@ fn main() {
 
     let model_dir = model_dir.unwrap_or_else(default_model_path);
     let audio_path = audio_path.unwrap_or_else(|| {
-        eprintln!("Usage: transcribe [model_dir] <audio.wav> [--language Chinese|English|...]\n");
+        eprintln!("Usage: transcribe [model_dir] <audio.wav> [--language Chinese|English|...] [--context TEXT] [--keywords a,b,c] [--keywords-file FILE] [--rep-penalty F] [--max-tokens-per-sec F] [--max-tokens N] [--unguarded]\n");
         eprintln!("Examples:");
         eprintln!("  cargo run --release --example transcribe -- audio.wav");
         eprintln!("  cargo run --release --example transcribe -- ~/.OminiX/models/qwen3-asr-0.6b audio.wav");
         eprintln!("  cargo run --release --example transcribe -- audio.wav --language English");
+        eprintln!("  cargo run --release --example transcribe -- talk.wav --keywords 具身智能,仓颉,vLLM");
+        eprintln!("  cargo run --release --example transcribe -- talk.wav --keywords-file finetune/gosim_terms.txt --max-keywords 40");
         std::process::exit(1);
     });
+
+    // Combine explicit context with keyword list (keywords appended as a sentence).
+    if keywords.len() > max_keywords {
+        keywords.truncate(max_keywords);
+    }
+    let kw_sentence = Qwen3ASR::keywords_prompt(&keywords, &language);
+    let context: Option<String> = match (context, kw_sentence.is_empty()) {
+        (Some(c), true) => Some(c),
+        (Some(c), false) => Some(format!("{}\n{}", c.trim(), kw_sentence)),
+        (None, false) => Some(kw_sentence),
+        (None, true) => None,
+    };
+    if let Some(c) = &context {
+        println!("Context ({} keywords): {}", keywords.len(), if c.chars().count() > 120 { format!("{}…", c.chars().take(120).collect::<String>()) } else { c.clone() });
+    }
 
     println!("Loading model from {}...", model_dir.display());
     let start = Instant::now();
@@ -74,7 +157,7 @@ fn main() {
     let samples = audio::resample(&samples, sample_rate, 16000).expect("Resample failed");
 
     let start = Instant::now();
-    let text = model.transcribe_samples(&samples, &language)
+    let text = model.transcribe_samples_with_context_and_config(&samples, &language, context.as_deref(), &config)
         .expect("Transcription failed");
     let elapsed = start.elapsed().as_secs_f32();
 

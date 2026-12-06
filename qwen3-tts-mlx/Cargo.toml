@@ -31,3 +31,7 @@ path = "examples/synthesize.rs"
 [[example]]
 name = "benchmark"
 path = "examples/benchmark.rs"
+
+[[example]]
+name = "batch_synthesize"
+path = "examples/batch_synthesize.rs"
