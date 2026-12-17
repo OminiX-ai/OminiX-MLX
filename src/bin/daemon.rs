@@ -1,0 +1,607 @@
+//! Persistent 4-Mac Resident Real-Time MiniMax-H3 Daemon (`h3-daemon`).
+//!
+//! Keeps all Track-1 models pinned in unified RAM across `ms001`-`ms004` (~22 GB/Mac total,
+//! coexisting cleanly with live `dsv41-serve`):
+//!   - 50-layer TP=4 `Qwen3-VL-32B` Text Encoder (~16 GB/Mac)
+//!   - 50-layer TP=4 `MiniMax-H3` Pruned-AdaLN `pi-H3` 2-step DiT in W8A8 NAX (~5.5 GB/Mac)
+//!   - 8-layer TP=4 `SolH3DWDHead` (~0.3 GB/Mac) + 22 MB `TinyH3VideoDecoder` + `AudioVAE` (~0.3 GB)
+//!
+//! Rank 0 accepts newline-delimited JSON requests on TCP `--port 8021` (or HTTP `POST /generate`),
+//! broadcasts each request to ranks 1..3 over JACCL TB5 RDMA (<0.1 ms), generates with ZERO load
+//! latency, muxes to H.264+AAC MP4 via Apple VideoToolbox, and returns JSON timings.
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Instant;
+
+use mlx_rs::{error::Exception, ops::indexing::IndexOp, Array, Dtype};
+use serde::{Deserialize, Serialize};
+
+use minimax_h3_mlx::{
+    audio_vae::AudioVAEDecoder,
+    dist::Dist,
+    dit::{MiniMaxH3DiT, ParallelMode},
+    packing::{
+        align_num_frames, audio_latent_num_frames, patchify_video_latents, unpack_audio_tokens,
+        unpatchify_video_tokens, video_latent_num_frames, PackedSequence,
+    },
+    pi_h3::PiH3Adapter,
+    scheduler::{MiniMaxH3Scheduler, ScheduleKind},
+    sol_attn::SolAttnConfig,
+    text_encoder::Qwen3VLTextEncoder,
+    tiny_vae::TinyH3VideoDecoder,
+    upscaler::upscale_rgb_metal,
+};
+
+const CTRL_BUF_LEN: usize = 8192;
+
+#[derive(Debug, Deserialize, Serialize)]
+struct GenRequest {
+    prompt: String,
+    #[serde(default = "d_seconds")]
+    seconds: f64,
+    #[serde(default = "d_width")]
+    width: usize,
+    #[serde(default = "d_height")]
+    height: usize,
+    #[serde(default)]
+    upscale_w: Option<usize>,
+    #[serde(default)]
+    upscale_h: Option<usize>,
+    #[serde(default = "d_steps")]
+    steps: usize,
+    #[serde(default = "d_seed")]
+    seed: u64,
+    #[serde(default = "d_sol_keep")]
+    sol_keep: Option<f32>,
+    #[serde(default)]
+    sol_keep_step0: Option<f32>,
+    #[serde(default = "d_decoder")]
+    decoder: String, // "dwd" | "tiny"
+    #[serde(default = "d_out_dir")]
+    out_dir: String,
+    #[serde(default = "d_mux")]
+    mux_mp4: bool,
+    #[serde(default)]
+    mux_async: bool,
+    #[serde(default)]
+    shutdown: bool,
+}
+
+fn d_seconds() -> f64 { 5.0 }
+fn d_width() -> usize { 768 }
+fn d_height() -> usize { 448 }
+fn d_steps() -> usize { 2 }
+fn d_seed() -> u64 { 42 }
+fn d_sol_keep() -> Option<f32> { Some(0.20) }
+fn d_decoder() -> String { "dwd".to_string() }
+fn d_out_dir() -> String { "/Users/Shared/h3-agy/out/daemon_last".to_string() }
+fn d_mux() -> bool { true }
+
+#[derive(Debug, Serialize)]
+struct GenResponse {
+    ok: bool,
+    error: Option<String>,
+    mp4_path: Option<String>,
+    work_res: String,
+    out_res: String,
+    frames: usize,
+    clip_s: f64,
+    total_s: f64,
+    effective_fps: f64,
+    realtime_factor: f64,
+    te_s: f64,
+    dit_s: f64,
+    vdec_s: f64,
+    sr_s: f64,
+    avae_s: f64,
+    mux_s: f64,
+}
+
+fn write_wav_stereo_planar_slice(path: &std::path::Path, planar: &[f32], sample_rate: u32) -> Result<(), Exception> {
+    let n = planar.len() / 2;
+    let mut pcm = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let l = (planar[i].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        let r = (planar[n + i].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        pcm.extend_from_slice(&l.to_le_bytes());
+        pcm.extend_from_slice(&r.to_le_bytes());
+    }
+    let data_bytes = pcm.len() as u32;
+    let riff_size = 36 + data_bytes;
+    let mut f = File::create(path).map_err(|e| Exception::custom(format!("create wav: {e}")))?;
+    f.write_all(b"RIFF").unwrap();
+    f.write_all(&riff_size.to_le_bytes()).unwrap();
+    f.write_all(b"WAVEfmt ").unwrap();
+    f.write_all(&16u32.to_le_bytes()).unwrap();
+    f.write_all(&1u16.to_le_bytes()).unwrap();
+    f.write_all(&2u16.to_le_bytes()).unwrap();
+    f.write_all(&sample_rate.to_le_bytes()).unwrap();
+    f.write_all(&(sample_rate * 4).to_le_bytes()).unwrap();
+    f.write_all(&4u16.to_le_bytes()).unwrap();
+    f.write_all(&16u16.to_le_bytes()).unwrap();
+    f.write_all(b"data").unwrap();
+    f.write_all(&data_bytes.to_le_bytes()).unwrap();
+    f.write_all(&pcm).unwrap();
+    Ok(())
+}
+
+/// Broadcast a UTF-8 JSON string from rank 0 to all ranks over JACCL using `all_sum` on i32 bytes.
+fn broadcast_json(dist: &Dist, rank0_msg: Option<&str>) -> Result<String, Exception> {
+    let mut buf = vec![0i32; CTRL_BUF_LEN];
+    if dist.rank() == 0 {
+        let bytes = rank0_msg.unwrap_or("").as_bytes();
+        assert!(bytes.len() + 4 <= CTRL_BUF_LEN, "request exceeds CTRL_BUF_LEN");
+        buf[0] = bytes.len() as i32;
+        for (i, &b) in bytes.iter().enumerate() {
+            buf[i + 1] = b as i32;
+        }
+    }
+    let arr = Array::from_slice(&buf, &[CTRL_BUF_LEN as i32]);
+    let synced = if dist.world() > 1 { dist.all_sum(&arr)? } else { arr };
+    synced.eval()?;
+    let out = synced.as_slice::<i32>();
+    let len = out[0].clamp(0, (CTRL_BUF_LEN - 1) as i32) as usize;
+    let bytes: Vec<u8> = out[1..1 + len].iter().map(|&v| v as u8).collect();
+    String::from_utf8(bytes).map_err(|e| Exception::custom(format!("utf8 broadcast: {e}")))
+}
+
+fn read_http_or_json(stream: &mut std::net::TcpStream) -> Option<(String, bool)> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut first_line = String::new();
+    if reader.read_line(&mut first_line).ok()? == 0 {
+        return None;
+    }
+    let trimmed = first_line.trim();
+    if trimmed.starts_with('{') {
+        return Some((trimmed.to_string(), false));
+    }
+    // HTTP request: parse Content-Length
+    let mut content_len = 0usize;
+    let is_health = trimmed.starts_with("GET /health");
+    loop {
+        let mut hdr = String::new();
+        if reader.read_line(&mut hdr).ok()? == 0 {
+            break;
+        }
+        let h = hdr.trim();
+        if h.is_empty() {
+            break;
+        }
+        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+            content_len = v.trim().parse().unwrap_or(0);
+        }
+    }
+    if is_health {
+        let body = "{\"status\":\"ok\",\"service\":\"h3-daemon\"}\n";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(), body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return None;
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        reader.read_exact(&mut body).ok()?;
+    }
+    Some((String::from_utf8_lossy(&body).to_string(), true))
+}
+
+fn main() -> Result<(), Exception> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut model_dir = "/Users/Shared/models/MiniMax-H3/FL2VA".to_string();
+    let mut pi_h3_path = "/Users/Shared/models/MiniMax-H3/pi_h3_1_5_2step_dwd_adapter/diffusion_pytorch_model.safetensors".to_string();
+    let mut pruned_adaln_path = "/Users/Shared/models/MiniMax-H3/pruned_adaln/folded_biases.safetensors".to_string();
+    let mut tiny_vae_path = "/Users/Shared/models/MiniMax-H3/taeh3/taeh3_madebyollin.safetensors".to_string();
+    let mut mux_bin = "/Users/Shared/h3-agy/bin/mux_mp4".to_string();
+    let mut port: u16 = 8021;
+    let mut nax_group: Option<i32> = Some(0);
+    let mut use_bf16_nax = true;
+    let mut use_pipe = true;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model-dir" => { i += 1; model_dir = args[i].clone(); }
+            "--pi-h3" => { i += 1; pi_h3_path = args[i].clone(); }
+            "--pruned-adaln" => { i += 1; pruned_adaln_path = args[i].clone(); }
+            "--tiny-vae" => { i += 1; tiny_vae_path = args[i].clone(); }
+            "--mux-bin" => { i += 1; mux_bin = args[i].clone(); }
+            "--port" => { i += 1; port = args[i].parse().unwrap(); }
+            "--nax-group" => { i += 1; nax_group = Some(args[i].parse().unwrap()); }
+            "--bf16" => { nax_group = None; }
+            "--no-bf16-nax" => { use_bf16_nax = false; }
+            "--no-pipe" => { use_pipe = false; }
+            other => panic!("unknown arg: {other}"),
+        }
+        i += 1;
+    }
+
+    let dist = Dist::from_env()?;
+    let rank = dist.rank();
+    let mode = if dist.world() == 1 {
+        ParallelMode::Single
+    } else if use_pipe {
+        ParallelMode::SpTpPipe
+    } else {
+        ParallelMode::SpTp
+    };
+
+    let t_boot = Instant::now();
+    if rank == 0 {
+        println!(
+            "[h3-daemon] Loading resident 4-Mac Track-1 stack (world={}, mode={:?}, nax_group={:?})...",
+            dist.world(), mode, nax_group
+        );
+    }
+
+    // 1. Resident Text Encoder (TP=4)
+    let te = Qwen3VLTextEncoder::load(format!("{model_dir}/text_encoder"), 50, &dist)?;
+    // 2. Resident pi-H3 Adapter + Pruned DiT (W8A8 NAX ~5.5 GB/Mac!)
+    let pi = PiH3Adapter::load(&pi_h3_path, &pruned_adaln_path)?;
+    let default_v = MiniMaxH3Scheduler::new(12.0, 2, ScheduleKind::PiFlowEuler);
+    let default_a = MiniMaxH3Scheduler::new(3.0, 2, ScheduleKind::PiFlowEuler);
+    let mut default_ts = Vec::new();
+    for &t in default_v.timesteps.iter().chain(default_a.timesteps.iter()) {
+        if !default_ts.contains(&t) { default_ts.push(t); }
+    }
+    default_ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let (dit, mut cached_mod) = MiniMaxH3DiT::load_with_pi_h3(
+        format!("{model_dir}/transformer"),
+        &pi,
+        &default_ts,
+        mode,
+        &dist,
+        nax_group,
+        use_bf16_nax,
+    )?;
+    let mut cached_steps = 2usize;
+    let mut cached_ts = default_ts;
+
+    // 3. Resident DWD Head (8L TP=4 W8A8 NAX) + TinyVAE (22 MB) + BF16 AudioVAE (on rank 1 when world>1 so it overlaps with rank 0 SR+write!)
+    let dwd_head = pi.build_dwd_head(&dist, Dtype::Bfloat16)?;
+    let tiny_vae = TinyH3VideoDecoder::load(&tiny_vae_path, Dtype::Float16)?;
+    let audio_rank = if dist.world() > 1 { 1 } else { 0 };
+    let avae = if rank == audio_rank {
+        Some(AudioVAEDecoder::load_with_dtype(format!("{model_dir}/audio_vae"), Dtype::Bfloat16)?)
+    } else {
+        None
+    };
+    let audio_sample_rate: u32 = 32000;
+    let mut prev_mux_handle: Option<std::thread::JoinHandle<()>> = None;
+    dist.barrier()?;
+
+    let listener = if rank == 0 {
+        let l = TcpListener::bind(format!("127.0.0.1:{port}"))
+            .map_err(|e| Exception::custom(format!("bind port {port}: {e}")))?;
+        println!(
+            "[h3-daemon] READY in {:.2}s on http://127.0.0.1:{port} (POST /generate or JSON line)",
+            t_boot.elapsed().as_secs_f64()
+        );
+        Some(l)
+    } else {
+        None
+    };
+
+    // Keep last prompt embedding cached so repeated/tweak runs skip TE completely!
+    let mut last_prompt: Option<String> = None;
+    let mut last_text: Option<(Array, Vec<i32>)> = None;
+
+    loop {
+        let mut client_opt = None;
+        let mut is_http = false;
+        let req_json = if rank == 0 {
+            let l = listener.as_ref().unwrap();
+            let (mut stream, _) = l.accept().map_err(|e| Exception::custom(format!("accept: {e}")))?;
+            let Some((body, http)) = read_http_or_json(&mut stream) else {
+                continue;
+            };
+            client_opt = Some(stream);
+            is_http = http;
+            broadcast_json(&dist, Some(&body))?
+        } else {
+            broadcast_json(&dist, None)?
+        };
+
+        let req: GenRequest = match serde_json::from_str(&req_json) {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(mut s) = client_opt {
+                    let body = format!("{{\"ok\":false,\"error\":\"bad json: {e}\"}}\n");
+                    if is_http {
+                        let _ = write!(s, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    } else {
+                        let _ = s.write_all(body.as_bytes());
+                    }
+                }
+                continue;
+            }
+        };
+
+        if req.shutdown {
+            if let Some(h) = prev_mux_handle.take() {
+                let _ = h.join();
+            }
+            if let Some(mut s) = client_opt {
+                let body = "{\"ok\":true,\"shutdown\":true}\n";
+                if is_http {
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                } else {
+                    let _ = s.write_all(body.as_bytes());
+                }
+            }
+            break;
+        }
+
+        let t0 = Instant::now();
+        let width = (req.width / 32).max(2) * 32;
+        let height = (req.height / 32).max(2) * 32;
+        let frames = align_num_frames((req.seconds * 24.0).round() as usize);
+        let clip_s = (frames as f64) / 24.0;
+        let lf = video_latent_num_frames(frames);
+        let lh = height / 16;
+        let lw = width / 16;
+        let la = audio_latent_num_frames(frames);
+
+        // Phase 1: Text Encode (cached if identical prompt)
+        let t_te0 = Instant::now();
+        let (text_embeds, text_tags) = if last_prompt.as_deref() == Some(req.prompt.as_str()) {
+            last_text.as_ref().unwrap().clone()
+        } else {
+            let res = te.encode_prompt(&req.prompt, &dist)?;
+            last_prompt = Some(req.prompt.clone());
+            last_text = Some(res.clone());
+            res
+        };
+        let te_s = t_te0.elapsed().as_secs_f64();
+
+        // Schedule & Modulation Cache (recomputed in <15ms if steps changed!)
+        let v_sched = MiniMaxH3Scheduler::new(12.0, req.steps, ScheduleKind::PiFlowEuler);
+        let a_sched = MiniMaxH3Scheduler::new(3.0, req.steps, ScheduleKind::PiFlowEuler);
+        if req.steps != cached_steps {
+            let mut ts = Vec::new();
+            for &t in v_sched.timesteps.iter().chain(a_sched.timesteps.iter()) {
+                if !ts.contains(&t) { ts.push(t); }
+            }
+            ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            cached_mod = MiniMaxH3DiT::build_pi_h3_modulation_cache(&pi, &ts, dit.cfg.num_layers, dit.cfg.hidden_size)?;
+            cached_ts = ts;
+            cached_steps = req.steps;
+        }
+
+        let layout = PackedSequence::build(&text_tags, lf, lh, lw, la, [1, 2, 2], &[])?;
+        let (cos, sin) = layout.build_rope(16, 10000.0)?;
+        let sol_cfg = req.sol_keep.map(|keep_frac| SolAttnConfig {
+            prefix: layout.video_start as i32,
+            bq: ((lh / 2) * (lw / 2)) as i32,
+            bk: 64,
+            keep_frac,
+            chunk_q: 32,
+        });
+
+        mlx_rs::random::seed(req.seed)?;
+        let v_noise = mlx_rs::random::normal::<f32>(&[1, 24, lf as i32, lh as i32, lw as i32], None, None, None)?;
+        let a_noise = mlx_rs::random::normal::<f32>(&[2, 32, la as i32], None, None, None)?;
+        let mut video_rows = patchify_video_latents(&v_noise, [1, 2, 2])?;
+        let mut audio_rows = a_noise.transpose_axes(&[0, 2, 1])?.reshape(&[-1, 32])?;
+        mlx_rs::transforms::eval([&video_rows, &audio_rows])?;
+
+        // Phase 2: DiT Denoising (0.00s load!)
+        let use_dwd = req.decoder != "tiny";
+        let t_dit0 = Instant::now();
+        let refined_text = dit.encode_text_tokens(&text_embeds)?;
+        let mut final_vid_hidden: Option<Array> = None;
+        let mut final_vt_idx: i32 = 0;
+
+        for s in 0..req.steps {
+            let vt = v_sched.timesteps[s];
+            let at = a_sched.timesteps[s];
+            let vt_idx = cached_ts.iter().position(|&x| x == vt).unwrap() as i32;
+            let at_idx = cached_ts.iter().position(|&x| x == at).unwrap() as i32;
+            let (t_idx, adaln_idx) = layout.build_step_adaln_indices(vt_idx, at_idx, 0);
+            let want_hidden = use_dwd && (s + 1 == req.steps);
+            let step_sol_cfg = sol_cfg.map(|mut c| {
+                if s == 0 {
+                    if let Some(k0) = req.sol_keep_step0 {
+                        c.keep_frac = k0;
+                    }
+                }
+                c
+            });
+            let (v_vel, a_vel, vid_hid) = dit.forward_step_ext(
+                &refined_text,
+                &video_rows,
+                &audio_rows,
+                &layout,
+                &t_idx,
+                &adaln_idx,
+                &cos,
+                &sin,
+                &cached_mod,
+                &dist,
+                step_sol_cfg.as_ref(),
+                want_hidden,
+            )?;
+            if want_hidden {
+                final_vid_hidden = vid_hid;
+                final_vt_idx = vt_idx;
+            }
+            video_rows = v_sched.step_euler(s, &v_vel, &video_rows)?;
+            audio_rows = a_sched.step_euler(s, &a_vel, &audio_rows)?;
+            mlx_rs::transforms::eval([&video_rows, &audio_rows])?;
+        }
+        dist.barrier()?;
+        let dit_s = t_dit0.elapsed().as_secs_f64();
+
+        // Phase 3: Video Decode (DWD 8L or TinyVAE 22MB) + SR + AudioVAE
+        let t_vdec0 = Instant::now();
+        let rgb_f32 = if use_dwd {
+            dwd_head.decode_from_dit_hidden(
+                final_vid_hidden.as_ref().unwrap(),
+                &cached_mod.dwd_scale.as_ref().unwrap().index(final_vt_idx),
+                &cached_mod.dwd_shift.as_ref().unwrap().index(final_vt_idx),
+                lf,
+                lh / 2,
+                lw / 2,
+                frames,
+                &dist,
+            )?
+        } else {
+            let vlat = unpatchify_video_tokens(&video_rows, lf, lh, lw, 24, [1, 2, 2])?;
+            tiny_vae.decode_distributed(&vlat, frames, &dist)?
+        };
+        let vdec_s = t_vdec0.elapsed().as_secs_f64();
+
+        // Phase 4: Overlap rank-1 BF16 AudioVAE decode WITH rank-0 Metal 2x SR + uint8 + RGB disk write!
+        if dist.world() > 1 && rank == 1 {
+            let audio_latents = unpack_audio_tokens(&audio_rows, la)?;
+            let av = avae.as_ref().unwrap();
+            let wav = av.decode(&av.denormalize(&audio_latents)?)?.contiguous()?;
+            let sent = dist.send(&wav, 0)?;
+            sent.eval()?;
+        }
+
+        if rank == 0 {
+            let mut rgb = rgb_f32;
+            let mut out_w = width;
+            let mut out_h = height;
+            let mut sr_s = 0.0;
+            if let (Some(uw), Some(uh)) = (req.upscale_w, req.upscale_h) {
+                let tsr = Instant::now();
+                rgb = upscale_rgb_metal(&rgb, uh as i32, uw as i32)?;
+                rgb.eval()?;
+                sr_s = tsr.elapsed().as_secs_f64();
+                out_w = uw;
+                out_h = uh;
+            }
+
+            let rgb_u8 = rgb
+                .multiply(Array::from_f32(255.0))?
+                .round(None)?
+                .as_dtype(Dtype::Uint8)?
+                .contiguous()?;
+            rgb_u8.eval()?;
+
+            // Wait for any previous async mux before starting next write/mux
+            if let Some(h) = prev_mux_handle.take() {
+                let _ = h.join();
+            }
+
+            std::fs::create_dir_all(&req.out_dir).ok();
+            let wav_path = PathBuf::from(&req.out_dir).join("audio.wav");
+            let rgb_path = PathBuf::from(&req.out_dir).join("video.rgb");
+            let mp4_path = PathBuf::from(&req.out_dir).join("output.mp4");
+
+            // Write RGB to SSD BEFORE waiting on Rank-1 AudioVAE recv so Rank-1's entire BF16 AudioVAE
+            // overlaps with Rank-0's DWD Step 4 + 2x SR + uint8 + 500MB RGB disk write -> avae_s ~ 0.00s!
+            let rgb_written = if !(req.mux_async && req.mux_mp4) {
+                std::fs::write(&rgb_path, rgb_u8.as_slice::<u8>())
+                    .map_err(|e| Exception::custom(format!("write rgb: {e}")))?;
+                true
+            } else {
+                false
+            };
+
+            let ta = Instant::now();
+            let wav = if dist.world() > 1 {
+                let r = dist.recv(&[2, 1, (la * 800) as i32], Dtype::Float32, 1)?;
+                r.eval()?;
+                r
+            } else {
+                let audio_latents = unpack_audio_tokens(&audio_rows, la)?;
+                let av = avae.as_ref().unwrap();
+                av.decode(&av.denormalize(&audio_latents)?)?
+            };
+            let avae_s = ta.elapsed().as_secs_f64();
+
+            let wav_f32 = wav.contiguous()?;
+            wav_f32.eval()?;
+            let wav_samples = wav_f32.as_slice::<f32>().to_vec();
+
+            let mut mux_s = 0.0;
+            let mut out_mp4 = None;
+            if req.mux_async && req.mux_mp4 {
+                let rgb_bytes = rgb_u8.as_slice::<u8>().to_vec();
+                let mp4_str = mp4_path.to_string_lossy().to_string();
+                let mux_bin_c = mux_bin.clone();
+                let sr_hz = audio_sample_rate;
+                prev_mux_handle = Some(std::thread::spawn(move || {
+                    let _ = write_wav_stereo_planar_slice(&wav_path, &wav_samples, sr_hz);
+                    let _ = std::fs::write(&rgb_path, &rgb_bytes);
+                    let _ = Command::new(&mux_bin_c)
+                        .args([
+                            rgb_path.to_str().unwrap(),
+                            wav_path.to_str().unwrap(),
+                            mp4_path.to_str().unwrap(),
+                            &out_w.to_string(),
+                            &out_h.to_string(),
+                            "24",
+                        ])
+                        .status();
+                }));
+                out_mp4 = Some(mp4_str);
+            } else {
+                write_wav_stereo_planar_slice(&wav_path, &wav_samples, audio_sample_rate)?;
+                if !rgb_written {
+                    std::fs::write(&rgb_path, rgb_u8.as_slice::<u8>())
+                        .map_err(|e| Exception::custom(format!("write rgb: {e}")))?;
+                }
+                if req.mux_mp4 {
+                    let tm = Instant::now();
+                    let st = Command::new(&mux_bin)
+                        .args([
+                            rgb_path.to_str().unwrap(),
+                            wav_path.to_str().unwrap(),
+                            mp4_path.to_str().unwrap(),
+                            &out_w.to_string(),
+                            &out_h.to_string(),
+                            "24",
+                        ])
+                        .status();
+                    mux_s = tm.elapsed().as_secs_f64();
+                    if matches!(st, Ok(s) if s.success()) {
+                        out_mp4 = Some(mp4_path.to_string_lossy().to_string());
+                    }
+                }
+            }
+
+            let total_s = t0.elapsed().as_secs_f64();
+            let gen_s = te_s + dit_s + vdec_s + sr_s + avae_s;
+            let resp = GenResponse {
+                ok: true,
+                error: None,
+                mp4_path: out_mp4,
+                work_res: format!("{width}x{height}"),
+                out_res: format!("{out_w}x{out_h}"),
+                frames,
+                clip_s,
+                total_s,
+                effective_fps: (frames as f64) / gen_s,
+                realtime_factor: clip_s / gen_s,
+                te_s,
+                dit_s,
+                vdec_s,
+                sr_s,
+                avae_s,
+                mux_s,
+            };
+            let body = format!("{}\n", serde_json::to_string(&resp).unwrap());
+            println!("[h3-daemon] {body}");
+            if let Some(mut s) = client_opt {
+                if is_http {
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                } else {
+                    let _ = s.write_all(body.as_bytes());
+                }
+            }
+        }
+        unsafe { mlx_sys::mlx_clear_cache() };
+        dist.barrier()?;
+    }
+
+    Ok(())
+}

@@ -1,0 +1,34 @@
+[package]
+name = "minimax-h3-mlx"
+version = "0.1.0"
+edition = "2021"
+description = "Cluster-distributed MiniMax-H3 (Hailuo 3.0) 33B joint video+audio DiT + Qwen3-VL + ViT Video VAE + BigVGAN Audio VAE in OminiX-MLX"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+mlx-rs = { path = "../mlx-rs", features = ["metal", "accelerate"] }
+mlx-sys = { path = "../mlx-rs/mlx-sys" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokenizers = "0.21"
+half = "2"
+
+[[bin]]
+name = "h3-bench-dit"
+path = "src/bin/bench_dit.rs"
+
+[[bin]]
+name = "h3-bench-vae"
+path = "src/bin/bench_vae.rs"
+
+[[bin]]
+name = "h3-generate"
+path = "src/bin/generate.rs"
+
+[[bin]]
+name = "h3-daemon"
+path = "src/bin/daemon.rs"
+
+[[bin]]
+name = "longlive-daemon"
+path = "src/bin/longlive_daemon.rs"
