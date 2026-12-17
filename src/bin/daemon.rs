@@ -36,7 +36,19 @@ use minimax_h3_mlx::{
     upscaler::upscale_rgb_metal,
 };
 
-const CTRL_BUF_LEN: usize = 8192;
+const CTRL_BUF_LEN: usize = 32768;
+const STEP0_CACHE_MAX: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Step0Key {
+    prompt: String,
+    width: usize,
+    height: usize,
+    frames: usize,
+    steps: usize,
+    seed: u64,
+    sol_keep_step0_bits: Option<u32>,
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 struct GenRequest {
@@ -68,6 +80,12 @@ struct GenRequest {
     #[serde(default)]
     mux_async: bool,
     #[serde(default)]
+    preview_only: bool,
+    #[serde(default)]
+    preview_steps: Option<usize>,
+    #[serde(default)]
+    preview_frames: Option<usize>,
+    #[serde(default)]
     shutdown: bool,
 }
 
@@ -86,6 +104,8 @@ struct GenResponse {
     ok: bool,
     error: Option<String>,
     mp4_path: Option<String>,
+    preview_paths: Option<Vec<String>>,
+    resumed_step0: bool,
     work_res: String,
     out_res: String,
     frames: usize,
@@ -99,6 +119,14 @@ struct GenResponse {
     sr_s: f64,
     avae_s: f64,
     mux_s: f64,
+}
+
+fn write_ppm_rgb(path: &std::path::Path, rgb: &[u8], w: usize, h: usize) -> Result<(), Exception> {
+    let mut f = File::create(path).map_err(|e| Exception::custom(format!("create ppm: {e}")))?;
+    let hdr = format!("P6\n{w} {h}\n255\n");
+    f.write_all(hdr.as_bytes()).map_err(|e| Exception::custom(format!("write ppm hdr: {e}")))?;
+    f.write_all(rgb).map_err(|e| Exception::custom(format!("write ppm body: {e}")))?;
+    Ok(())
 }
 
 fn write_wav_stereo_planar_slice(path: &std::path::Path, planar: &[f32], sample_rate: u32) -> Result<(), Exception> {
@@ -259,7 +287,6 @@ fn main() -> Result<(), Exception> {
         nax_group,
         use_bf16_nax,
     )?;
-    let mut cached_steps = 2usize;
     let mut cached_ts = default_ts;
 
     // 3. Resident DWD Head (8L TP=4 W8A8 NAX) + TinyVAE (22 MB) + BF16 AudioVAE (on rank 1 when world>1 so it overlaps with rank 0 SR+write!)
@@ -290,6 +317,8 @@ fn main() -> Result<(), Exception> {
     // Keep last prompt embedding cached so repeated/tweak runs skip TE completely!
     let mut last_prompt: Option<String> = None;
     let mut last_text: Option<(Array, Vec<i32>)> = None;
+    // Deterministic FIFO cache of post-Step-0 Euler states across all ranks so tournament winners resume at Step 1 with zero wasted Step-0 compute!
+    let mut step0_cache: Vec<(Step0Key, Array, Array)> = Vec::new();
 
     loop {
         let mut client_opt = None;
@@ -300,6 +329,24 @@ fn main() -> Result<(), Exception> {
             let Some((body, http)) = read_http_or_json(&mut stream) else {
                 continue;
             };
+            if body.len() + 4 > CTRL_BUF_LEN {
+                let err_body = format!(
+                    "{{\"ok\":false,\"error\":\"request too large ({} bytes > {} limit)\"}}\n",
+                    body.len(),
+                    CTRL_BUF_LEN - 4
+                );
+                if http {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                } else {
+                    let _ = stream.write_all(err_body.as_bytes());
+                }
+                continue;
+            }
             client_opt = Some(stream);
             is_http = http;
             broadcast_json(&dist, Some(&body))?
@@ -355,14 +402,20 @@ fn main() -> Result<(), Exception> {
             let res = te.encode_prompt(&req.prompt, &dist)?;
             last_prompt = Some(req.prompt.clone());
             last_text = Some(res.clone());
+            step0_cache.clear();
             res
         };
         let te_s = t_te0.elapsed().as_secs_f64();
 
-        // Schedule & Modulation Cache (recomputed in <15ms if steps changed!)
+        // Schedule & Modulation Cache (recomputed in <15ms only if any timestep is missing!)
         let v_sched = MiniMaxH3Scheduler::new(12.0, req.steps, ScheduleKind::PiFlowEuler);
         let a_sched = MiniMaxH3Scheduler::new(3.0, req.steps, ScheduleKind::PiFlowEuler);
-        if req.steps != cached_steps {
+        let all_ts_cached = v_sched
+            .timesteps
+            .iter()
+            .chain(a_sched.timesteps.iter())
+            .all(|t| cached_ts.contains(t));
+        if !all_ts_cached {
             let mut ts = Vec::new();
             for &t in v_sched.timesteps.iter().chain(a_sched.timesteps.iter()) {
                 if !ts.contains(&t) { ts.push(t); }
@@ -370,7 +423,6 @@ fn main() -> Result<(), Exception> {
             ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
             cached_mod = MiniMaxH3DiT::build_pi_h3_modulation_cache(&pi, &ts, dit.cfg.num_layers, dit.cfg.hidden_size)?;
             cached_ts = ts;
-            cached_steps = req.steps;
         }
 
         let layout = PackedSequence::build(&text_tags, lf, lh, lw, la, [1, 2, 2], &[])?;
@@ -383,21 +435,57 @@ fn main() -> Result<(), Exception> {
             chunk_q: 32,
         });
 
-        mlx_rs::random::seed(req.seed)?;
-        let v_noise = mlx_rs::random::normal::<f32>(&[1, 24, lf as i32, lh as i32, lw as i32], None, None, None)?;
-        let a_noise = mlx_rs::random::normal::<f32>(&[2, 32, la as i32], None, None, None)?;
-        let mut video_rows = patchify_video_latents(&v_noise, [1, 2, 2])?;
-        let mut audio_rows = a_noise.transpose_axes(&[0, 2, 1])?.reshape(&[-1, 32])?;
-        mlx_rs::transforms::eval([&video_rows, &audio_rows])?;
+        let run_steps = if req.preview_only {
+            req.preview_steps.unwrap_or(1).clamp(1, req.steps)
+        } else {
+            req.steps
+        };
+        let eff_sol0_bits = req.sol_keep_step0.or(req.sol_keep).map(f32::to_bits);
+        let s0_key = Step0Key {
+            prompt: req.prompt.clone(),
+            width,
+            height,
+            frames,
+            steps: req.steps,
+            seed: req.seed,
+            sol_keep_step0_bits: eff_sol0_bits,
+        };
+
+        let mut start_step = 0usize;
+        let mut resumed_step0 = false;
+        let (mut video_rows, mut audio_rows) = if run_steps >= 2 {
+            if let Some(pos) = step0_cache.iter().position(|(k, _, _)| *k == s0_key) {
+                start_step = 1;
+                resumed_step0 = true;
+                (step0_cache[pos].1.clone(), step0_cache[pos].2.clone())
+            } else {
+                mlx_rs::random::seed(req.seed)?;
+                let v_noise = mlx_rs::random::normal::<f32>(&[1, 24, lf as i32, lh as i32, lw as i32], None, None, None)?;
+                let a_noise = mlx_rs::random::normal::<f32>(&[2, 32, la as i32], None, None, None)?;
+                let vr = patchify_video_latents(&v_noise, [1, 2, 2])?;
+                let ar = a_noise.transpose_axes(&[0, 2, 1])?.reshape(&[-1, 32])?;
+                mlx_rs::transforms::eval([&vr, &ar])?;
+                (vr, ar)
+            }
+        } else {
+            mlx_rs::random::seed(req.seed)?;
+            let v_noise = mlx_rs::random::normal::<f32>(&[1, 24, lf as i32, lh as i32, lw as i32], None, None, None)?;
+            let a_noise = mlx_rs::random::normal::<f32>(&[2, 32, la as i32], None, None, None)?;
+            let vr = patchify_video_latents(&v_noise, [1, 2, 2])?;
+            let ar = a_noise.transpose_axes(&[0, 2, 1])?.reshape(&[-1, 32])?;
+            mlx_rs::transforms::eval([&vr, &ar])?;
+            (vr, ar)
+        };
 
         // Phase 2: DiT Denoising (0.00s load!)
-        let use_dwd = req.decoder != "tiny";
+        let use_dwd = req.decoder != "tiny" && run_steps == req.steps;
         let t_dit0 = Instant::now();
         let refined_text = dit.encode_text_tokens(&text_embeds)?;
         let mut final_vid_hidden: Option<Array> = None;
         let mut final_vt_idx: i32 = 0;
+        let mut preview_x0_video: Option<Array> = None;
 
-        for s in 0..req.steps {
+        for s in start_step..run_steps {
             let vt = v_sched.timesteps[s];
             let at = a_sched.timesteps[s];
             let vt_idx = cached_ts.iter().position(|&x| x == vt).unwrap() as i32;
@@ -430,14 +518,34 @@ fn main() -> Result<(), Exception> {
                 final_vid_hidden = vid_hid;
                 final_vt_idx = vt_idx;
             }
+            if req.preview_only && run_steps < req.steps && s + 1 == run_steps {
+                let sigma_from_t = 1.0f32 - vt;
+                let x0 = video_rows
+                    .as_dtype(Dtype::Float32)?
+                    .add(&v_vel.as_dtype(Dtype::Float32)?.multiply(Array::from_f32(sigma_from_t))?)?;
+                x0.eval()?;
+                preview_x0_video = Some(x0);
+            }
             video_rows = v_sched.step_euler(s, &v_vel, &video_rows)?;
             audio_rows = a_sched.step_euler(s, &a_vel, &audio_rows)?;
             mlx_rs::transforms::eval([&video_rows, &audio_rows])?;
+
+            // Cache Step-0 Euler output when running a 1-step preview of a multi-step schedule so winning seed skips Step 0!
+            if req.preview_only && s == 0 && req.steps >= 2 {
+                if let Some(pos) = step0_cache.iter().position(|(k, _, _)| *k == s0_key) {
+                    step0_cache[pos] = (s0_key.clone(), video_rows.clone(), audio_rows.clone());
+                } else {
+                    if step0_cache.len() >= STEP0_CACHE_MAX {
+                        step0_cache.remove(0);
+                    }
+                    step0_cache.push((s0_key.clone(), video_rows.clone(), audio_rows.clone()));
+                }
+            }
         }
         dist.barrier()?;
         let dit_s = t_dit0.elapsed().as_secs_f64();
 
-        // Phase 3: Video Decode (DWD 8L or TinyVAE 22MB) + SR + AudioVAE
+        // Phase 3: Video Decode (DWD 8L or TinyVAE 22MB)
         let t_vdec0 = Instant::now();
         let rgb_f32 = if use_dwd {
             dwd_head.decode_from_dit_hidden(
@@ -451,10 +559,71 @@ fn main() -> Result<(), Exception> {
                 &dist,
             )?
         } else {
-            let vlat = unpatchify_video_tokens(&video_rows, lf, lh, lw, 24, [1, 2, 2])?;
+            let v_src = preview_x0_video.as_ref().unwrap_or(&video_rows);
+            let vlat = unpatchify_video_tokens(v_src, lf, lh, lw, 24, [1, 2, 2])?;
             tiny_vae.decode_distributed(&vlat, frames, &dist)?
         };
         let vdec_s = t_vdec0.elapsed().as_secs_f64();
+
+        if req.preview_only {
+            if rank == 0 {
+                std::fs::create_dir_all(&req.out_dir).ok();
+                let n_pf = req.preview_frames.unwrap_or(4).clamp(1, frames);
+                let indices: Vec<usize> = if n_pf == 1 {
+                    vec![frames / 2]
+                } else {
+                    let (lo, hi) = if frames >= 16 { (6usize, frames - 6) } else { (0usize, frames - 1) };
+                    (0..n_pf).map(|k| lo + k * (hi - lo) / (n_pf - 1)).collect()
+                };
+                let mut paths = Vec::with_capacity(n_pf);
+                for (k, &fi) in indices.iter().enumerate() {
+                    let frame_u8 = rgb_f32
+                        .index(fi as i32)
+                        .multiply(Array::from_f32(255.0))?
+                        .round(None)?
+                        .as_dtype(Dtype::Uint8)?
+                        .contiguous()?;
+                    frame_u8.eval()?;
+                    let p = PathBuf::from(&req.out_dir).join(format!("preview_{k}_f{fi:03}.ppm"));
+                    write_ppm_rgb(&p, frame_u8.as_slice::<u8>(), width, height)?;
+                    paths.push(p.to_string_lossy().to_string());
+                }
+                let total_s = t0.elapsed().as_secs_f64();
+                let gen_s = te_s + dit_s + vdec_s;
+                let resp = GenResponse {
+                    ok: true,
+                    error: None,
+                    mp4_path: None,
+                    preview_paths: Some(paths),
+                    resumed_step0,
+                    work_res: format!("{width}x{height}"),
+                    out_res: format!("{width}x{height}"),
+                    frames,
+                    clip_s,
+                    total_s,
+                    effective_fps: (frames as f64) / gen_s.max(1e-6),
+                    realtime_factor: clip_s / gen_s.max(1e-6),
+                    te_s,
+                    dit_s,
+                    vdec_s,
+                    sr_s: 0.0,
+                    avae_s: 0.0,
+                    mux_s: 0.0,
+                };
+                let body = format!("{}\n", serde_json::to_string(&resp).unwrap());
+                println!("[h3-daemon] [preview] {body}");
+                if let Some(mut s) = client_opt {
+                    if is_http {
+                        let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    } else {
+                        let _ = s.write_all(body.as_bytes());
+                    }
+                }
+            }
+            unsafe { mlx_sys::mlx_clear_cache() };
+            dist.barrier()?;
+            continue;
+        }
 
         // Phase 4: Overlap rank-1 BF16 AudioVAE decode WITH rank-0 Metal 2x SR + uint8 + RGB disk write!
         if dist.world() > 1 && rank == 1 {
@@ -575,6 +744,8 @@ fn main() -> Result<(), Exception> {
                 ok: true,
                 error: None,
                 mp4_path: out_mp4,
+                preview_paths: None,
+                resumed_step0,
                 work_res: format!("{width}x{height}"),
                 out_res: format!("{out_w}x{out_h}"),
                 frames,
