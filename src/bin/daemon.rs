@@ -48,6 +48,7 @@ struct Step0Key {
     steps: usize,
     seed: u64,
     sol_keep_step0_bits: Option<u32>,
+    sol_anchor: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -71,6 +72,8 @@ struct GenRequest {
     sol_keep: Option<f32>,
     #[serde(default)]
     sol_keep_step0: Option<f32>,
+    #[serde(default = "d_sol_anchor")]
+    sol_anchor: bool,
     #[serde(default = "d_decoder")]
     decoder: String, // "dwd" | "tiny"
     #[serde(default = "d_out_dir")]
@@ -95,6 +98,7 @@ fn d_height() -> usize { 448 }
 fn d_steps() -> usize { 2 }
 fn d_seed() -> u64 { 42 }
 fn d_sol_keep() -> Option<f32> { Some(0.20) }
+fn d_sol_anchor() -> bool { true }
 fn d_decoder() -> String { "dwd".to_string() }
 fn d_out_dir() -> String { "/Users/Shared/h3-agy/out/daemon_last".to_string() }
 fn d_mux() -> bool { true }
@@ -433,6 +437,7 @@ fn main() -> Result<(), Exception> {
             bk: 64,
             keep_frac,
             chunk_q: 32,
+            temporal_anchor: req.sol_anchor,
         });
 
         let run_steps = if req.preview_only {
@@ -449,6 +454,7 @@ fn main() -> Result<(), Exception> {
             steps: req.steps,
             seed: req.seed,
             sol_keep_step0_bits: eff_sol0_bits,
+            sol_anchor: req.sol_anchor,
         };
 
         let mut start_step = 0usize;

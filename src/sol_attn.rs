@@ -36,6 +36,9 @@ pub struct SolAttnConfig {
     pub keep_frac: f32,
     /// Number of query tiles dispatched per batched SDPA chunk (bounds peak scratch RAM).
     pub chunk_q: i32,
+    /// Pin prefix sinks, self frame, 5-latent (17-frame) chunk-seam bridges, Frame-0 global scene
+    /// anchor, and +/-1 temporal neighbors into top-k to eliminate background & mod-17 seam flicker.
+    pub temporal_anchor: bool,
 }
 
 const SOL_KV_MEANS_SRC: &str = r#"
@@ -201,9 +204,9 @@ pub fn sol_attention(
         .max(sink_blocks + 8)
         .min(nb_k);
 
-    // If sequence is short or sparsity doesn't save meaningful compute, run exact dense SDPA.
+    // If sequence is short or sparsity doesn't save meaningful compute, run exact dense attention (NAX Sage2 or MLX SDPA).
     if d != 128 || k_top >= nb_k - 2 || s - prefix <= cfg.bq {
-        return scaled_dot_product_attention(q, k, v, scale, None);
+        return crate::nax_sage::sage2_attention(q, k, v, scale, None);
     }
 
     let dtype = q.dtype();
@@ -238,7 +241,7 @@ pub fn sol_attention(
     let mut parts: Vec<Array> = Vec::with_capacity(2);
     if prefix > 0 {
         let q_pre = q.index((.., .., ..prefix, ..));
-        let o_pre = scaled_dot_product_attention(q_pre, k, v, scale, None)?;
+        let o_pre = crate::nax_sage::sage2_attention(&q_pre, k, v, scale, None)?;
         parts.push(o_pre);
     }
 
@@ -280,13 +283,63 @@ pub fn sol_attention(
         .as_dtype(Dtype::Float32)?
         .multiply(Array::from_f32(scale))?;
 
-    // Force all prefix sink blocks into top-k
-    let sink_boost = blk_idx
-        .lt(&Array::from_f32(sink_blocks as f32))?
-        .as_dtype(Dtype::Float32)?
-        .multiply(Array::from_f32(1e4f32))?
-        .reshape(&[1, 1, nb_k])?;
-    let neg_scores = scores.add(&sink_boost)?.negative()?;
+    // Build routing boost matrix [1, nb_q, nb_k]:
+    //   - Always force prefix sink blocks (text + audio) into top-k
+    //   - When temporal_anchor=true, also force a tiered temporal ladder:
+    //       +4e4 prefix sinks -> +3e4 self frame -> +2.5e4 5-latent (17f) chunk-seam bridge
+    //       -> +2e4 Frame-0 global scene anchor -> +1.5e4 +/-1 temporal neighbors
+    let boost = if cfg.temporal_anchor {
+        let nb_q_u = nb_q as usize;
+        let nb_k_u = nb_k as usize;
+        let pre_u = prefix as usize;
+        let bq_u = bq as usize;
+        let bk_u = bk as usize;
+        let sink_u = sink_blocks as usize;
+        let mut bm = vec![0.0f32; nb_q_u * nb_k_u];
+        // Precompute latent frame interval [tk_lo, tk_hi] touched by each KV block
+        let mut blk_frames: Vec<(usize, usize)> = Vec::with_capacity(nb_k_u);
+        for bi in 0..nb_k_u {
+            if bi < sink_u {
+                blk_frames.push((usize::MAX, usize::MAX));
+            } else {
+                let tok_lo = bi * bk_u;
+                let tok_hi = ((bi + 1) * bk_u).min(s as usize).saturating_sub(1);
+                let f_lo = tok_lo.saturating_sub(pre_u) / bq_u;
+                let f_hi = tok_hi.saturating_sub(pre_u) / bq_u;
+                blk_frames.push((f_lo, f_hi));
+            }
+        }
+        for qi in 0..nb_q_u {
+            let row_off = qi * nb_k_u;
+            let seam_prev = (qi % 5 == 0) && qi > 0;
+            let seam_next = (qi % 5 == 4) && (qi + 1 < nb_q_u);
+            for bi in 0..nb_k_u {
+                if bi < sink_u {
+                    bm[row_off + bi] = 4e4f32;
+                    continue;
+                }
+                let (f_lo, f_hi) = blk_frames[bi];
+                let touches = |f: usize| f >= f_lo && f <= f_hi;
+                if touches(qi) {
+                    bm[row_off + bi] = 3e4f32;
+                } else if (seam_prev && touches(qi - 1)) || (seam_next && touches(qi + 1)) {
+                    bm[row_off + bi] = 2.5e4f32;
+                } else if touches(0) {
+                    bm[row_off + bi] = 2e4f32;
+                } else if (qi > 0 && touches(qi - 1)) || (qi + 1 < nb_q_u && touches(qi + 1)) {
+                    bm[row_off + bi] = 1.5e4f32;
+                }
+            }
+        }
+        Array::from_slice(&bm, &[1, nb_q, nb_k])
+    } else {
+        blk_idx
+            .lt(&Array::from_f32(sink_blocks as f32))?
+            .as_dtype(Dtype::Float32)?
+            .multiply(Array::from_f32(1e4f32))?
+            .reshape(&[1, 1, nb_k])?
+    };
+    let neg_scores = scores.add(&boost)?.negative()?;
     let part = argpartition_axis(&neg_scores, k_top - 1, -1)?;
     let top_idx = part.index((.., .., ..k_top)).as_dtype(Dtype::Uint32)?; // [H, nb_q, k_top]
     let omit_idx = part.index((.., .., k_top..)).as_dtype(Dtype::Uint32)?; // [H, nb_q, n_omit]
@@ -323,13 +376,17 @@ pub fn sol_attention(
                 bools: &[],
             },
         )?;
-        let oc = scaled_dot_product_attention(
-            &qc,
-            &gathered[0],
-            &gathered[1],
-            scale,
-            ScaledDotProductAttentionMask::Array(&gathered[2]),
-        )?;
+        let oc = if crate::nax_sage::sage_sol_enabled() {
+            crate::nax_sage::sage2_attention(&qc, &gathered[0], &gathered[1], scale, Some(&gathered[2]))?
+        } else {
+            scaled_dot_product_attention(
+                &qc,
+                &gathered[0],
+                &gathered[1],
+                scale,
+                ScaledDotProductAttentionMask::Array(&gathered[2]),
+            )?
+        };
         out_chunks.push(oc.reshape(&[h, c, bq, d])?);
         c0 = c1;
     }

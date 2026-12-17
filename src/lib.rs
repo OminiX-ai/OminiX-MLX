@@ -5,6 +5,7 @@ pub mod fastk;
 pub mod kernels;
 pub mod longlive;
 pub mod lora;
+pub mod nax_sage;
 pub mod nax_w8a8;
 pub mod packing;
 pub mod pi_h3;

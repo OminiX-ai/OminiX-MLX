@@ -52,7 +52,7 @@ fn run_attn(
     if let Some(cfg) = sol_cfg {
         sol_attention(q, k, v, scale, cfg)
     } else {
-        scaled_dot_product_attention(q, k, v, scale, None)
+        crate::nax_sage::sage2_attention(q, k, v, scale, None)
     }
 }
 

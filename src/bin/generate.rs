@@ -213,6 +213,7 @@ fn main() -> Result<(), Exception> {
         bk: 64,
         keep_frac,
         chunk_q: 10,
+        temporal_anchor: true,
     });
 
     // =========================================================================

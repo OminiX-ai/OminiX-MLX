@@ -1114,7 +1114,7 @@ impl CausalWanBlock {
         }
 
         let attn_scale = (WAN_HEAD_DIM as f32).powf(-0.5);
-        let sa_sdpa = scaled_dot_product_attention(&q_r, &k_eff, &v_eff, attn_scale, None)?;
+        let sa_sdpa = crate::nax_sage::sage2_attention(&q_r, &k_eff, &v_eff, attn_scale, None)?;
 
         // 4. Local Cross-Attention (ZERO comm! Cached prompt K, V! Fully fused Q8 fast path!)
         if kv.cross_k.is_none() {
