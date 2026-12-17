@@ -55,6 +55,8 @@ struct StreamRequest {
     #[serde(default = "d_local_win")]
     local_window_frames: usize,
     #[serde(default)]
+    past_keep: Option<f32>,
+    #[serde(default)]
     shutdown: bool,
 }
 
@@ -342,13 +344,14 @@ fn main() -> Result<(), Exception> {
                 sink_frames,
                 local_window_frames,
                 req.seed,
+                req.past_keep,
                 &dist,
                 |_c, clean| {
                     let mut rgb = tae.as_ref().unwrap().decode_chunk(clean, &mut tae_state)?;
                     if out_w != width || out_h != height {
                         rgb = upscale_rgb_metal(&rgb, out_h as i32, out_w as i32)?;
-                        rgb.eval()?;
                     }
+                    mlx_rs::transforms::async_eval([&rgb])?;
                     total_frames += rgb.shape()[0] as usize;
                     all_rgb_chunks.push(rgb);
                     Ok(())

@@ -182,8 +182,101 @@ fn sol_gather_kernel() -> Result<&'static MetalKernel, Exception> {
     Ok(K.get().unwrap())
 }
 
+/// Compute BF16 block-averaged Q centroids `[H, nb_q, 128]` for coarse routing (`Sol-Attn` / `Sol-Sage2`).
+pub fn compute_q_means(
+    q_all_h: &Array,
+    s: i32,
+    prefix: i32,
+    nb_q: i32,
+    bq: i32,
+    h: i32,
+) -> Result<Array, Exception> {
+    let q_params = Array::from_slice(&[s as u32, prefix as u32, nb_q as u32, bq as u32], &[4]);
+    Ok(sol_q_means_kernel()?
+        .apply(
+            &[q_all_h, &q_params],
+            &Launch {
+                outputs: &[(&[h, nb_q, 128], q_all_h.dtype())],
+                grid: [128, nb_q, h],
+                threadgroup: [128, 1, 1],
+                ints: &[],
+                dtypes: &[],
+                bools: &[],
+            },
+        )?
+        .into_iter()
+        .next()
+        .unwrap())
+}
+
+/// Build Temporal-Anchored Sol-Attn routing boost matrix `[1, nb_q, nb_k]`:
+///   +4e4 prefix sinks -> +3e4 self frame -> +2.5e4 5-latent (17f) seam bridge -> +2e4 Frame-0 -> +1.5e4 +/-1 neighbors.
+pub fn build_sol_boost(
+    s: i32,
+    prefix: i32,
+    nb_q: i32,
+    nb_k: i32,
+    bq: i32,
+    bk: i32,
+    sink_blocks: i32,
+    temporal_anchor: bool,
+) -> Result<Array, Exception> {
+    if temporal_anchor {
+        let nb_q_u = nb_q as usize;
+        let nb_k_u = nb_k as usize;
+        let pre_u = prefix as usize;
+        let bq_u = bq as usize;
+        let bk_u = bk as usize;
+        let sink_u = sink_blocks as usize;
+        let mut bm = vec![0.0f32; nb_q_u * nb_k_u];
+        let mut blk_frames: Vec<(usize, usize)> = Vec::with_capacity(nb_k_u);
+        for bi in 0..nb_k_u {
+            if bi < sink_u {
+                blk_frames.push((usize::MAX, usize::MAX));
+            } else {
+                let tok_lo = bi * bk_u;
+                let tok_hi = ((bi + 1) * bk_u).min(s as usize).saturating_sub(1);
+                let f_lo = tok_lo.saturating_sub(pre_u) / bq_u;
+                let f_hi = tok_hi.saturating_sub(pre_u) / bq_u;
+                blk_frames.push((f_lo, f_hi));
+            }
+        }
+        for qi in 0..nb_q_u {
+            let row_off = qi * nb_k_u;
+            let seam_prev = (qi % 5 == 0) && qi > 0;
+            let seam_next = (qi % 5 == 4) && (qi + 1 < nb_q_u);
+            for bi in 0..nb_k_u {
+                if bi < sink_u {
+                    bm[row_off + bi] = 4e4f32;
+                    continue;
+                }
+                let (f_lo, f_hi) = blk_frames[bi];
+                let touches = |f: usize| f >= f_lo && f <= f_hi;
+                if touches(qi) {
+                    bm[row_off + bi] = 3e4f32;
+                } else if (seam_prev && touches(qi - 1)) || (seam_next && touches(qi + 1)) {
+                    bm[row_off + bi] = 2.5e4f32;
+                } else if touches(0) {
+                    bm[row_off + bi] = 2e4f32;
+                } else if (qi > 0 && touches(qi - 1)) || (qi + 1 < nb_q_u && touches(qi + 1)) {
+                    bm[row_off + bi] = 1.5e4f32;
+                }
+            }
+        }
+        Ok(Array::from_slice(&bm, &[1, nb_q, nb_k]))
+    } else {
+        let blk_idx = arange::<i32, f32>(0, nb_k, 1)?;
+        blk_idx
+            .lt(&Array::from_f32(sink_blocks as f32))?
+            .as_dtype(Dtype::Float32)?
+            .multiply(Array::from_f32(1e4f32))?
+            .reshape(&[1, 1, nb_k])
+    }
+}
+
 /// Sol-Attn over `q, k, v` in EITHER `[1, H, S, 128]` OR `[H, 1, S, 128]` (BF16).
-/// Falls back cleanly to dense SDPA if `S` is small.
+/// Uses zero-gather direct Block-Sparse NAX `Sol-Sage2` by default (`OMINIX_SOL_SAGE2=1`),
+/// or falls back cleanly to dense Sage2 / BF16 `sol_gather_kv` when disabled.
 pub fn sol_attention(
     q: &Array,
     k: &Array,
@@ -191,6 +284,9 @@ pub fn sol_attention(
     scale: f32,
     cfg: &SolAttnConfig,
 ) -> Result<Array, Exception> {
+    if crate::nax_sage::sol_sage2_enabled() && crate::nax_sage::sage_attn_enabled() && q.dtype() == Dtype::Bfloat16 {
+        return crate::nax_sage::sol_sage2_attention(q, k, v, scale, cfg);
+    }
     let sh = q.shape();
     let h_in_axis0 = sh[0] > 1 && sh[1] == 1;
     let h = if h_in_axis0 { sh[0] } else { sh[1] };

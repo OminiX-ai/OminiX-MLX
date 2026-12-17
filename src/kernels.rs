@@ -129,6 +129,76 @@ const RMSNORM_ADALN_Q8_SRC: &str = r#"
     }
 "#;
 
+// Packed-scale variant (`[M, DIM + 16]` int8, BF16 scale stored at byte offset `DIM`) for 1-call RDMA!
+const RMSNORM_ADALN_Q8_PACKED_SRC: &str = r#"
+    uint row = threadgroup_position_in_grid.y;
+    uint tid = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+    uint sg_id = simdgroup_index_in_threadgroup;
+    constexpr uint THREADS = 256;
+    constexpr uint NUM_SG = 8;
+
+    float eps = as_type<float>(EPS_BITS);
+    uint dim4 = uint(DIM) / 4;
+    uint stride4 = dim4 + 4; // +16 bytes (16-byte aligned!)
+    ulong in_base4 = ulong(row) * ulong(dim4);
+    ulong out_base4 = ulong(row) * ulong(stride4);
+    int mod_row = adaln_idx[row];
+    ulong mod_base4 = ulong(mod_row) * ulong(dim4);
+
+    const device bfloat4* x4 = (const device bfloat4*)x;
+    const device bfloat4* nw4 = (const device bfloat4*)norm_w;
+    const device bfloat4* sh4 = (const device bfloat4*)shift;
+    const device bfloat4* sc4 = (const device bfloat4*)scale;
+    device char4* q4 = (device char4*)q_out;
+
+    float4 xv[8];
+    float local_sq = 0.0f;
+    uint k = 0;
+    for (uint i = tid; i < dim4; i += THREADS) {
+        float4 v = float4(x4[in_base4 + i]);
+        xv[k++] = v;
+        local_sq += dot(v, v);
+    }
+
+    float sg_sq = simd_sum(local_sq);
+    threadgroup float shared_v[NUM_SG];
+    if (lane == 0) shared_v[sg_id] = sg_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total_sq = shared_v[0] + shared_v[1] + shared_v[2] + shared_v[3]
+                   + shared_v[4] + shared_v[5] + shared_v[6] + shared_v[7];
+    float inv_rms = rsqrt(total_sq / float(DIM) + eps);
+
+    float local_max = 0.0f;
+    k = 0;
+    for (uint i = tid; i < dim4; i += THREADS) {
+        float4 normed = xv[k] * inv_rms * float4(nw4[i]);
+        float4 mv = normed * (1.0f + float4(sc4[mod_base4 + i])) + float4(sh4[mod_base4 + i]);
+        xv[k++] = mv;
+        float4 av = abs(mv);
+        local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
+    }
+    float sg_max = simd_max(local_max);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) shared_v[sg_id] = sg_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float rmax = max(max(max(shared_v[0], shared_v[1]), max(shared_v[2], shared_v[3])),
+                     max(max(shared_v[4], shared_v[5]), max(shared_v[6], shared_v[7])));
+    bfloat sc_bf = bfloat(max(rmax / 127.0f, 1e-8f));
+    float inv_sc = 1.0f / float(sc_bf);
+    if (tid == 0) {
+        *(device bfloat*)(q_out + ulong(row) * ulong(DIM + 16) + ulong(DIM)) = sc_bf;
+    }
+
+    k = 0;
+    for (uint i = tid; i < dim4; i += THREADS) {
+        float4 qv = clamp(rint(xv[k++] * inv_sc), -127.0f, 127.0f);
+        q4[out_base4 + i] = char4(int4(qv));
+    }
+"#;
+
 // ============================================================================
 // 2. Fused Gate-Residual + RMSNorm + indexed AdaLN modulate (BF16)
 // ============================================================================
@@ -257,6 +327,82 @@ const GATE_RES_RMSNORM_ADALN_Q8_SRC: &str = r#"
     for (uint i = tid; i < dim4; i += THREADS) {
         float4 qv = clamp(rint(vals[k++] * inv_sc), -127.0f, 127.0f);
         q4[base4 + i] = char4(int4(qv));
+    }
+"#;
+
+// Packed-scale variant of Gate-Residual + RMSNorm + AdaLN + INT8 (`[M, DIM + 16]` int8) for 1-call RDMA!
+const GATE_RES_RMSNORM_ADALN_Q8_PACKED_SRC: &str = r#"
+    uint row = threadgroup_position_in_grid.y;
+    uint tid = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+    uint sg_id = simdgroup_index_in_threadgroup;
+    constexpr uint THREADS = 256;
+    constexpr uint NUM_SG = 8;
+
+    float eps = as_type<float>(EPS_BITS);
+    uint dim4 = uint(DIM) / 4;
+    uint stride4 = dim4 + 4;
+    ulong base4 = ulong(row) * ulong(dim4);
+    ulong out_base4 = ulong(row) * ulong(stride4);
+    int mod_row = adaln_idx[row];
+    ulong mod_base4 = ulong(mod_row) * ulong(dim4);
+
+    const device bfloat4* x4 = (const device bfloat4*)x;
+    const device bfloat4* d4 = (const device bfloat4*)delta;
+    const device bfloat4* g4 = (const device bfloat4*)gate;
+    const device bfloat4* nw4 = (const device bfloat4*)norm_w;
+    const device bfloat4* sh4 = (const device bfloat4*)shift;
+    const device bfloat4* sc4 = (const device bfloat4*)scale;
+    device bfloat4* xnew4 = (device bfloat4*)x_new;
+    device char4* q4 = (device char4*)q_out;
+
+    float4 vals[8];
+    float local_sq = 0.0f;
+    uint k = 0;
+    for (uint i = tid; i < dim4; i += THREADS) {
+        float4 xv = float4(x4[base4 + i]) + float4(g4[mod_base4 + i]) * float4(d4[base4 + i]);
+        bfloat4 xv_t = bfloat4(xv);
+        xnew4[base4 + i] = xv_t;
+        float4 xvf = float4(xv_t);
+        vals[k++] = xvf;
+        local_sq += dot(xvf, xvf);
+    }
+
+    float sg_sq = simd_sum(local_sq);
+    threadgroup float shared_v[NUM_SG];
+    if (lane == 0) shared_v[sg_id] = sg_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total_sq = shared_v[0] + shared_v[1] + shared_v[2] + shared_v[3]
+                   + shared_v[4] + shared_v[5] + shared_v[6] + shared_v[7];
+    float inv_rms = rsqrt(total_sq / float(DIM) + eps);
+
+    float local_max = 0.0f;
+    k = 0;
+    for (uint i = tid; i < dim4; i += THREADS) {
+        float4 normed = vals[k] * inv_rms * float4(nw4[i]);
+        float4 mv = normed * (1.0f + float4(sc4[mod_base4 + i])) + float4(sh4[mod_base4 + i]);
+        vals[k++] = mv;
+        float4 av = abs(mv);
+        local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
+    }
+    float sg_max = simd_max(local_max);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) shared_v[sg_id] = sg_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float rmax = max(max(max(shared_v[0], shared_v[1]), max(shared_v[2], shared_v[3])),
+                     max(max(shared_v[4], shared_v[5]), max(shared_v[6], shared_v[7])));
+    bfloat sc_bf = bfloat(max(rmax / 127.0f, 1e-8f));
+    float inv_sc = 1.0f / float(sc_bf);
+    if (tid == 0) {
+        *(device bfloat*)(q_out + ulong(row) * ulong(DIM + 16) + ulong(DIM)) = sc_bf;
+    }
+
+    k = 0;
+    for (uint i = tid; i < dim4; i += THREADS) {
+        float4 qv = clamp(rint(vals[k++] * inv_sc), -127.0f, 127.0f);
+        q4[out_base4 + i] = char4(int4(qv));
     }
 "#;
 
@@ -787,6 +933,83 @@ pub fn fused_rmsnorm_adaln_modulate_q8(
     let s = outs.pop().unwrap();
     let q = outs.pop().unwrap();
     Ok((q, s))
+}
+
+pub fn fused_rmsnorm_adaln_modulate_q8_packed(
+    x: &Array,
+    norm_w: &Array,
+    shift: &Array,
+    scale: &Array,
+    adaln_idx: &Array,
+    eps: f32,
+) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "h3_rmsnorm_adaln_q8_packed",
+            &["x", "norm_w", "shift", "scale", "adaln_idx"],
+            &["q_out"],
+            RMSNORM_ADALN_Q8_PACKED_SRC,
+            "",
+        )
+        .expect("create h3_rmsnorm_adaln_q8_packed")
+    });
+    let sh = x.shape();
+    let [rows, dim] = [sh[0], sh[1]];
+    let q_sh = [rows, dim + 16];
+    let outs = k.apply(
+        &[x, norm_w, shift, scale, adaln_idx],
+        &Launch {
+            outputs: &[(&q_sh, Dtype::Int8)],
+            grid: [256, rows, 1],
+            threadgroup: [256, 1, 1],
+            ints: &[("DIM", dim), ("EPS_BITS", eps.to_bits() as i32)],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
+}
+
+pub fn fused_gate_residual_rmsnorm_modulate_q8_packed(
+    x: &Array,
+    delta: &Array,
+    gate: &Array,
+    norm_w: &Array,
+    shift: &Array,
+    scale: &Array,
+    adaln_idx: &Array,
+    eps: f32,
+) -> Result<(Array, Array), Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "h3_gate_res_rmsnorm_adaln_q8_packed",
+            &["x", "delta", "gate", "norm_w", "shift", "scale", "adaln_idx"],
+            &["x_new", "q_out"],
+            GATE_RES_RMSNORM_ADALN_Q8_PACKED_SRC,
+            "",
+        )
+        .expect("create h3_gate_res_rmsnorm_adaln_q8_packed")
+    });
+    let sh = x.shape();
+    let [rows, dim] = [sh[0], sh[1]];
+    let x_sh = [rows, dim];
+    let q_sh = [rows, dim + 16];
+    let mut outs = k.apply(
+        &[x, delta, gate, norm_w, shift, scale, adaln_idx],
+        &Launch {
+            outputs: &[(&x_sh, Dtype::Bfloat16), (&q_sh, Dtype::Int8)],
+            grid: [256, rows, 1],
+            threadgroup: [256, 1, 1],
+            ints: &[("DIM", dim), ("EPS_BITS", eps.to_bits() as i32)],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let q = outs.pop().unwrap();
+    let x_new = outs.pop().unwrap();
+    Ok((x_new, q))
 }
 
 pub fn fused_gate_residual_rmsnorm_modulate(

@@ -630,6 +630,277 @@ const WAN_RES_LN_ADALN_Q8_SRC: &str = r#"
     }
 "#;
 
+// Fused FFN Gate-Residual (`x2 + ff_out * e5`) + NEXT Block LayerNorm(no affine) + AdaLN(ne1, ne0) + INT8 quantize + zero-pad!
+// Eliminates 5 launches & 2 full BF16 tensor passes between every pair of consecutive blocks!
+const WAN_FFN_GATE_RES_NEXT_LN_Q8_SRC: &str = r#"
+    uint row   = threadgroup_position_in_grid.y;
+    uint tid   = thread_position_in_threadgroup.x;
+    uint lane  = thread_index_in_simdgroup;
+    uint sg_id = simdgroup_index_in_threadgroup;
+    uint M     = params[0];
+    constexpr uint K4 = 384;
+    device char4* q4 = (device char4*)q_out;
+    ulong base4 = ulong(row) * ulong(K4);
+
+    if (row >= M) {
+        if (tid == 0) s_out[row] = bfloat(1e-8f);
+        q4[base4 + tid] = char4(0);
+        if (tid + 256 < K4) q4[base4 + tid + 256] = char4(0);
+        return;
+    }
+
+    const device bfloat4* x4   = (const device bfloat4*)x2;
+    const device bfloat4* f4   = (const device bfloat4*)ff_out;
+    const device bfloat4* e54  = (const device bfloat4*)e5;
+    const device bfloat4* ne04 = (const device bfloat4*)ne0;
+    const device bfloat4* ne14 = (const device bfloat4*)ne1;
+    device bfloat4* xo4 = (device bfloat4*)x_next;
+
+    float4 v0 = float4(x4[base4 + tid]) + float4(f4[base4 + tid]) * float4(e54[tid]);
+    xo4[base4 + tid] = bfloat4(v0);
+    v0 = float4(bfloat4(v0));
+
+    float4 v1 = float4(0.0f);
+    if (tid + 256 < K4) {
+        v1 = float4(x4[base4 + tid + 256]) + float4(f4[base4 + tid + 256]) * float4(e54[tid + 256]);
+        xo4[base4 + tid + 256] = bfloat4(v1);
+        v1 = float4(bfloat4(v1));
+    }
+
+    float ls = (v0.x + v0.y + v0.z + v0.w) + ((tid + 256 < K4) ? (v1.x + v1.y + v1.z + v1.w) : 0.0f);
+    float lq = dot(v0, v0) + ((tid + 256 < K4) ? dot(v1, v1) : 0.0f);
+    float ss = simd_sum(ls);
+    float sq = simd_sum(lq);
+    threadgroup float sh_s[8];
+    threadgroup float sh_q[8];
+    if (lane == 0) { sh_s[sg_id] = ss; sh_q[sg_id] = sq; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tot_s = (sh_s[0]+sh_s[1]+sh_s[2]+sh_s[3]) + (sh_s[4]+sh_s[5]+sh_s[6]+sh_s[7]);
+    float tot_q = (sh_q[0]+sh_q[1]+sh_q[2]+sh_q[3]) + (sh_q[4]+sh_q[5]+sh_q[6]+sh_q[7]);
+    float mean = tot_s * (1.0f / 1536.0f);
+    float var = max(tot_q * (1.0f / 1536.0f) - mean * mean, 0.0f);
+    float inv_std = rsqrt(var + 1e-6f);
+
+    float4 y0 = ((v0 - mean) * inv_std) * float4(ne14[tid]) + float4(ne04[tid]);
+    float4 a0 = abs(y0);
+    float lmax = max(max(a0.x, a0.y), max(a0.z, a0.w));
+    float4 y1 = float4(0.0f);
+    if (tid + 256 < K4) {
+        y1 = ((v1 - mean) * inv_std) * float4(ne14[tid + 256]) + float4(ne04[tid + 256]);
+        float4 a1 = abs(y1);
+        lmax = max(lmax, max(max(a1.x, a1.y), max(a1.z, a1.w)));
+    }
+    float sg_m = simd_max(lmax);
+    if (lane == 0) sh_s[sg_id] = sg_m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rmax = max(max(max(sh_s[0], sh_s[1]), max(sh_s[2], sh_s[3])),
+                     max(max(sh_s[4], sh_s[5]), max(sh_s[6], sh_s[7])));
+    bfloat sc_bf = bfloat(max(rmax / 127.0f, 1e-8f));
+    float inv_sc = 1.0f / float(sc_bf);
+    if (tid == 0) s_out[row] = sc_bf;
+
+    q4[base4 + tid] = char4(int4(clamp(rint(y0 * inv_sc), -127.0f, 127.0f)));
+    if (tid + 256 < K4) {
+        q4[base4 + tid + 256] = char4(int4(clamp(rint(y1 * inv_sc), -127.0f, 127.0f)));
+    }
+"#;
+
+// Fused FFN Gate-Residual ONLY (`x2 + ff_out * e5`, 1 launch instead of slice+mul+add+cast!).
+const WAN_FFN_GATE_RES_SRC: &str = r#"
+    uint row = threadgroup_position_in_grid.y;
+    uint tid = thread_position_in_threadgroup.x;
+    uint M   = params[0];
+    if (row >= M) return;
+    constexpr uint K4 = 384;
+    ulong base4 = ulong(row) * ulong(K4);
+    const device bfloat4* x4  = (const device bfloat4*)x2;
+    const device bfloat4* f4  = (const device bfloat4*)ff_out;
+    const device bfloat4* e54 = (const device bfloat4*)e5;
+    device bfloat4* xo4 = (device bfloat4*)x_out;
+    xo4[base4 + tid] = bfloat4(float4(x4[base4 + tid]) + float4(f4[base4 + tid]) * float4(e54[tid]));
+    if (tid + 256 < K4) {
+        xo4[base4 + tid + 256] = bfloat4(float4(x4[base4 + tid + 256]) + float4(f4[base4 + tid + 256]) * float4(e54[tid + 256]));
+    }
+"#;
+
+// Pack `[S, 1536] bf16` -> `[S, 1540] int8` (last 4 bytes hold f32/bf16 row scale -> HALF-BANDWIDTH 1-call RDMA!).
+const WAN_PACK_ACT_I8_SRC: &str = r#"
+    uint row   = threadgroup_position_in_grid.y;
+    uint tid   = thread_position_in_threadgroup.x;
+    uint lane  = thread_index_in_simdgroup;
+    uint sg_id = simdgroup_index_in_threadgroup;
+    constexpr uint K4 = 384;
+    constexpr uint P4 = 385; // 1540 / 4
+    const device bfloat4* x4 = (const device bfloat4*)x;
+    device char4* p4 = (device char4*)packed;
+    ulong in_base4  = ulong(row) * ulong(K4);
+    ulong out_base4 = ulong(row) * ulong(P4);
+
+    float4 v0 = float4(x4[in_base4 + tid]);
+    float4 a0 = abs(v0);
+    float lmax = max(max(a0.x, a0.y), max(a0.z, a0.w));
+    float4 v1 = float4(0.0f);
+    if (tid + 256 < K4) {
+        v1 = float4(x4[in_base4 + tid + 256]);
+        float4 a1 = abs(v1);
+        lmax = max(lmax, max(max(a1.x, a1.y), max(a1.z, a1.w)));
+    }
+    float sg_m = simd_max(lmax);
+    threadgroup float sh[8];
+    if (lane == 0) sh[sg_id] = sg_m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rmax = max(max(max(sh[0], sh[1]), max(sh[2], sh[3])),
+                     max(max(sh[4], sh[5]), max(sh[6], sh[7])));
+    float sc = max(rmax / 127.0f, 1e-8f);
+    float inv_sc = 1.0f / sc;
+    if (tid == 0) {
+        *(device float*)(p4 + out_base4 + K4) = sc;
+    }
+    p4[out_base4 + tid] = char4(int4(clamp(rint(v0 * inv_sc), -127.0f, 127.0f)));
+    if (tid + 256 < K4) {
+        p4[out_base4 + tid + 256] = char4(int4(clamp(rint(v1 * inv_sc), -127.0f, 127.0f)));
+    }
+"#;
+
+// Unpack `[S, 1540] int8` -> `[S, 1536] bf16` on receiving PP=4 rank!
+const WAN_UNPACK_ACT_I8_SRC: &str = r#"
+    uint row = threadgroup_position_in_grid.y;
+    uint tid = thread_position_in_threadgroup.x;
+    constexpr uint K4 = 384;
+    constexpr uint P4 = 385;
+    const device char4* p4 = (const device char4*)packed;
+    device bfloat4* x4 = (device bfloat4*)x_out;
+    ulong in_base4  = ulong(row) * ulong(P4);
+    ulong out_base4 = ulong(row) * ulong(K4);
+    float sc = *(const device float*)(p4 + in_base4 + K4);
+    x4[out_base4 + tid] = bfloat4(float4(p4[in_base4 + tid]) * sc);
+    if (tid + 256 < K4) {
+        x4[out_base4 + tid + 256] = bfloat4(float4(p4[in_base4 + tid + 256]) * sc);
+    }
+"#;
+
+fn fused_wan_ffn_gate_res_next_ln_q8(
+    x2: &Array,
+    ff_out: &Array,
+    e5: &Array,
+    ne0: &Array,
+    ne1: &Array,
+) -> Result<(Array, Array, Array), Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let kern = K.get_or_init(|| {
+        MetalKernel::new(
+            "wan_ffn_gate_res_next_ln_q8",
+            &["x2", "ff_out", "e5", "ne0", "ne1", "params"],
+            &["x_next", "q_out", "s_out"],
+            WAN_FFN_GATE_RES_NEXT_LN_Q8_SRC,
+            "",
+        )
+        .expect("create wan_ffn_gate_res_next_ln_q8")
+    });
+    let m = x2.shape()[0];
+    let pad_m = ((m + 63) / 64) * 64;
+    let params = Array::from_slice(&[m as u32], &[1]);
+    let mut outs = kern.apply(
+        &[x2, ff_out, e5, ne0, ne1, &params],
+        &Launch {
+            outputs: &[
+                (&[m, WAN_DIM], Dtype::Bfloat16),
+                (&[pad_m, WAN_DIM], Dtype::Int8),
+                (&[pad_m], Dtype::Bfloat16),
+            ],
+            grid: [256, pad_m, 1],
+            threadgroup: [256, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let sc = outs.pop().unwrap();
+    let q = outs.pop().unwrap();
+    let xn = outs.pop().unwrap();
+    Ok((xn, q, sc))
+}
+
+fn fused_wan_ffn_gate_res(x2: &Array, ff_out: &Array, e5: &Array) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let kern = K.get_or_init(|| {
+        MetalKernel::new(
+            "wan_ffn_gate_res",
+            &["x2", "ff_out", "e5", "params"],
+            &["x_out"],
+            WAN_FFN_GATE_RES_SRC,
+            "",
+        )
+        .expect("create wan_ffn_gate_res")
+    });
+    let m = x2.shape()[0];
+    let params = Array::from_slice(&[m as u32], &[1]);
+    let outs = kern.apply(
+        &[x2, ff_out, e5, &params],
+        &Launch {
+            outputs: &[(&[m, WAN_DIM], Dtype::Bfloat16)],
+            grid: [256, m, 1],
+            threadgroup: [256, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
+}
+
+fn fused_wan_pack_act_i8(x: &Array) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let kern = K.get_or_init(|| {
+        MetalKernel::new("wan_pack_act_i8", &["x"], &["packed"], WAN_PACK_ACT_I8_SRC, "")
+            .expect("create wan_pack_act_i8")
+    });
+    let m = x.shape()[0];
+    let outs = kern.apply(
+        &[x],
+        &Launch {
+            outputs: &[(&[m, WAN_DIM + 4], Dtype::Int8)],
+            grid: [256, m, 1],
+            threadgroup: [256, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
+}
+
+fn fused_wan_unpack_act_i8(packed: &Array) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let kern = K.get_or_init(|| {
+        MetalKernel::new("wan_unpack_act_i8", &["packed"], &["x_out"], WAN_UNPACK_ACT_I8_SRC, "")
+            .expect("create wan_unpack_act_i8")
+    });
+    let m = packed.shape()[0];
+    let outs = kern.apply(
+        &[packed],
+        &Launch {
+            outputs: &[(&[m, WAN_DIM], Dtype::Bfloat16)],
+            grid: [256, m, 1],
+            threadgroup: [256, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
+}
+
+fn pp_i8_rdma_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("OMINIX_PP_I8_RDMA")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
 fn fused_wan_qkv_rmsnorm_rope_transpose(
     qkv: &Array,
     qw: &Array,
@@ -895,6 +1166,7 @@ fn sinusoidal_1d(timesteps: &[f32], dim: usize) -> Array {
 pub struct BlockKvCache {
     pub k: Option<Array>, // [1, 12, cur_len, 128]
     pub v: Option<Array>,
+    pub past_sage: Option<crate::nax_sage::SageKvPast>, // Pre-quantized frozen past INT8 KV (zero requantize!)
     pub global_end_frame: usize,
     pub cross_k: Option<Array>, // [1, 12, 512, 128]
     pub cross_v: Option<Array>,
@@ -902,7 +1174,7 @@ pub struct BlockKvCache {
 
 impl BlockKvCache {
     pub fn new() -> Self {
-        Self { k: None, v: None, global_end_frame: 0, cross_k: None, cross_v: None }
+        Self { k: None, v: None, past_sage: None, global_end_frame: 0, cross_k: None, cross_v: None }
     }
     pub fn clear_cross(&mut self) {
         self.cross_k = None;
@@ -911,6 +1183,7 @@ impl BlockKvCache {
     pub fn reset(&mut self) {
         self.k = None;
         self.v = None;
+        self.past_sage = None;
         self.global_end_frame = 0;
         self.cross_k = None;
         self.cross_v = None;
@@ -997,6 +1270,183 @@ impl CausalWanBlock {
             modulation: get("modulation")?.as_dtype(Dtype::Float32)?.reshape(&[6, WAN_DIM])?,
             use_q8_fast,
         })
+    }
+
+    /// Ultra-fast PP=4 block pass with:
+    /// - Precomputed `e0..e5` BF16 modulations (zero per-tick modulation launches!)
+    /// - Zero-requantize pre-quantized rolling INT8 `SageKvPast` (zero `concatenate_axis` on p=0..3!)
+    /// - Optional Sol-Sage2 sparse history (`past_keep_frac`) with 100% dense sink + current chunk!
+    /// - Fused inter-block `ffn_gate_res + next_ln_adaln_q8` (eliminates 5 launches between blocks!)
+    fn forward_pp_fast(
+        &self,
+        x_local: &Array,
+        pre_q8: Option<(&Array, &Array)>,
+        e_vec: &[Array; 6],
+        next_e01: Option<(&Array, &Array)>,
+        context: &Array,
+        cos_local: &Array,
+        sin_local: &Array,
+        s_full: i32,
+        kv: &mut BlockKvCache,
+        commit_kv: bool,
+        commit_kv_only: bool,
+        sink_tokens: i32,
+        max_kv_tokens: i32,
+        frame_seqlen: i32,
+        past_keep_frac: Option<f32>,
+    ) -> Result<(Array, Option<(Array, Array)>), Exception> {
+        let s_local = x_local.shape()[0];
+        let dtype = Dtype::Bfloat16;
+        let (e0, e1, e2, e3, e4, e5) = (&e_vec[0], &e_vec[1], &e_vec[2], &e_vec[3], &e_vec[4], &e_vec[5]);
+
+        // 1. Fused QKV (reuses pre-quantized `(q1, s1)` fused from previous block's FFN epilogue!)
+        let qkv_raw = if self.use_q8_fast {
+            if let Some((q1, s1)) = pre_q8 {
+                self.sa_qkv.forward_prescaled_i8(q1, s1)?
+            } else {
+                let (q1, s1) = fused_wan_ln_adaln_q8(x_local, e0, e1)?;
+                self.sa_qkv.forward_prescaled_i8(&q1, &s1)?
+            }
+        } else {
+            let h1 = layer_norm(&x_local.as_dtype(Dtype::Float32)?, None, None, WAN_EPS)?
+                .as_dtype(dtype)?
+                .multiply(e1)?
+                .add(e0)?;
+            self.sa_qkv.forward(&h1)?
+        };
+        let (q_r, k_r, v_h) = fused_wan_qkv_rmsnorm_rope_transpose(
+            &qkv_raw,
+            &self.sa_norm_q_w,
+            &self.sa_norm_k_w,
+            cos_local,
+            sin_local,
+            s_local,
+        )?;
+
+        let attn_scale = (WAN_HEAD_DIM as f32).powf(-0.5);
+
+        // 2. Zero-requantize Split-KV Self-Attention (runs BEFORE overwriting `kv.past_sage` on commit!)
+        let sa_sdpa_opt = if commit_kv && commit_kv_only {
+            None
+        } else {
+            Some(crate::nax_sage::sage2_attention_split_kv(
+                &q_r,
+                kv.past_sage.as_ref(),
+                &k_r,
+                &v_h,
+                attn_scale,
+                sink_tokens,
+                frame_seqlen,
+                past_keep_frac,
+            )?)
+        };
+
+        // 3. On `commit_kv` (p == 4 ONLY!), advance rolling BF16 window trimmed to `max_past = max_kv_tokens - s_full`
+        //    and quantize `SageKvPast` ONCE for all 5 passes of the next chunk!
+        if commit_kv {
+            let max_past = (max_kv_tokens - s_full).max(sink_tokens);
+            let (k_next, v_next) = if let (Some(ck), Some(cv)) = (&kv.k, &kv.v) {
+                let cur_len = ck.shape()[2];
+                if cur_len + s_full <= max_past {
+                    (concatenate_axis(&[ck, &k_r], 2)?, concatenate_axis(&[cv, &v_h], 2)?)
+                } else {
+                    let keep_recent = (max_past - sink_tokens - s_full).max(0);
+                    let rec_lo = (cur_len - keep_recent).max(sink_tokens);
+                    if sink_tokens > 0 && keep_recent > 0 {
+                        let ks = ck.index((.., .., ..sink_tokens, ..));
+                        let kr = ck.index((.., .., rec_lo..cur_len, ..));
+                        let vs = cv.index((.., .., ..sink_tokens, ..));
+                        let vr = cv.index((.., .., rec_lo..cur_len, ..));
+                        (concatenate_axis(&[&ks, &kr, &k_r], 2)?, concatenate_axis(&[&vs, &vr, &v_h], 2)?)
+                    } else if sink_tokens > 0 {
+                        let ks = ck.index((.., .., ..sink_tokens, ..));
+                        let vs = cv.index((.., .., ..sink_tokens, ..));
+                        (concatenate_axis(&[&ks, &k_r], 2)?, concatenate_axis(&[&vs, &v_h], 2)?)
+                    } else {
+                        let kr = ck.index((.., .., rec_lo..cur_len, ..));
+                        let vr = cv.index((.., .., rec_lo..cur_len, ..));
+                        (concatenate_axis(&[&kr, &k_r], 2)?, concatenate_axis(&[&vr, &v_h], 2)?)
+                    }
+                }
+            } else {
+                (k_r.clone(), v_h.clone())
+            };
+            let k_c = k_next.contiguous()?;
+            let v_c = v_next.contiguous()?;
+            let sage_past = crate::nax_sage::SageKvPast::from_bf16(&k_c, &v_c)?;
+            kv.k = Some(k_c);
+            kv.v = Some(v_c);
+            kv.past_sage = Some(sage_past);
+            if commit_kv_only {
+                return Ok((x_local.clone(), None));
+            }
+        }
+        let sa_sdpa = sa_sdpa_opt.unwrap();
+
+        // 4. Local Cross-Attention (cached prompt K, V!)
+        if kv.cross_k.is_none() {
+            let ctx_l = context.shape()[0];
+            let ck = rms_norm(&self.ca_k.forward(context)?, &self.ca_norm_k_w, WAN_EPS)?
+                .reshape(&[1, ctx_l, WAN_HEADS, WAN_HEAD_DIM])?
+                .transpose_axes(&[0, 2, 1, 3])?
+                .contiguous()?;
+            let cv = self
+                .ca_v
+                .forward(context)?
+                .reshape(&[1, ctx_l, WAN_HEADS, WAN_HEAD_DIM])?
+                .transpose_axes(&[0, 2, 1, 3])?
+                .contiguous()?;
+            mlx_rs::transforms::eval([&ck, &cv])?;
+            kv.cross_k = Some(ck);
+            kv.cross_v = Some(cv);
+        }
+
+        if self.use_q8_fast {
+            let (sao_q, sao_s) = fused_wan_attn_out_q8_pad(&sa_sdpa, s_local)?;
+            let sa_o_pad = self.sa_o.forward_prescaled_i8(&sao_q, &sao_s)?;
+            let (x_mid, caq_q, caq_s) = fused_wan_gate_res_ln_affine_q8(
+                x_local,
+                &sa_o_pad,
+                e2,
+                &self.norm3_w,
+                &self.norm3_b,
+            )?;
+            let ca_q_pad = self.ca_q.forward_prescaled_i8(&caq_q, &caq_s)?;
+            let cq = fused_wan_rmsnorm_transpose(&ca_q_pad, &self.ca_norm_q_w, s_local)?;
+            let ca_sdpa = scaled_dot_product_attention(
+                &cq,
+                kv.cross_k.as_ref().unwrap(),
+                kv.cross_v.as_ref().unwrap(),
+                attn_scale,
+                None,
+            )?;
+            let (cao_q, cao_s) = fused_wan_attn_out_q8_pad(&ca_sdpa, s_local)?;
+            let ca_o_pad = self.ca_o.forward_prescaled_i8(&cao_q, &cao_s)?;
+            let (x2, f0_q, f0_s) = fused_wan_res_ln_adaln_q8(&x_mid, &ca_o_pad, e3, e4)?;
+            let f0_pad = self.ffn0.forward_prescaled_i8(&f0_q, &f0_s)?;
+            let f0 = if f0_pad.shape()[0] > s_local { f0_pad.index(..s_local) } else { f0_pad };
+            let (fq, fs) = fused_wan_bias_gelu_q8(&f0, &self.ffn0_bias)?;
+            let f2_pad = self.ffn2.forward_prescaled_i8(&fq, &fs)?;
+            if let Some((ne0, ne1)) = next_e01 {
+                let (xn, qn, sn) = fused_wan_ffn_gate_res_next_ln_q8(&x2, &f2_pad, e5, ne0, ne1)?;
+                Ok((xn, Some((qn, sn))))
+            } else {
+                let xn = fused_wan_ffn_gate_res(&x2, &f2_pad, e5)?;
+                Ok((xn, None))
+            }
+        } else {
+            let sa_out = sa_sdpa.transpose_axes(&[0, 2, 1, 3])?.reshape(&[s_local, WAN_DIM])?;
+            let x = x_local.add(&self.sa_o.forward(&sa_out)?.multiply(e2)?)?;
+            let h_ca = layer_norm(&x.as_dtype(Dtype::Float32)?, Some(&self.norm3_w), Some(&self.norm3_b), WAN_EPS)?.as_dtype(dtype)?;
+            let cq = fused_wan_rmsnorm_transpose(&self.ca_q.forward(&h_ca)?, &self.ca_norm_q_w, s_local)?;
+            let ca_out = scaled_dot_product_attention(&cq, kv.cross_k.as_ref().unwrap(), kv.cross_v.as_ref().unwrap(), attn_scale, None)?
+                .transpose_axes(&[0, 2, 1, 3])?.reshape(&[s_local, WAN_DIM])?;
+            let x = x.add(&self.ca_o.forward(&ca_out)?)?;
+            let h2 = layer_norm(&x.as_dtype(Dtype::Float32)?, None, None, WAN_EPS)?.as_dtype(dtype)?.multiply(e4)?.add(e3)?;
+            let ff_h = gelu_approximate(&self.ffn0.forward(&h2)?)?.as_dtype(dtype)?;
+            let ff_out = self.ffn2.forward(&ff_h)?;
+            Ok((x.add(&ff_out.multiply(e5)?)?.as_dtype(dtype)?, None))
+        }
     }
 
     /// Fused W8A8 NAX / BF16 forward pass on `x_local: [S_local, 1536]`!
@@ -1732,6 +2182,7 @@ impl CausalWan13BPP {
         sink_frames: usize,
         local_window_frames: usize,
         seed: u64,
+        past_keep_frac: Option<f32>,
         dist: &Dist,
         mut on_clean_chunk: F,
     ) -> Result<(Vec<f64>, f64), Exception>
@@ -1745,9 +2196,8 @@ impl CausalWan13BPP {
         let s_full = (f as i32) * frame_seqlen;
         let sink_tokens = (sink_frames as i32) * frame_seqlen;
         let max_kv_tokens = (local_window_frames as i32) * frame_seqlen;
-        let single = Dist::single(); // Local blocks run with ZERO RDMA inside a stage!
 
-        // Precompute `(e, e_proj)` for all 5 timesteps (`t_0..t_3` + `t = 0.0`) once!
+        // Precompute `(e, e_proj)` for all 5 timesteps (`t_0..t_3` + `t = 0.0`) AND per-block BF16 `(e0..e5)` ONCE!
         let mut e_table: Vec<Array> = Vec::with_capacity(5);
         let mut eproj_table: Vec<Array> = Vec::with_capacity(5);
         for p in 0..5 {
@@ -1759,6 +2209,23 @@ impl CausalWan13BPP {
             e_table.push(e);
             eproj_table.push(ep);
         }
+        let mut blk_e_table: Vec<Vec<[Array; 6]>> = Vec::with_capacity(self.blocks.len());
+        for blk in &self.blocks {
+            let mut per_p: Vec<[Array; 6]> = Vec::with_capacity(5);
+            for p in 0..5 {
+                let e = blk.modulation.add(&eproj_table[p])?;
+                let e0 = e.index(0).as_dtype(Dtype::Bfloat16)?.contiguous()?;
+                let e1 = e.index(1).add(Array::from_f32(1.0))?.as_dtype(Dtype::Bfloat16)?.contiguous()?;
+                let e2 = e.index(2).as_dtype(Dtype::Bfloat16)?.contiguous()?;
+                let e3 = e.index(3).as_dtype(Dtype::Bfloat16)?.contiguous()?;
+                let e4 = e.index(4).add(Array::from_f32(1.0))?.as_dtype(Dtype::Bfloat16)?.contiguous()?;
+                let e5 = e.index(5).as_dtype(Dtype::Bfloat16)?.contiguous()?;
+                mlx_rs::transforms::eval([&e0, &e1, &e2, &e3, &e4, &e5])?;
+                per_p.push([e0, e1, e2, e3, e4, e5]);
+            }
+            blk_e_table.push(per_p);
+        }
+        let use_i8_rdma = pp_i8_rdma_enabled();
 
         // Precompute RoPE slices for each chunk `0..num_chunks`
         let mut rope_cos: Vec<Array> = Vec::with_capacity(num_chunks);
@@ -1861,11 +2328,20 @@ impl CausalWan13BPP {
                 };
 
                 let n_blk = self.blocks.len();
+                let mut cur_q8: Option<(Array, Array)> = None;
                 for (bi, blk) in self.blocks.iter().enumerate() {
                     let commit_only = commit_kv && self.rank == 3 && bi + 1 == n_blk;
-                    x = blk.forward_sp_opt(
+                    let next_e01 = if bi + 1 < n_blk {
+                        let ne = &blk_e_table[bi + 1][p];
+                        Some((&ne[0], &ne[1]))
+                    } else {
+                        None
+                    };
+                    let (x_new, next_q8) = blk.forward_pp_fast(
                         &x,
-                        &eproj_table[p],
+                        cur_q8.as_ref().map(|(q, s)| (q, s)),
+                        &blk_e_table[bi][p],
+                        next_e01,
                         ctx,
                         &rope_cos[c],
                         &rope_sin[c],
@@ -1875,8 +2351,11 @@ impl CausalWan13BPP {
                         commit_only,
                         sink_tokens,
                         max_kv_tokens,
-                        &single,
+                        frame_seqlen,
+                        past_keep_frac,
                     )?;
+                    x = x_new;
+                    cur_q8 = next_q8;
                 }
 
                 if commit_kv {
@@ -1884,12 +2363,19 @@ impl CausalWan13BPP {
                         if let (Some(ref k), Some(ref v)) = (&kv.k, &kv.v) {
                             mlx_rs::transforms::async_eval([k, v])?;
                         }
+                        if let Some(ref sp) = kv.past_sage {
+                            sp.async_eval_all()?;
+                        }
                         kv.global_end_frame = (c + 1) * f;
                     }
                 }
 
                 if self.rank < 3 {
-                    let out_c = x.contiguous()?;
+                    let out_c = if use_i8_rdma {
+                        fused_wan_pack_act_i8(&x)?
+                    } else {
+                        x.contiguous()?
+                    };
                     out_c.eval()?;
                     tx_act = Some(out_c);
                 } else if p < 4 {
@@ -1938,10 +2424,11 @@ impl CausalWan13BPP {
                 }
             }
 
-            // 2. Deadlock-free checkerboard ring exchange across dual-wire TB5 RDMA:
+            // 2. Deadlock-free checkerboard ring exchange across dual-wire TB5 RDMA (half-BW INT8 when enabled!):
             //    Phase A: Even ranks (0 -> 1, 2 -> 3) send while Odd ranks (1, 3) recv!
             //    Phase B: Odd ranks (1 -> 2, 3 -> 0) send while Even ranks (2, 0) recv!
-            let act_shape = [s_full, WAN_DIM];
+            let act_shape = if use_i8_rdma { [s_full, WAN_DIM + 4] } else { [s_full, WAN_DIM] };
+            let act_dtype = if use_i8_rdma { Dtype::Int8 } else { Dtype::Bfloat16 };
             let lat_shape = [f as i32, 16, hl as i32, wl as i32];
 
             // Phase A: links 0->1 and 2->3
@@ -1953,9 +2440,9 @@ impl CausalWan13BPP {
                 }
                 1 => {
                     if pp4_slot(0, tick, num_chunks).is_some() {
-                        let rx = dist.recv(&act_shape, Dtype::Bfloat16, 0)?;
+                        let rx = dist.recv(&act_shape, act_dtype, 0)?;
                         rx.eval()?;
-                        stage_in_act = Some(rx);
+                        stage_in_act = Some(if use_i8_rdma { fused_wan_unpack_act_i8(&rx)? } else { rx });
                     }
                 }
                 2 => {
@@ -1965,9 +2452,9 @@ impl CausalWan13BPP {
                 }
                 3 => {
                     if pp4_slot(2, tick, num_chunks).is_some() {
-                        let rx = dist.recv(&act_shape, Dtype::Bfloat16, 2)?;
+                        let rx = dist.recv(&act_shape, act_dtype, 2)?;
                         rx.eval()?;
-                        stage_in_act = Some(rx);
+                        stage_in_act = Some(if use_i8_rdma { fused_wan_unpack_act_i8(&rx)? } else { rx });
                     }
                 }
                 _ => unreachable!(),
@@ -1982,9 +2469,9 @@ impl CausalWan13BPP {
                 }
                 2 => {
                     if pp4_slot(1, tick, num_chunks).is_some() {
-                        let rx = dist.recv(&act_shape, Dtype::Bfloat16, 1)?;
+                        let rx = dist.recv(&act_shape, act_dtype, 1)?;
                         rx.eval()?;
-                        stage_in_act = Some(rx);
+                        stage_in_act = Some(if use_i8_rdma { fused_wan_unpack_act_i8(&rx)? } else { rx });
                     }
                 }
                 3 => {
