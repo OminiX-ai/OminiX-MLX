@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use mlx_rs::{
     error::Exception,
     fast::{scaled_dot_product_attention, ScaledDotProductAttentionMask},
-    ops::{abs, argpartition_axis, indexing::IndexOp, max_axis, maximum, mean_axis, zeros},
+    ops::{argpartition_axis, indexing::IndexOp, mean_axis, zeros},
     Array, Dtype,
 };
 
@@ -97,24 +97,124 @@ const SAGE_QUANT_K_SRC: &str = r#"
     }
 "#;
 
-/// Fused per-channel V BF16 -> INT8 quantizer + zero-pad to `Sk_pad`.
-/// Grid: `[32, Sk_pad, H]`, TG: `[32, 1, 1]`.
-const SAGE_QUANT_V_SRC: &str = r#"
-    uint lane = thread_index_in_simdgroup;
-    uint row  = threadgroup_position_in_grid.y;
+/// Fused 16-chunk per-channel V absmax partial reducer (replaces `abs + max_axis + cast + mul + maximum + contiguous`!).
+/// Grid: `[128, 16, H]`, TG: `[128, 1, 1]`. Output `part [H, 16, 128]` f32 (`~96 KB` L2-resident!).
+const SAGE_V_PARTMAX_SRC: &str = r#"
+    uint d     = thread_position_in_threadgroup.x; // 0..127
+    uint chunk = threadgroup_position_in_grid.y;   // 0..15
+    uint head  = threadgroup_position_in_grid.z;
+    uint s_real = params[0];
+    ulong h_in = ulong(head) * ulong(s_real);
+    float m = 0.0f;
+    for (uint r = chunk; r < s_real; r += 16u) {
+        float val = abs(float(v_bf[(h_in + ulong(r)) * 128 + ulong(d)]));
+        m = max(m, val);
+    }
+    part[(ulong(head) * 16ul + ulong(chunk)) * 128ul + ulong(d)] = m;
+"#;
+
+/// Fused V scale finalization + per-channel INT8 quantizer from `part [H, 16, 128]`.
+/// Grid: `[128, nb_k, H]`, TG: `[128, 1, 1]`. Outputs `v_i8 [H, Sk_pad, 128]` + `v_scale [H, 128]`.
+const SAGE_QUANT_V_FROM_PART_SRC: &str = r#"
+    uint d    = thread_position_in_threadgroup.x; // 0..127
+    uint blk  = threadgroup_position_in_grid.y;   // 0..nb_k-1
     uint head = threadgroup_position_in_grid.z;
     uint s_real = params[0];
     uint s_pad  = params[1];
-    ulong out_row = ulong(head) * ulong(s_pad) + ulong(row);
-    device char4* v4 = (device char4*)(v_i8 + out_row * 128);
-    if (row >= s_real) {
-        v4[lane] = char4(0);
+    constexpr uint BK = 128;
+
+    ulong p_base = ulong(head) * 16ul * 128ul + ulong(d);
+    float m = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint c = 0; c < 16; ++c) {
+        m = max(m, part[p_base + ulong(c) * 128ul]);
+    }
+    float sc = max(m * (1.0f / 127.0f), 1e-8f);
+    if (blk == 0) v_scale[ulong(head) * 128ul + ulong(d)] = sc;
+    float inv_sc = 1.0f / sc;
+
+    uint row0 = blk * BK;
+    ulong h_in  = ulong(head) * ulong(s_real);
+    ulong h_out = ulong(head) * ulong(s_pad);
+    for (uint r = 0; r < BK; ++r) {
+        uint gr = row0 + r;
+        int8_t qv = 0;
+        if (gr < s_real) {
+            float val = float(v_bf[(h_in + ulong(gr)) * 128ul + ulong(d)]);
+            qv = int8_t(clamp(rint(val * inv_sc), -127.0f, 127.0f));
+        }
+        v_i8[(h_out + ulong(gr)) * 128ul + ulong(d)] = qv;
+    }
+"#;
+
+/// Fused V scale finalization + per-channel INT8 quantizer + centroid INT8 quantizer from `part [H, 16, 128]`.
+/// Grid: `[128, nb_c_pad, H]`, TG: `[128, 1, 1]`. Outputs `v_i8`, `vc_i8`, `v_scale`.
+const SOL_QUANT_V_CENT_FROM_PART_SRC: &str = r#"
+    uint d    = thread_position_in_threadgroup.x; // 0..127
+    uint blk  = threadgroup_position_in_grid.y;   // 0..nb_c_pad-1
+    uint head = threadgroup_position_in_grid.z;
+    uint s_real   = params[0];
+    uint s_pad    = params[1];
+    uint nb_k     = params[2];
+    uint nb_c_pad = params[3];
+    constexpr uint BK = 128;
+
+    ulong c_off = (ulong(head) * ulong(nb_c_pad) + ulong(blk)) * 128ul + ulong(d);
+    if (blk >= nb_k) {
+        vc_i8[c_off] = 0;
         return;
     }
-    const device float4* sc4 = (const device float4*)(v_scale + ulong(head) * 128);
-    const device bfloat4* x4 = (const device bfloat4*)(v_bf + (ulong(head) * ulong(s_real) + ulong(row)) * 128);
-    float4 val = float4(x4[lane]) / sc4[lane];
-    v4[lane] = char4(int4(clamp(rint(val), -127.0f, 127.0f)));
+    ulong p_base = ulong(head) * 16ul * 128ul + ulong(d);
+    float m = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint c = 0; c < 16; ++c) {
+        m = max(m, part[p_base + ulong(c) * 128ul]);
+    }
+    float sc = max(m * (1.0f / 127.0f), 1e-8f);
+    if (blk == 0) v_scale[ulong(head) * 128ul + ulong(d)] = sc;
+    float inv_sc = 1.0f / sc;
+
+    uint row0 = blk * BK;
+    ulong h_in  = ulong(head) * ulong(s_real);
+    ulong h_out = ulong(head) * ulong(s_pad);
+    float sum_v = 0.0f;
+    uint cnt = 0;
+    for (uint r = 0; r < BK; ++r) {
+        uint gr = row0 + r;
+        int8_t qv = 0;
+        if (gr < s_real) {
+            float val = float(v_bf[(h_in + ulong(gr)) * 128ul + ulong(d)]);
+            sum_v += val;
+            cnt += 1;
+            qv = int8_t(clamp(rint(val * inv_sc), -127.0f, 127.0f));
+        }
+        v_i8[(h_out + ulong(gr)) * 128ul + ulong(d)] = qv;
+    }
+    float vc_val = sum_v / float(max(cnt, 1u));
+    vc_i8[c_off] = int8_t(clamp(rint(vc_val * inv_sc), -127.0f, 127.0f));
+"#;
+
+/// Fused coarse query-tile mean directly from pre-quantized `(q_i8, q_scale)` (pre-scaled by `scale`!).
+/// Grid: `[128, nb_q, H]`, TG: `[128, 1, 1]`. Output: `q_bar [H, nb_q, 128]` bf16.
+const SOL_Q_MEANS_I8_SRC: &str = r#"
+    uint d    = thread_position_in_threadgroup.x; // 0..127
+    uint qt   = threadgroup_position_in_grid.y;   // 0..nb_q-1
+    uint head = threadgroup_position_in_grid.z;
+    uint s_real  = params[0];
+    uint s_pad   = params[1];
+    uint bq_tile = params[2];
+    uint nb_q    = params[3];
+
+    uint r0 = qt * bq_tile;
+    uint r1 = min(r0 + bq_tile, s_real);
+    ulong h_q = ulong(head) * ulong(s_pad);
+    float acc = 0.0f;
+    uint cnt = (r1 > r0) ? (r1 - r0) : 1u;
+    for (uint r = r0; r < r1; ++r) {
+        float sc_attn = q_scale[h_q + ulong(r)] * 0.69314718056f; // undo log2(e) -> keeps attn scale!
+        acc += float(q_i8[(h_q + ulong(r)) * 128ul + ulong(d)]) * sc_attn;
+    }
+    q_bar[(ulong(head) * ulong(nb_q) + ulong(qt)) * 128ul + ulong(d)] = bfloat(acc / float(cnt));
 "#;
 
 /// Core 4-SG Metal 4 NAX SageAttention-2 (`BQ=32, BK=128, D=128, NSG=4`, 16 KB TG RAM).
@@ -295,14 +395,6 @@ fn quant_k_kernel() -> Result<&'static MetalKernel, Exception> {
     Ok(K.get().unwrap())
 }
 
-fn quant_v_kernel() -> Result<&'static MetalKernel, Exception> {
-    static K: OnceLock<MetalKernel> = OnceLock::new();
-    if let Some(k) = K.get() { return Ok(k); }
-    let built = MetalKernel::new("sage_quant_v_v1", &["v_bf", "v_scale", "params"], &["v_i8"], SAGE_QUANT_V_SRC, "")?;
-    let _ = K.set(built);
-    Ok(K.get().unwrap())
-}
-
 fn sage2_core_kernel() -> Result<&'static MetalKernel, Exception> {
     static K: OnceLock<MetalKernel> = OnceLock::new();
     if let Some(k) = K.get() { return Ok(k); }
@@ -418,24 +510,8 @@ pub fn sage2_attention(
     let k_scale = k_outs.pop().unwrap();
     let k_i8 = k_outs.pop().unwrap();
 
-    // 3. Fused per-channel V -> INT8
-    let v_max = max_axis(&abs(&v_flat)?, 1, false)?.as_dtype(Dtype::Float32)?;
-    let v_scale = maximum(&v_max.multiply(Array::from_f32(1.0 / 127.0))?, &Array::from_f32(1e-8))?.contiguous()?;
-    let v_i8 = quant_v_kernel()?
-        .apply(
-            &[&v_flat, &v_scale, &kp_arr],
-            &Launch {
-                outputs: &[(&[bh, sk_pad, d], Dtype::Int8)],
-                grid: [32, sk_pad, bh],
-                threadgroup: [32, 1, 1],
-                ints: &[],
-                dtypes: &[],
-                bools: &[],
-            },
-        )?
-        .into_iter()
-        .next()
-        .unwrap();
+    // 3. Fused 2-pass V colmax + INT8 quantize (replaces 7 ops + 14.4 MB abs temp!)
+    let (v_i8, v_scale) = quant_v_fused(&v_flat, bh, sk, sk_pad, nb_k)?;
 
     // 4. 4-SG Metal 4 NAX INT8 SageAttention-2 core kernel
     let (has_bias, bias_arr) = match bias {
@@ -517,44 +593,6 @@ const SOL_QUANT_K_CENT_SRC: &str = r#"
         }
         k_i8[(h_out + ulong(gr)) * 128 + ulong(d)] = qv;
     }
-"#;
-
-/// Fused single-pass V per-channel INT8 quantizer + centroid INT8 quantizer (zero-padded to nb_c_pad).
-/// Grid: `[128, nb_c_pad, H]`, TG: `[128, 1, 1]`.
-const SOL_QUANT_V_CENT_SRC: &str = r#"
-    uint d    = thread_position_in_threadgroup.x; // 0..127
-    uint blk  = threadgroup_position_in_grid.y;   // 0..nb_c_pad-1
-    uint head = threadgroup_position_in_grid.z;
-    uint s_real   = params[0];
-    uint s_pad    = params[1];
-    uint nb_k     = params[2];
-    uint nb_c_pad = params[3];
-    constexpr uint BK = 128;
-
-    ulong c_off = (ulong(head) * ulong(nb_c_pad) + ulong(blk)) * 128 + ulong(d);
-    if (blk >= nb_k) {
-        vc_i8[c_off] = 0;
-        return;
-    }
-    float inv_sc = 1.0f / v_scale[ulong(head) * 128 + ulong(d)];
-    uint row0 = blk * BK;
-    ulong h_in  = ulong(head) * ulong(s_real);
-    ulong h_out = ulong(head) * ulong(s_pad);
-    float sum_v = 0.0f;
-    uint cnt = 0;
-    for (uint r = 0; r < BK; ++r) {
-        uint gr = row0 + r;
-        int8_t qv = 0;
-        if (gr < s_real) {
-            float val = float(v_bf[(h_in + ulong(gr)) * 128 + ulong(d)]);
-            sum_v += val;
-            cnt += 1;
-            qv = int8_t(clamp(rint(val * inv_sc), -127.0f, 127.0f));
-        }
-        v_i8[(h_out + ulong(gr)) * 128 + ulong(d)] = qv;
-    }
-    float vc_val = sum_v / float(max(cnt, 1u));
-    vc_i8[c_off] = int8_t(clamp(rint(vc_val * inv_sc), -127.0f, 127.0f));
 "#;
 
 /// O(1) threadgroup-bitmask builder for centroid residual bias table `[H, nb_q, nb_c_pad]` in base-2 log!
@@ -958,6 +996,148 @@ const SAGE2_SPLIT_KV_SRC: &str = r#"
     }
 "#;
 
+fn sage_v_partmax_kernel() -> Result<&'static MetalKernel, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    if let Some(k) = K.get() { return Ok(k); }
+    let built = MetalKernel::new(
+        "sage_v_partmax_v1",
+        &["v_bf", "params"],
+        &["part"],
+        SAGE_V_PARTMAX_SRC,
+        "",
+    )?;
+    let _ = K.set(built);
+    Ok(K.get().unwrap())
+}
+
+fn sage_quant_v_from_part_kernel() -> Result<&'static MetalKernel, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    if let Some(k) = K.get() { return Ok(k); }
+    let built = MetalKernel::new(
+        "sage_quant_v_from_part_v1",
+        &["v_bf", "part", "params"],
+        &["v_i8", "v_scale"],
+        SAGE_QUANT_V_FROM_PART_SRC,
+        "",
+    )?;
+    let _ = K.set(built);
+    Ok(K.get().unwrap())
+}
+
+fn sol_quant_v_cent_from_part_kernel() -> Result<&'static MetalKernel, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    if let Some(k) = K.get() { return Ok(k); }
+    let built = MetalKernel::new(
+        "sol_quant_v_cent_from_part_v1",
+        &["v_bf", "part", "params"],
+        &["v_i8", "vc_i8", "v_scale"],
+        SOL_QUANT_V_CENT_FROM_PART_SRC,
+        "",
+    )?;
+    let _ = K.set(built);
+    Ok(K.get().unwrap())
+}
+
+fn sol_q_means_i8_kernel() -> Result<&'static MetalKernel, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    if let Some(k) = K.get() { return Ok(k); }
+    let built = MetalKernel::new(
+        "sol_q_means_i8_v1",
+        &["q_i8", "q_scale", "params"],
+        &["q_bar"],
+        SOL_Q_MEANS_I8_SRC,
+        "",
+    )?;
+    let _ = K.set(built);
+    Ok(K.get().unwrap())
+}
+
+fn quant_v_fused(
+    v_flat: &Array,
+    bh: i32,
+    s_real: i32,
+    s_pad: i32,
+    nb_k: i32,
+) -> Result<(Array, Array), Exception> {
+    let p1 = Array::from_slice(&[s_real as u32], &[1]);
+    let part = sage_v_partmax_kernel()?
+        .apply(
+            &[v_flat, &p1],
+            &Launch {
+                outputs: &[(&[bh, 16, 128], Dtype::Float32)],
+                grid: [128, 16, bh],
+                threadgroup: [128, 1, 1],
+                ints: &[],
+                dtypes: &[],
+                bools: &[],
+            },
+        )?
+        .into_iter()
+        .next()
+        .unwrap();
+    let p2 = Array::from_slice(&[s_real as u32, s_pad as u32], &[2]);
+    let mut outs = sage_quant_v_from_part_kernel()?.apply(
+        &[v_flat, &part, &p2],
+        &Launch {
+            outputs: &[(&[bh, s_pad, 128], Dtype::Int8), (&[bh, 128], Dtype::Float32)],
+            grid: [128, nb_k, bh],
+            threadgroup: [128, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let v_scale = outs.pop().unwrap();
+    let v_i8 = outs.pop().unwrap();
+    Ok((v_i8, v_scale))
+}
+
+fn sol_quant_v_cent_fused(
+    v_flat: &Array,
+    bh: i32,
+    s_real: i32,
+    s_pad: i32,
+    nb_k: i32,
+    nb_c_pad: i32,
+) -> Result<(Array, Array, Array), Exception> {
+    let p1 = Array::from_slice(&[s_real as u32], &[1]);
+    let part = sage_v_partmax_kernel()?
+        .apply(
+            &[v_flat, &p1],
+            &Launch {
+                outputs: &[(&[bh, 16, 128], Dtype::Float32)],
+                grid: [128, 16, bh],
+                threadgroup: [128, 1, 1],
+                ints: &[],
+                dtypes: &[],
+                bools: &[],
+            },
+        )?
+        .into_iter()
+        .next()
+        .unwrap();
+    let p2 = Array::from_slice(&[s_real as u32, s_pad as u32, nb_k as u32, nb_c_pad as u32], &[4]);
+    let mut outs = sol_quant_v_cent_from_part_kernel()?.apply(
+        &[v_flat, &part, &p2],
+        &Launch {
+            outputs: &[
+                (&[bh, s_pad, 128], Dtype::Int8),
+                (&[bh, nb_c_pad, 128], Dtype::Int8),
+                (&[bh, 128], Dtype::Float32),
+            ],
+            grid: [128, nb_c_pad, bh],
+            threadgroup: [128, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let v_scale = outs.pop().unwrap();
+    let vc_i8 = outs.pop().unwrap();
+    let v_i8 = outs.pop().unwrap();
+    Ok((v_i8, vc_i8, v_scale))
+}
+
 fn sol_quant_k_cent_kernel() -> Result<&'static MetalKernel, Exception> {
     static K: OnceLock<MetalKernel> = OnceLock::new();
     if let Some(k) = K.get() { return Ok(k); }
@@ -966,20 +1146,6 @@ fn sol_quant_k_cent_kernel() -> Result<&'static MetalKernel, Exception> {
         &["k_bf", "k_mean", "params"],
         &["k_i8", "k_scale", "kc_bf", "kc_sm"],
         SOL_QUANT_K_CENT_SRC,
-        "",
-    )?;
-    let _ = K.set(built);
-    Ok(K.get().unwrap())
-}
-
-fn sol_quant_v_cent_kernel() -> Result<&'static MetalKernel, Exception> {
-    static K: OnceLock<MetalKernel> = OnceLock::new();
-    if let Some(k) = K.get() { return Ok(k); }
-    let built = MetalKernel::new(
-        "sol_sage_quant_v_cent_v1",
-        &["v_bf", "v_scale", "params"],
-        &["v_i8", "vc_i8"],
-        SOL_QUANT_V_CENT_SRC,
         "",
     )?;
     let _ = K.set(built);
@@ -1140,23 +1306,8 @@ pub fn sol_sage2_attention(
     let kc_scale = kc_outs.pop().unwrap();
     let kc_i8 = kc_outs.pop().unwrap();
 
-    // 3. Fused V + VC -> INT8 in ONE pass
-    let v_max = max_axis(&abs(&v_flat)?, 1, false)?.as_dtype(Dtype::Float32)?;
-    let v_scale = maximum(&v_max.multiply(Array::from_f32(1.0 / 127.0))?, &Array::from_f32(1e-8))?.contiguous()?;
-    let vp_arr = Array::from_slice(&[s as u32, sk_pad as u32, nb_k as u32, nb_c_pad as u32], &[4]);
-    let mut v_outs = sol_quant_v_cent_kernel()?.apply(
-        &[&v_flat, &v_scale, &vp_arr],
-        &Launch {
-            outputs: &[(&[bh, sk_pad, d], Dtype::Int8), (&[bh, nb_c_pad, d], Dtype::Int8)],
-            grid: [128, nb_c_pad, bh],
-            threadgroup: [128, 1, 1],
-            ints: &[],
-            dtypes: &[],
-            bools: &[],
-        },
-    )?;
-    let vc_i8 = v_outs.pop().unwrap();
-    let v_i8 = v_outs.pop().unwrap();
+    // 3. Fused 2-pass V colmax + V + VC -> INT8 (replaces 7 ops + abs temp buffer!)
+    let (v_i8, vc_i8, v_scale) = sol_quant_v_cent_fused(&v_flat, bh, s, sk_pad, nb_k, nb_c_pad)?;
 
     // 4. Coarse routing (`q_bar @ kc_bf.T`) + Temporal-Anchored boost ladder + O(1) c_bias table
     let q_bar = crate::sol_attn::compute_q_means(&q_flat, s, prefix, nb_q, bq, bh)?;
@@ -1247,6 +1398,11 @@ pub struct SageKvPast {
 impl SageKvPast {
     /// Quantize a frozen BF16 KV cache (`k, v`: `[1, H, Sk, 128]`) ONCE on chunk commit!
     pub fn from_bf16(k: &Array, v: &Array) -> Result<Self, Exception> {
+        Self::from_bf16_opt(k, v, true)
+    }
+
+    /// Quantize frozen BF16 KV cache, optionally skipping centroid computation when `need_centroids == false` (Dense mode).
+    pub fn from_bf16_opt(k: &Array, v: &Array, need_centroids: bool) -> Result<Self, Exception> {
         let sh = k.shape();
         let h = sh[0] * sh[1];
         let sk = sh[2];
@@ -1259,8 +1415,46 @@ impl SageKvPast {
 
         let k_flat = k.reshape(&[h, sk, d])?.contiguous()?;
         let v_flat = v.reshape(&[h, sk, d])?.contiguous()?;
-
         let k_mean = mean_axis(&k_flat, 1, false)?.as_dtype(Dtype::Float32)?.contiguous()?;
+
+        if !need_centroids {
+            let kp_arr = Array::from_slice(&[sk as u32, sk_pad as u32], &[2]);
+            let mut k_outs = quant_k_kernel()?.apply(
+                &[&k_flat, &k_mean, &kp_arr],
+                &Launch {
+                    outputs: &[(&[h, sk_pad, d], Dtype::Int8), (&[h, nb_k], Dtype::Float32)],
+                    grid: [128, nb_k, h],
+                    threadgroup: [128, 1, 1],
+                    ints: &[],
+                    dtypes: &[],
+                    bools: &[],
+                },
+            )?;
+            let k_scale = k_outs.pop().unwrap();
+            let k_i8 = k_outs.pop().unwrap();
+            let (v_i8, v_scale) = quant_v_fused(&v_flat, h, sk, sk_pad, nb_k)?;
+            // Use >=16-element dummy buffers so MLX binds them in `device` (not `constant`) Metal address space!
+            let d_i8 = Array::from_slice(&[0i8; 16], &[16]);
+            let d_bf = Array::from_slice(&[0.0f32; 16], &[16]).as_dtype(Dtype::Bfloat16)?;
+            let d_f32 = Array::from_slice(&[0.0f32; 16], &[16]);
+            return Ok(Self {
+                sk_real: sk,
+                sk_pad,
+                nb_k,
+                nb_c_blk,
+                nb_c_pad,
+                k_mean,
+                k_i8,
+                k_scale,
+                kc_bf: d_bf,
+                kc_i8: d_i8.clone(),
+                kc_scale: d_f32,
+                v_i8,
+                vc_i8: d_i8,
+                v_scale,
+            });
+        }
+
         let kp_arr = Array::from_slice(&[sk as u32, sk_pad as u32, nb_k as u32], &[3]);
         let mut k_outs = sol_quant_k_cent_kernel()?.apply(
             &[&k_flat, &k_mean, &kp_arr],
@@ -1299,22 +1493,7 @@ impl SageKvPast {
         let kc_scale = kc_outs.pop().unwrap();
         let kc_i8 = kc_outs.pop().unwrap();
 
-        let v_max = max_axis(&abs(&v_flat)?, 1, false)?.as_dtype(Dtype::Float32)?;
-        let v_scale = maximum(&v_max.multiply(Array::from_f32(1.0 / 127.0))?, &Array::from_f32(1e-8))?.contiguous()?;
-        let vp_arr = Array::from_slice(&[sk as u32, sk_pad as u32, nb_k as u32, nb_c_pad as u32], &[4]);
-        let mut v_outs = sol_quant_v_cent_kernel()?.apply(
-            &[&v_flat, &v_scale, &vp_arr],
-            &Launch {
-                outputs: &[(&[h, sk_pad, d], Dtype::Int8), (&[h, nb_c_pad, d], Dtype::Int8)],
-                grid: [128, nb_c_pad, h],
-                threadgroup: [128, 1, 1],
-                ints: &[],
-                dtypes: &[],
-                bools: &[],
-            },
-        )?;
-        let vc_i8 = v_outs.pop().unwrap();
-        let v_i8 = v_outs.pop().unwrap();
+        let (v_i8, vc_i8, v_scale) = sol_quant_v_cent_fused(&v_flat, h, sk, sk_pad, nb_k, nb_c_pad)?;
 
         Ok(Self {
             sk_real: sk,
@@ -1418,24 +1597,8 @@ pub fn sage2_attention_split_kv(
     let kn_scale = kn_outs.pop().unwrap();
     let kn_i8 = kn_outs.pop().unwrap();
 
-    // 3. Quantize ONLY `v_new` (`4680` tokens) with its own exact per-channel `vn_scale`!
-    let vn_max = max_axis(&abs(&vn_flat)?, 1, false)?.as_dtype(Dtype::Float32)?;
-    let vn_scale = maximum(&vn_max.multiply(Array::from_f32(1.0 / 127.0))?, &Array::from_f32(1e-8))?.contiguous()?;
-    let vn_i8 = quant_v_kernel()?
-        .apply(
-            &[&vn_flat, &vn_scale, &knp_arr],
-            &Launch {
-                outputs: &[(&[bh, skn_pad, d], Dtype::Int8)],
-                grid: [32, skn_pad, bh],
-                threadgroup: [32, 1, 1],
-                ints: &[],
-                dtypes: &[],
-                bools: &[],
-            },
-        )?
-        .into_iter()
-        .next()
-        .unwrap();
+    // 3. Fused 2-pass V colmax + INT8 quantize (replaces 7 ops + 14.4 MB abs temp!)
+    let (vn_i8, vn_scale) = quant_v_fused(&vn_flat, bh, skn, skn_pad, nb_kn)?;
 
     // 4. Optional Sol-Sage2 sparse routing over frozen past history:
     //    ALWAYS pin 100% of the most recent adjacent causal frame (`rec_blocks`) AND leading sink
@@ -1547,6 +1710,207 @@ pub fn sage2_attention_split_kv(
         .unwrap();
 
     out.reshape(&[b0, b1, sq, d])
+}
+
+/// Zero-requantize causal attention taking pre-quantized `(q_i8 [H, sq_pad, 128], q_scale [H, sq_pad])`
+/// directly from fused QKV-RMSNorm-RoPE-Q8 (eliminates `14.4 MB` BF16 `q_r` write+read + `quant_q` launch!).
+pub fn sage2_attention_split_kv_preq(
+    q_i8: &Array,
+    q_scale: &Array,
+    sq: i32,
+    past: Option<&SageKvPast>,
+    k_new: &Array,
+    v_new: &Array,
+    sink_tokens: i32,
+    frame_seqlen: i32,
+    past_keep_frac: Option<f32>,
+) -> Result<Array, Exception> {
+    let bh = q_i8.shape()[0];
+    let sq_pad = q_i8.shape()[1];
+    let d = 128i32;
+    let skn = k_new.shape()[2];
+    let skn_pad = ((skn + 127) / 128) * 128;
+    let nb_kn = skn_pad / 128;
+    let kn_flat = k_new.reshape(&[bh, skn, d])?.contiguous()?;
+    let vn_flat = v_new.reshape(&[bh, skn, d])?.contiguous()?;
+
+    let Some(p) = past else {
+        // Chunk 0 (no past): direct SageAttention-2 core on pre-quantized `(q_i8, q_scale)`!
+        let k_mean = mean_axis(&kn_flat, 1, false)?.as_dtype(Dtype::Float32)?.contiguous()?;
+        let kp_arr = Array::from_slice(&[skn as u32, skn_pad as u32], &[2]);
+        let mut k_outs = quant_k_kernel()?.apply(
+            &[&kn_flat, &k_mean, &kp_arr],
+            &Launch {
+                outputs: &[(&[bh, skn_pad, d], Dtype::Int8), (&[bh, nb_kn], Dtype::Float32)],
+                grid: [128, nb_kn, bh],
+                threadgroup: [128, 1, 1],
+                ints: &[],
+                dtypes: &[],
+                bools: &[],
+            },
+        )?;
+        let k_scale = k_outs.pop().unwrap();
+        let k_i8 = k_outs.pop().unwrap();
+        let (v_i8, v_scale) = quant_v_fused(&vn_flat, bh, skn, skn_pad, nb_kn)?;
+        let dummy_bias = Array::from_slice(&[0.0f32], &[1]).as_dtype(Dtype::Bfloat16)?;
+        let core_params = Array::from_slice(&[sq as u32, sq_pad as u32, skn as u32, skn_pad as u32], &[4]);
+        let tg_x = sq_pad / 32;
+        let out = sage2_core_kernel()?
+            .apply(
+                &[q_i8, &k_i8, &v_i8, q_scale, &k_scale, &v_scale, &dummy_bias, &core_params],
+                &Launch {
+                    outputs: &[(&[bh, sq, d], Dtype::Bfloat16)],
+                    grid: [tg_x * 128, bh, 1],
+                    threadgroup: [128, 1, 1],
+                    ints: &[],
+                    dtypes: &[],
+                    bools: &[("HAS_BIAS", false)],
+                },
+            )?
+            .into_iter()
+            .next()
+            .unwrap();
+        return out.reshape(&[1, bh, sq, d]);
+    };
+
+    // 1. Quantize ONLY `k_new` using `p.k_mean`
+    let knp_arr = Array::from_slice(&[skn as u32, skn_pad as u32], &[2]);
+    let mut kn_outs = quant_k_kernel()?.apply(
+        &[&kn_flat, &p.k_mean, &knp_arr],
+        &Launch {
+            outputs: &[(&[bh, skn_pad, d], Dtype::Int8), (&[bh, nb_kn], Dtype::Float32)],
+            grid: [128, nb_kn, bh],
+            threadgroup: [128, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let kn_scale = kn_outs.pop().unwrap();
+    let kn_i8 = kn_outs.pop().unwrap();
+
+    // 2. Fused 2-pass V colmax + INT8 quantize
+    let (vn_i8, vn_scale) = quant_v_fused(&vn_flat, bh, skn, skn_pad, nb_kn)?;
+
+    // 3. Optional Sol-Sage2 sparse routing over frozen past history directly from `(q_i8, q_scale)`!
+    let sink_blocks = (sink_tokens + 127) / 128;
+    let rec_blocks = (frame_seqlen + 127) / 128;
+    let bq_tile = frame_seqlen.max(64);
+    let nb_q = (sq + bq_tile - 1) / bq_tile;
+    let mut has_sparse = false;
+    let mut k_top = p.nb_k;
+    let (top_idx, c_bias) = if let Some(kf) = past_keep_frac {
+        let raw_kt = ((p.nb_k as f32) * kf).ceil() as i32;
+        let pin_sink = if sink_blocks + rec_blocks + 4 <= raw_kt {
+            sink_blocks
+        } else {
+            rec_blocks.min(sink_blocks)
+        };
+        let kt = raw_kt.max(pin_sink + rec_blocks + 4).min(p.nb_k);
+        if kf < 0.99 && kt < p.nb_k - 2 && p.nb_k <= 1024 {
+            has_sparse = true;
+            k_top = kt;
+            let qm_params = Array::from_slice(&[sq as u32, sq_pad as u32, bq_tile as u32, nb_q as u32], &[4]);
+            let q_bar = sol_q_means_i8_kernel()?
+                .apply(
+                    &[q_i8, q_scale, &qm_params],
+                    &Launch {
+                        outputs: &[(&[bh, nb_q, d], Dtype::Bfloat16)],
+                        grid: [128, nb_q, bh],
+                        threadgroup: [128, 1, 1],
+                        ints: &[],
+                        dtypes: &[],
+                        bools: &[],
+                    },
+                )?
+                .into_iter()
+                .next()
+                .unwrap();
+            // q_bar already carries attn scale!
+            let scores = q_bar
+                .matmul(&p.kc_bf.transpose_axes(&[0, 2, 1])?)?
+                .as_dtype(Dtype::Float32)?;
+            let rec_lo = (p.nb_k - rec_blocks).max(pin_sink);
+            let mut bm = vec![0.0f32; p.nb_k as usize];
+            for bi in 0..(p.nb_k as usize) {
+                if (bi as i32) < pin_sink {
+                    bm[bi] = 4e4f32;
+                } else if (bi as i32) >= rec_lo {
+                    bm[bi] = 3.5e4f32;
+                } else if (bi as i32) < sink_blocks {
+                    bm[bi] = 0.5f32;
+                }
+            }
+            let boost = Array::from_slice(&bm, &[1, 1, p.nb_k]);
+            let neg_scores = scores.add(&boost)?.negative()?;
+            let part = argpartition_axis(&neg_scores, k_top - 1, -1)?;
+            let ti = part.index((.., .., ..k_top)).as_dtype(Dtype::Uint32)?.contiguous()?;
+            let cb_params = Array::from_slice(
+                &[p.sk_real as u32, p.nb_k as u32, k_top as u32, p.nb_c_pad as u32, nb_q as u32],
+                &[5],
+            );
+            let cb = sol_build_cbias_kernel()?
+                .apply(
+                    &[&ti, &cb_params],
+                    &Launch {
+                        outputs: &[(&[bh, nb_q, p.nb_c_pad], Dtype::Float16)],
+                        grid: [128, nb_q, bh],
+                        threadgroup: [128, 1, 1],
+                        ints: &[],
+                        dtypes: &[],
+                        bools: &[],
+                    },
+                )?
+                .into_iter()
+                .next()
+                .unwrap();
+            (ti, cb)
+        } else {
+            (Array::from_slice(&[0u32], &[1]), Array::from_slice(&[0.0f32], &[1]).as_dtype(Dtype::Float16)?)
+        }
+    } else {
+        (Array::from_slice(&[0u32], &[1]), Array::from_slice(&[0.0f32], &[1]).as_dtype(Dtype::Float16)?)
+    };
+
+    let core_params = Array::from_slice(
+        &[
+            sq as u32,
+            sq_pad as u32,
+            p.sk_real as u32,
+            p.sk_pad as u32,
+            skn as u32,
+            skn_pad as u32,
+            p.nb_k as u32,
+            nb_kn as u32,
+            bq_tile as u32,
+            nb_q as u32,
+            k_top as u32,
+            p.nb_c_blk as u32,
+        ],
+        &[12],
+    );
+    let tg_x = sq_pad / 32;
+    let out = sage2_split_kv_kernel()?
+        .apply(
+            &[
+                q_i8, &p.k_i8, &p.v_i8, &p.kc_i8, &p.vc_i8, &kn_i8, &vn_i8,
+                q_scale, &p.k_scale, &p.kc_scale, &kn_scale, &p.v_scale, &vn_scale,
+                &top_idx, &c_bias, &core_params,
+            ],
+            &Launch {
+                outputs: &[(&[bh, sq, d], Dtype::Bfloat16)],
+                grid: [tg_x * 128, bh, 1],
+                threadgroup: [128, 1, 1],
+                ints: &[],
+                dtypes: &[],
+                bools: &[("HAS_SPARSE_PAST", has_sparse)],
+            },
+        )?
+        .into_iter()
+        .next()
+        .unwrap();
+
+    out.reshape(&[1, bh, sq, d])
 }
 
 #[cfg(test)]

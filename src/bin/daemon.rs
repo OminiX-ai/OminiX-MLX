@@ -243,6 +243,7 @@ fn main() -> Result<(), Exception> {
     let mut nax_group: Option<i32> = Some(0);
     let mut use_bf16_nax = true;
     let mut use_pipe = true;
+    let mut use_ulysses = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -259,6 +260,8 @@ fn main() -> Result<(), Exception> {
             "--bf16" => { nax_group = None; }
             "--no-bf16-nax" => { use_bf16_nax = false; }
             "--no-pipe" => { use_pipe = false; }
+            "--ulysses" => { use_ulysses = true; }
+            "--sptp" => { use_ulysses = false; }
             other => panic!("unknown arg: {other}"),
         }
         i += 1;
@@ -268,6 +271,8 @@ fn main() -> Result<(), Exception> {
     let rank = dist.rank();
     let mode = if dist.world() == 1 {
         ParallelMode::Single
+    } else if use_ulysses {
+        ParallelMode::Ulysses
     } else if use_pipe {
         ParallelMode::SpTpPipe
     } else {

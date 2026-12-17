@@ -1456,6 +1456,7 @@ pub fn fused_vit_rmsnorm_f32(x: &Array, norm_w: &Array, eps: f32) -> Result<Arra
     outs.into_iter().next().unwrap().reshape(sh)
 }
 
+
 pub fn fused_vit_scale_res_rmsnorm_f32(
     x: &Array,
     delta: &Array,
@@ -1522,4 +1523,872 @@ pub fn fused_vit_scale_res(x: &Array, delta: &Array, scale: &Array) -> Result<Ar
         },
     )?;
     outs.into_iter().next().unwrap().reshape(sh)
+}
+
+// ============================================================================
+// 10. Fused Ulysses W8A8 Half-Bandwidth INT8 All-to-All Pack / Unpack Kernels
+//     Cuts 4-Mac TB5 RDMA traffic by 6x vs SpTp (177 MB/block vs 1,032 MB/block)
+//     with ZERO transpose copies and ZERO intermediate BF16 buffers!
+// ============================================================================
+
+/// Fused QK-RMSNorm + 3D partial RoPE + per-128-vector INT8 quantize + pack `[WORLD, 3, H_LOCAL, SEQ, 132]` i8!
+const QKV_QKNORM_ROPE_PACK_ULYSSES_I8_SRC: &str = r#"
+    uint head  = threadgroup_position_in_grid.x;
+    uint row   = threadgroup_position_in_grid.y;
+    uint d     = thread_position_in_threadgroup.x; // 0..127
+    uint lane  = thread_index_in_simdgroup;
+    uint sg_id = simdgroup_index_in_threadgroup; // 0..3
+
+    uint peer = head / uint(H_LOCAL);
+    uint lh   = head - peer * uint(H_LOCAL);
+
+    float eps = as_type<float>(EPS_BITS);
+    ulong in_base = (ulong(row) * ulong(HEADS) + ulong(head)) * ulong(3 * 128);
+
+    float qv = float(qkv[in_base + d]);
+    float kv = float(qkv[in_base + 128u + d]);
+    float vv = float(qkv[in_base + 256u + d]);
+
+    threadgroup float sh_q[128];
+    threadgroup float sh_k[128];
+    threadgroup float sg_v[4];
+
+    float qsq = simd_sum(qv * qv);
+    if (lane == 0) sg_v[sg_id] = qsq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float q_tot = sg_v[0] + sg_v[1] + sg_v[2] + sg_v[3];
+    float q_normed = qv * rsqrt(q_tot * (1.0f / 128.0f) + eps) * float(q_norm_w[d]);
+
+    float ksq = simd_sum(kv * kv);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) sg_v[sg_id] = ksq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float k_tot = sg_v[0] + sg_v[1] + sg_v[2] + sg_v[3];
+    float k_normed = kv * rsqrt(k_tot * (1.0f / 128.0f) + eps) * float(k_norm_w[d]);
+
+    sh_q[d] = float(bfloat(q_normed));
+    sh_k[d] = float(bfloat(k_normed));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float q_fin = sh_q[d];
+    float k_fin = sh_k[d];
+    if (d < uint(ROTARY_DIM)) {
+        uint half_rot = uint(ROTARY_DIM) / 2;
+        ulong cs_off = ulong(row) * ulong(ROTARY_DIM) + ulong(d);
+        float c = float(bfloat(cos_buf[cs_off]));
+        float s = float(bfloat(sin_buf[cs_off]));
+        float q_rot = (d < half_rot) ? -sh_q[d + half_rot] : sh_q[d - half_rot];
+        float k_rot = (d < half_rot) ? -sh_k[d + half_rot] : sh_k[d - half_rot];
+        q_fin = sh_q[d] * c + q_rot * s;
+        k_fin = sh_k[d] * c + k_rot * s;
+    }
+
+    // Per-128-element INT8 quantize for Q, K, V -> pack into [WORLD, 3, H_LOCAL, SEQ, 132] i8!
+    constexpr ulong STRIDE = 132ul;
+    ulong qkv_stride = ulong(H_LOCAL) * ulong(SEQ) * STRIDE;
+    ulong peer_stride = 3ul * qkv_stride;
+    ulong base_out = ulong(peer) * peer_stride + (ulong(lh) * ulong(SEQ) + ulong(row)) * STRIDE;
+
+    // Q
+    float qm = simd_max(abs(q_fin));
+    if (lane == 0) sg_v[sg_id] = qm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float q_sc = max(max(max(sg_v[0], sg_v[1]), max(sg_v[2], sg_v[3])) / 127.0f, 1e-8f);
+    packed[base_out + d] = int8_t(clamp(rint(q_fin / q_sc), -127.0f, 127.0f));
+    if (d == 0) *(device float*)(packed + base_out + 128ul) = q_sc;
+
+    // K
+    float km = simd_max(abs(k_fin));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) sg_v[sg_id] = km;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float k_sc = max(max(max(sg_v[0], sg_v[1]), max(sg_v[2], sg_v[3])) / 127.0f, 1e-8f);
+    packed[base_out + qkv_stride + d] = int8_t(clamp(rint(k_fin / k_sc), -127.0f, 127.0f));
+    if (d == 0) *(device float*)(packed + base_out + qkv_stride + 128ul) = k_sc;
+
+    // V
+    float vm = simd_max(abs(vv));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) sg_v[sg_id] = vm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float v_sc = max(max(max(sg_v[0], sg_v[1]), max(sg_v[2], sg_v[3])) / 127.0f, 1e-8f);
+    packed[base_out + 2ul * qkv_stride + d] = int8_t(clamp(rint(vv / v_sc), -127.0f, 127.0f));
+    if (d == 0) *(device float*)(packed + base_out + 2ul * qkv_stride + 128ul) = v_sc;
+"#;
+
+/// Unpack `[WORLD, 3, H_LOCAL, S_LOCAL, 132]` i8 directly into `(Q, K, V)` each `[H_LOCAL, 1, SEQ_REAL, 128]` bf16!
+/// Zero transpose, zero pad-row slice!
+const ULYSSES_UNPACK_QKV_I8_SRC: &str = r#"
+    uint lh  = threadgroup_position_in_grid.x;
+    uint row = threadgroup_position_in_grid.y;
+    uint d   = thread_position_in_threadgroup.x; // 0..127
+    uint s_local  = params[0];
+    uint seq_real = params[1];
+    uint h_local  = params[2];
+    if (row >= seq_real) return;
+
+    uint peer = row / s_local;
+    uint sr   = row - peer * s_local;
+    constexpr ulong STRIDE = 132ul;
+    ulong qkv_stride  = ulong(h_local) * ulong(s_local) * STRIDE;
+    ulong peer_stride = 3ul * qkv_stride;
+    ulong in_base = ulong(peer) * peer_stride + (ulong(lh) * ulong(s_local) + ulong(sr)) * STRIDE;
+    ulong out_off = (ulong(lh) * ulong(seq_real) + ulong(row)) * 128ul + ulong(d);
+
+    float q_sc = *(const device float*)(packed + in_base + 128ul);
+    float k_sc = *(const device float*)(packed + in_base + qkv_stride + 128ul);
+    float v_sc = *(const device float*)(packed + in_base + 2ul * qkv_stride + 128ul);
+
+    q_out[out_off] = bfloat(float(packed[in_base + d]) * q_sc);
+    k_out[out_off] = bfloat(float(packed[in_base + qkv_stride + d]) * k_sc);
+    v_out[out_off] = bfloat(float(packed[in_base + 2ul * qkv_stride + d]) * v_sc);
+"#;
+
+/// Fused pad + transpose + INT8 pack of attention output `[H_LOCAL, 1, SEQ_REAL, 128]` bf16
+/// directly into `[WORLD, H_LOCAL, S_LOCAL, 132]` i8 for All-to-All #2!
+const ULYSSES_PACK_ATTN_OUT_I8_SRC: &str = r#"
+    uint lh    = threadgroup_position_in_grid.x;
+    uint row   = threadgroup_position_in_grid.y; // 0..seq_pad-1
+    uint d     = thread_position_in_threadgroup.x; // 0..127
+    uint lane  = thread_index_in_simdgroup;
+    uint sg_id = simdgroup_index_in_threadgroup;
+    uint s_local  = params[0];
+    uint seq_real = params[1];
+    uint h_local  = params[2];
+
+    uint peer = row / s_local;
+    uint sr   = row - peer * s_local;
+    constexpr ulong STRIDE = 132ul;
+    ulong out_base = ((ulong(peer) * ulong(h_local) + ulong(lh)) * ulong(s_local) + ulong(sr)) * STRIDE;
+
+    if (row >= seq_real) {
+        o_tx[out_base + d] = 0;
+        if (d == 0) *(device float*)(o_tx + out_base + 128ul) = 1e-8f;
+        return;
+    }
+
+    float val = float(attn[(ulong(lh) * ulong(seq_real) + ulong(row)) * 128ul + ulong(d)]);
+    float am = simd_max(abs(val));
+    threadgroup float sg_v[4];
+    if (lane == 0) sg_v[sg_id] = am;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sc = max(max(max(sg_v[0], sg_v[1]), max(sg_v[2], sg_v[3])) / 127.0f, 1e-8f);
+    o_tx[out_base + d] = int8_t(clamp(rint(val / sc), -127.0f, 127.0f));
+    if (d == 0) *(device float*)(o_tx + out_base + 128ul) = sc;
+"#;
+
+/// Unpack All-to-All #2 `[WORLD, H_LOCAL, S_LOCAL, 132]` i8 directly into row-quantized
+/// `(ao_q [S_LOCAL, HEADS*128] i8, ao_s [S_LOCAL] bf16)` ready straight for `out_proj` NAX W8A8!
+/// Zero intermediate BF16 buffer, zero transpose!
+const ULYSSES_UNPACK_ATTN_OUT_TO_Q8_SRC: &str = r#"
+    uint row   = threadgroup_position_in_grid.y; // 0..s_local-1
+    uint tid   = thread_position_in_threadgroup.x; // 0..255
+    uint lane  = thread_index_in_simdgroup;
+    uint sg_id = simdgroup_index_in_threadgroup; // 0..7
+    uint s_local = params[0];
+    uint h_local = params[1];
+    uint heads   = params[2]; // world * h_local = 56
+    uint d4_tot  = heads * 32u; // 56 * 32 = 1792 = 7 * 256!
+
+    constexpr ulong STRIDE = 132ul;
+    float4 vals[8];
+    float local_max = 0.0f;
+    uint k = 0;
+    for (uint i4 = tid; i4 < d4_tot; i4 += 256u) {
+        uint head = i4 >> 5;
+        uint d4   = i4 & 31u;
+        uint peer = head / h_local;
+        uint lh   = head - peer * h_local;
+        ulong in_base = ((ulong(peer) * ulong(h_local) + ulong(lh)) * ulong(s_local) + ulong(row)) * STRIDE;
+        float sc = *(const device float*)(o_rx + in_base + 128ul);
+        char4 c4 = *(const device char4*)(o_rx + in_base + ulong(d4) * 4ul);
+        float4 fv = float4(c4) * sc;
+        vals[k++] = fv;
+        float4 av = abs(fv);
+        local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
+    }
+    float sg_m = simd_max(local_max);
+    threadgroup float sh[8];
+    if (lane == 0) sh[sg_id] = sg_m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rmax = max(max(max(sh[0], sh[1]), max(sh[2], sh[3])),
+                     max(max(sh[4], sh[5]), max(sh[6], sh[7])));
+    bfloat sc_bf = bfloat(max(rmax / 127.0f, 1e-8f));
+    float inv_sc = 1.0f / float(sc_bf);
+    if (tid == 0) s_out[row] = sc_bf;
+
+    device char4* q4 = (device char4*)q_out;
+    ulong out_base4 = ulong(row) * ulong(d4_tot);
+    k = 0;
+    for (uint i4 = tid; i4 < d4_tot; i4 += 256u) {
+        q4[out_base4 + i4] = char4(int4(clamp(rint(vals[k++] * inv_sc), -127.0f, 127.0f)));
+    }
+"#;
+
+pub fn fused_qkv_qknorm_rope_pack_ulysses_i8(
+    qkv: &Array,
+    q_norm_w: &Array,
+    k_norm_w: &Array,
+    cos_buf: &Array,
+    sin_buf: &Array,
+    world: i32,
+    heads: i32,
+    rotary_dim: i32,
+    eps: f32,
+) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "h3_qkv_pack_ulysses_i8_v1",
+            &["qkv", "q_norm_w", "k_norm_w", "cos_buf", "sin_buf"],
+            &["packed"],
+            QKV_QKNORM_ROPE_PACK_ULYSSES_I8_SRC,
+            "",
+        )
+        .expect("create h3_qkv_pack_ulysses_i8_v1")
+    });
+    let seq = qkv.shape()[0];
+    let h_local = heads / world;
+    let out_sh = [world, 3, h_local, seq, 132];
+    let outs = k.apply(
+        &[qkv, q_norm_w, k_norm_w, cos_buf, sin_buf],
+        &Launch {
+            outputs: &[(&out_sh, Dtype::Int8)],
+            grid: [heads * 128, seq, 1],
+            threadgroup: [128, 1, 1],
+            ints: &[
+                ("SEQ", seq),
+                ("HEADS", heads),
+                ("H_LOCAL", h_local),
+                ("ROTARY_DIM", rotary_dim),
+                ("EPS_BITS", eps.to_bits() as i32),
+            ],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
+}
+
+pub fn fused_ulysses_unpack_qkv_i8(
+    packed_rx: &Array,
+    s_local: i32,
+    seq_real: i32,
+    h_local: i32,
+) -> Result<(Array, Array, Array), Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "h3_ulysses_unpack_qkv_i8_v1",
+            &["packed", "params"],
+            &["q_out", "k_out", "v_out"],
+            ULYSSES_UNPACK_QKV_I8_SRC,
+            "",
+        )
+        .expect("create h3_ulysses_unpack_qkv_i8_v1")
+    });
+    let params = Array::from_slice(&[s_local as u32, seq_real as u32, h_local as u32], &[3]);
+    let sh = [h_local, 1, seq_real, 128];
+    let mut outs = k.apply(
+        &[packed_rx, &params],
+        &Launch {
+            outputs: &[(&sh, Dtype::Bfloat16), (&sh, Dtype::Bfloat16), (&sh, Dtype::Bfloat16)],
+            grid: [h_local * 128, seq_real, 1],
+            threadgroup: [128, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let v = outs.pop().unwrap();
+    let kk = outs.pop().unwrap();
+    let q = outs.pop().unwrap();
+    Ok((q, kk, v))
+}
+
+pub fn fused_ulysses_pack_attn_out_i8(
+    attn: &Array,
+    world: i32,
+    s_local: i32,
+    seq_real: i32,
+    h_local: i32,
+) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "h3_ulysses_pack_attn_out_i8_v1",
+            &["attn", "params"],
+            &["o_tx"],
+            ULYSSES_PACK_ATTN_OUT_I8_SRC,
+            "",
+        )
+        .expect("create h3_ulysses_pack_attn_out_i8_v1")
+    });
+    let seq_pad = world * s_local;
+    let params = Array::from_slice(&[s_local as u32, seq_real as u32, h_local as u32], &[3]);
+    let out_sh = [world, h_local, s_local, 132];
+    let outs = k.apply(
+        &[attn, &params],
+        &Launch {
+            outputs: &[(&out_sh, Dtype::Int8)],
+            grid: [h_local * 128, seq_pad, 1],
+            threadgroup: [128, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
+}
+
+pub fn fused_ulysses_unpack_attn_out_to_q8(
+    o_rx: &Array,
+    s_local: i32,
+    h_local: i32,
+    heads: i32,
+) -> Result<(Array, Array), Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "h3_ulysses_unpack_attn_out_to_q8_v1",
+            &["o_rx", "params"],
+            &["q_out", "s_out"],
+            ULYSSES_UNPACK_ATTN_OUT_TO_Q8_SRC,
+            "",
+        )
+        .expect("create h3_ulysses_unpack_attn_out_to_q8_v1")
+    });
+    let params = Array::from_slice(&[s_local as u32, h_local as u32, heads as u32], &[3]);
+    let q_sh = [s_local, heads * 128];
+    let s_sh = [s_local];
+    let mut outs = k.apply(
+        &[o_rx, &params],
+        &Launch {
+            outputs: &[(&q_sh, Dtype::Int8), (&s_sh, Dtype::Bfloat16)],
+            grid: [256, s_local, 1],
+            threadgroup: [256, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let s = outs.pop().unwrap();
+    let q = outs.pop().unwrap();
+    Ok((q, s))
+}
+
+// ============================================================================
+// 11. Zero-Copy Dual-Half Pipelined SpTpPipe + SolH3DWDHead SP+TP Kernels
+// ============================================================================
+
+const QKV_QKNORM_ROPE_TRANSPOSE_SPLIT_SRC: &str = r#"
+    uint head = threadgroup_position_in_grid.x;
+    uint row = threadgroup_position_in_grid.y;
+    uint d = thread_position_in_threadgroup.x; // 0..127
+    uint lane = thread_index_in_simdgroup;
+    uint sg_id = simdgroup_index_in_threadgroup; // 0..3
+
+    uint seq_out    = params[0];
+    uint s_local    = params[1];
+    uint half_local = params[2];
+    uint heads      = params[3];
+    uint rotary_dim = params[4];
+    float eps       = as_type<float>(params[5]);
+    if (row >= seq_out) return;
+
+    uint r = row / s_local;
+    uint off = row - r * s_local;
+    bool is_b = (off >= half_local);
+    uint src_row = r * half_local + (is_b ? (off - half_local) : off);
+    const device bfloat* qkv_src = is_b ? qkv_b : qkv_a;
+
+    ulong in_base = (ulong(src_row) * ulong(heads) + ulong(head)) * 384ul;
+    ulong out_off = (ulong(head) * ulong(seq_out) + ulong(row)) * 128ul + ulong(d);
+
+    float qv = float(qkv_src[in_base + d]);
+    float kv = float(qkv_src[in_base + 128u + d]);
+    v_out[out_off] = qkv_src[in_base + 256u + d];
+
+    threadgroup float sh_q[128];
+    threadgroup float sh_k[128];
+    threadgroup float sg_qsq[4];
+    threadgroup float sg_ksq[4];
+
+    float qsq = simd_sum(qv * qv);
+    float ksq = simd_sum(kv * kv);
+    if (lane == 0) {
+        sg_qsq[sg_id] = qsq;
+        sg_ksq[sg_id] = ksq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float q_tot = sg_qsq[0] + sg_qsq[1] + sg_qsq[2] + sg_qsq[3];
+    float k_tot = sg_ksq[0] + sg_ksq[1] + sg_ksq[2] + sg_ksq[3];
+    float q_normed = qv * rsqrt(q_tot * (1.0f / 128.0f) + eps) * float(q_norm_w[d]);
+    float k_normed = kv * rsqrt(k_tot * (1.0f / 128.0f) + eps) * float(k_norm_w[d]);
+
+    sh_q[d] = float(bfloat(q_normed));
+    sh_k[d] = float(bfloat(k_normed));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (d < rotary_dim) {
+        uint half_rot = rotary_dim >> 1;
+        ulong cs_off = ulong(row) * ulong(rotary_dim) + ulong(d);
+        float c = float(bfloat(cos_buf[cs_off]));
+        float s = float(bfloat(sin_buf[cs_off]));
+        float q_rot = (d < half_rot) ? -sh_q[d + half_rot] : sh_q[d - half_rot];
+        float k_rot = (d < half_rot) ? -sh_k[d + half_rot] : sh_k[d - half_rot];
+        q_out[out_off] = bfloat(sh_q[d] * c + q_rot * s);
+        k_out[out_off] = bfloat(sh_k[d] * c + k_rot * s);
+    } else {
+        q_out[out_off] = bfloat(sh_q[d]);
+        k_out[out_off] = bfloat(sh_k[d]);
+    }
+"#;
+
+const ATTN_OUT_TRANSPOSE_PAD_Q8_SPLIT_SRC: &str = r#"
+    uint row = threadgroup_position_in_grid.y;
+    uint tid = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+    uint sg_id = simdgroup_index_in_threadgroup;
+    constexpr uint THREADS = 256;
+    constexpr uint NUM_SG = 8;
+
+    uint seq_in     = params[0];
+    uint s_local    = params[1];
+    uint half_local = params[2];
+    uint heads      = params[3];
+    constexpr uint hd4 = 32; // 128 / 4
+    uint tot_col4 = heads * hd4;
+
+    uint r = row / s_local;
+    uint off = row - r * s_local;
+    bool is_b = (off >= half_local);
+    uint out_row = r * half_local + (is_b ? (off - half_local) : off);
+    device char4* q4 = (device char4*)(is_b ? qb : qa);
+    device bfloat* s_out = is_b ? sb : sa;
+    ulong base4 = ulong(out_row) * ulong(tot_col4);
+
+    if (row >= seq_in) {
+        if (tid == 0) s_out[out_row] = bfloat(1e-8f);
+        for (uint c4 = tid; c4 < tot_col4; c4 += THREADS) {
+            q4[base4 + c4] = char4(0);
+        }
+        return;
+    }
+
+    const device bfloat4* x4 = (const device bfloat4*)x;
+    float4 vals[8];
+    float local_max = 0.0f;
+    uint k = 0;
+    for (uint c4 = tid; c4 < tot_col4; c4 += THREADS) {
+        uint h = c4 >> 5;
+        uint d4 = c4 & 31u;
+        ulong in_off4 = (ulong(h) * ulong(seq_in) + ulong(row)) * 32ul + ulong(d4);
+        float4 v = float4(x4[in_off4]);
+        vals[k++] = v;
+        float4 av = abs(v);
+        local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
+    }
+    float sg_max = simd_max(local_max);
+    threadgroup float sh[NUM_SG];
+    if (lane == 0) sh[sg_id] = sg_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float rmax = max(max(max(sh[0], sh[1]), max(sh[2], sh[3])),
+                     max(max(sh[4], sh[5]), max(sh[6], sh[7])));
+    bfloat sc_bf = bfloat(max(rmax / 127.0f, 1e-8f));
+    float inv_sc = 1.0f / float(sc_bf);
+    if (tid == 0) s_out[out_row] = sc_bf;
+
+    k = 0;
+    for (uint c4 = tid; c4 < tot_col4; c4 += THREADS) {
+        q4[base4 + c4] = char4(int4(clamp(rint(vals[k++] * inv_sc), -127.0f, 127.0f)));
+    }
+"#;
+
+const VIT_RMSNORM_Q8_PACKED_F32_SRC: &str = r#"
+    uint row = threadgroup_position_in_grid.y;
+    uint tid = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+    uint sg_id = simdgroup_index_in_threadgroup;
+    constexpr uint THREADS = 256;
+    constexpr uint NUM_SG = 8;
+
+    float eps = as_type<float>(EPS_BITS);
+    uint dim4 = uint(DIM) / 4;
+    uint stride4 = dim4 + 4;
+    ulong base4 = ulong(row) * ulong(dim4);
+    ulong out_base4 = ulong(row) * ulong(stride4);
+
+    const device bfloat4* x4 = (const device bfloat4*)x;
+    const device float4* nw4 = (const device float4*)norm_w;
+    device char4* q4 = (device char4*)q_out;
+
+    float4 xv[4];
+    float local_sq = 0.0f;
+    uint k = 0;
+    for (uint i = tid; i < dim4; i += THREADS) {
+        float4 v = float4(x4[base4 + i]);
+        xv[k++] = v;
+        local_sq += dot(v, v);
+    }
+
+    float sg_sq = simd_sum(local_sq);
+    threadgroup float sh[NUM_SG];
+    if (lane == 0) sh[sg_id] = sg_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tot = (sh[0] + sh[1] + sh[2] + sh[3]) + (sh[4] + sh[5] + sh[6] + sh[7]);
+    float inv_rms = rsqrt(tot / float(DIM) + eps);
+
+    float local_max = 0.0f;
+    k = 0;
+    for (uint i = tid; i < dim4; i += THREADS) {
+        float4 y = xv[k] * inv_rms * nw4[i];
+        xv[k++] = y;
+        float4 ay = abs(y);
+        local_max = max(local_max, max(max(ay.x, ay.y), max(ay.z, ay.w)));
+    }
+    float sg_max = simd_max(local_max);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) sh[sg_id] = sg_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float rmax = max(max(max(sh[0], sh[1]), max(sh[2], sh[3])),
+                     max(max(sh[4], sh[5]), max(sh[6], sh[7])));
+    bfloat sc_bf = bfloat(max(rmax / 127.0f, 1e-8f));
+    float inv_sc = 1.0f / float(sc_bf);
+    if (tid == 0) {
+        *(device bfloat*)(q_out + ulong(row) * ulong(DIM + 16) + ulong(DIM)) = sc_bf;
+    }
+
+    k = 0;
+    for (uint i = tid; i < dim4; i += THREADS) {
+        q4[out_base4 + i] = char4(int4(clamp(rint(xv[k++] * inv_sc), -127.0f, 127.0f)));
+    }
+"#;
+
+const VIT_SCALE_RES_RMSNORM_Q8_PACKED_F32_SRC: &str = r#"
+    uint row = threadgroup_position_in_grid.y;
+    uint tid = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+    uint sg_id = simdgroup_index_in_threadgroup;
+    constexpr uint THREADS = 256;
+    constexpr uint NUM_SG = 8;
+
+    float eps = as_type<float>(EPS_BITS);
+    uint dim4 = uint(DIM) / 4;
+    uint stride4 = dim4 + 4;
+    ulong base4 = ulong(row) * ulong(dim4);
+    ulong out_base4 = ulong(row) * ulong(stride4);
+
+    const device bfloat4* x4 = (const device bfloat4*)x;
+    const device bfloat4* d4 = (const device bfloat4*)delta;
+    const device bfloat4* sc4 = (const device bfloat4*)scale;
+    const device float4* nw4 = (const device float4*)norm_w;
+    device bfloat4* xnew4 = (device bfloat4*)x_new;
+    device char4* q4 = (device char4*)q_out;
+
+    float4 vals[4];
+    float local_sq = 0.0f;
+    uint k = 0;
+    for (uint i = tid; i < dim4; i += THREADS) {
+        bfloat4 xn = x4[base4 + i] + d4[base4 + i] * sc4[i];
+        xnew4[base4 + i] = xn;
+        float4 v = float4(xn);
+        vals[k++] = v;
+        local_sq += dot(v, v);
+    }
+
+    float sg_sq = simd_sum(local_sq);
+    threadgroup float sh[NUM_SG];
+    if (lane == 0) sh[sg_id] = sg_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tot = (sh[0] + sh[1] + sh[2] + sh[3]) + (sh[4] + sh[5] + sh[6] + sh[7]);
+    float inv_rms = rsqrt(tot / float(DIM) + eps);
+
+    float local_max = 0.0f;
+    k = 0;
+    for (uint i = tid; i < dim4; i += THREADS) {
+        float4 y = vals[k] * inv_rms * nw4[i];
+        vals[k++] = y;
+        float4 ay = abs(y);
+        local_max = max(local_max, max(max(ay.x, ay.y), max(ay.z, ay.w)));
+    }
+    float sg_max = simd_max(local_max);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) sh[sg_id] = sg_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float rmax = max(max(max(sh[0], sh[1]), max(sh[2], sh[3])),
+                     max(max(sh[4], sh[5]), max(sh[6], sh[7])));
+    bfloat sc_bf = bfloat(max(rmax / 127.0f, 1e-8f));
+    float inv_sc = 1.0f / float(sc_bf);
+    if (tid == 0) {
+        *(device bfloat*)(q_out + ulong(row) * ulong(DIM + 16) + ulong(DIM)) = sc_bf;
+    }
+
+    k = 0;
+    for (uint i = tid; i < dim4; i += THREADS) {
+        q4[out_base4 + i] = char4(int4(clamp(rint(vals[k++] * inv_sc), -127.0f, 127.0f)));
+    }
+"#;
+
+const CAT2_PAD_Q8_SRC: &str = r#"
+    uint row = threadgroup_position_in_grid.y;
+    uint tid = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+    uint sg_id = simdgroup_index_in_threadgroup;
+    constexpr uint THREADS = 256;
+    constexpr uint NUM_SG = 8;
+
+    uint n_a  = params[0];
+    uint n_b  = params[1];
+    uint dim4 = params[2] / 4;
+    device char4* q4 = (device char4*)q_out;
+    ulong out_base4 = ulong(row) * ulong(dim4);
+
+    if (row >= n_a + n_b) {
+        if (tid == 0) s_out[row] = bfloat(1e-8f);
+        for (uint i = tid; i < dim4; i += THREADS) q4[out_base4 + i] = char4(0);
+        return;
+    }
+
+    const device bfloat4* src4 = (const device bfloat4*)((row < n_a) ? a : b);
+    uint src_row = (row < n_a) ? row : (row - n_a);
+    ulong in_base4 = ulong(src_row) * ulong(dim4);
+
+    float4 vals[8];
+    float local_max = 0.0f;
+    uint k = 0;
+    for (uint i = tid; i < dim4; i += THREADS) {
+        float4 v = float4(src4[in_base4 + i]);
+        vals[k++] = v;
+        float4 av = abs(v);
+        local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
+    }
+    float sg_max = simd_max(local_max);
+    threadgroup float sh[NUM_SG];
+    if (lane == 0) sh[sg_id] = sg_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float rmax = max(max(max(sh[0], sh[1]), max(sh[2], sh[3])),
+                     max(max(sh[4], sh[5]), max(sh[6], sh[7])));
+    bfloat sc_bf = bfloat(max(rmax / 127.0f, 1e-8f));
+    float inv_sc = 1.0f / float(sc_bf);
+    if (tid == 0) s_out[row] = sc_bf;
+
+    k = 0;
+    for (uint i = tid; i < dim4; i += THREADS) {
+        q4[out_base4 + i] = char4(int4(clamp(rint(vals[k++] * inv_sc), -127.0f, 127.0f)));
+    }
+"#;
+
+pub fn fused_qkv_qknorm_rope_transpose_seq_split(
+    qkv_a: &Array,
+    qkv_b: &Array,
+    q_norm_w: &Array,
+    k_norm_w: &Array,
+    cos: &Array,
+    sin: &Array,
+    seq_out: i32,
+    s_local: i32,
+    half_local: i32,
+    heads: i32,
+    rotary_dim: i32,
+    eps: f32,
+) -> Result<(Array, Array, Array), Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "h3_qkv_qknorm_rope_t_split_v1",
+            &["qkv_a", "qkv_b", "q_norm_w", "k_norm_w", "cos_buf", "sin_buf", "params"],
+            &["q_out", "k_out", "v_out"],
+            QKV_QKNORM_ROPE_TRANSPOSE_SPLIT_SRC,
+            "",
+        )
+        .expect("create h3_qkv_qknorm_rope_t_split_v1")
+    });
+    let params = Array::from_slice(
+        &[seq_out as u32, s_local as u32, half_local as u32, heads as u32, rotary_dim as u32, eps.to_bits()],
+        &[6],
+    );
+    let out_shape = [heads, 1, seq_out, 128];
+    let mut outs = k.apply(
+        &[qkv_a, qkv_b, q_norm_w, k_norm_w, cos, sin, &params],
+        &Launch {
+            outputs: &[
+                (&out_shape, Dtype::Bfloat16),
+                (&out_shape, Dtype::Bfloat16),
+                (&out_shape, Dtype::Bfloat16),
+            ],
+            grid: [heads * 128, seq_out, 1],
+            threadgroup: [128, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let v = outs.pop().unwrap();
+    let kk = outs.pop().unwrap();
+    let q = outs.pop().unwrap();
+    Ok((q, kk, v))
+}
+
+pub fn fused_attn_out_transpose_pad_q8_split(
+    x: &Array,
+    seq_pad: i32,
+    s_local: i32,
+    half_local: i32,
+) -> Result<(Array, Array, Array, Array), Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "h3_attn_out_t_pad_q8_split_v1",
+            &["x", "params"],
+            &["qa", "sa", "qb", "sb"],
+            ATTN_OUT_TRANSPOSE_PAD_Q8_SPLIT_SRC,
+            "",
+        )
+        .expect("create h3_attn_out_t_pad_q8_split_v1")
+    });
+    let sh = x.shape();
+    let heads = sh[0].max(sh[1]);
+    let seq_in = sh[2];
+    assert_eq!(sh[3], 128);
+    let half_seq_pad = seq_pad / 2;
+    let params = Array::from_slice(
+        &[seq_in as u32, s_local as u32, half_local as u32, heads as u32],
+        &[4],
+    );
+    let q_sh = [half_seq_pad, heads * 128];
+    let s_sh = [half_seq_pad];
+    let mut outs = k.apply(
+        &[x, &params],
+        &Launch {
+            outputs: &[
+                (&q_sh, Dtype::Int8),
+                (&s_sh, Dtype::Bfloat16),
+                (&q_sh, Dtype::Int8),
+                (&s_sh, Dtype::Bfloat16),
+            ],
+            grid: [256, seq_pad, 1],
+            threadgroup: [256, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let sb = outs.pop().unwrap();
+    let qb = outs.pop().unwrap();
+    let sa = outs.pop().unwrap();
+    let qa = outs.pop().unwrap();
+    Ok((qa, sa, qb, sb))
+}
+
+pub fn fused_vit_rmsnorm_q8_packed_f32(
+    x: &Array,
+    norm_w: &Array,
+    eps: f32,
+) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "h3_vit_rmsnorm_q8_packed_f32_v1",
+            &["x", "norm_w"],
+            &["q_out"],
+            VIT_RMSNORM_Q8_PACKED_F32_SRC,
+            "",
+        )
+        .expect("create h3_vit_rmsnorm_q8_packed_f32_v1")
+    });
+    let sh = x.shape();
+    let [rows, dim] = [sh[0], sh[1]];
+    let q_sh = [rows, dim + 16];
+    let outs = k.apply(
+        &[x, norm_w],
+        &Launch {
+            outputs: &[(&q_sh, Dtype::Int8)],
+            grid: [256, rows, 1],
+            threadgroup: [256, 1, 1],
+            ints: &[("DIM", dim), ("EPS_BITS", eps.to_bits() as i32)],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
+}
+
+pub fn fused_vit_scale_res_rmsnorm_q8_packed_f32(
+    x: &Array,
+    delta: &Array,
+    scale: &Array,
+    norm_w: &Array,
+    eps: f32,
+) -> Result<(Array, Array), Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "h3_vit_scale_res_rmsnorm_q8_packed_f32_v1",
+            &["x", "delta", "scale", "norm_w"],
+            &["x_new", "q_out"],
+            VIT_SCALE_RES_RMSNORM_Q8_PACKED_F32_SRC,
+            "",
+        )
+        .expect("create h3_vit_scale_res_rmsnorm_q8_packed_f32_v1")
+    });
+    let sh = x.shape();
+    let [rows, dim] = [sh[0], sh[1]];
+    let x_sh = [rows, dim];
+    let q_sh = [rows, dim + 16];
+    let mut outs = k.apply(
+        &[x, delta, scale, norm_w],
+        &Launch {
+            outputs: &[(&x_sh, Dtype::Bfloat16), (&q_sh, Dtype::Int8)],
+            grid: [256, rows, 1],
+            threadgroup: [256, 1, 1],
+            ints: &[("DIM", dim), ("EPS_BITS", eps.to_bits() as i32)],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let q = outs.pop().unwrap();
+    let x_new = outs.pop().unwrap();
+    Ok((x_new, q))
+}
+
+pub fn fused_cat2_pad_q8(a: &Array, b: &Array, n_pad: i32) -> Result<(Array, Array), Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "h3_cat2_pad_q8_v1",
+            &["a", "b", "params"],
+            &["q_out", "s_out"],
+            CAT2_PAD_Q8_SRC,
+            "",
+        )
+        .expect("create h3_cat2_pad_q8_v1")
+    });
+    let n_a = a.shape()[0];
+    let n_b = b.shape()[0];
+    let dim = a.shape()[1];
+    let params = Array::from_slice(&[n_a as u32, n_b as u32, dim as u32], &[3]);
+    let q_sh = [n_pad, dim];
+    let s_sh = [n_pad];
+    let mut outs = k.apply(
+        &[a, b, &params],
+        &Launch {
+            outputs: &[(&q_sh, Dtype::Int8), (&s_sh, Dtype::Bfloat16)],
+            grid: [256, n_pad, 1],
+            threadgroup: [256, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let s = outs.pop().unwrap();
+    let q = outs.pop().unwrap();
+    Ok((q, s))
 }

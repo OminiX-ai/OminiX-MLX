@@ -56,6 +56,10 @@ struct StreamRequest {
     local_window_frames: usize,
     #[serde(default)]
     past_keep: Option<f32>,
+    #[serde(default = "d_sr_mode")]
+    sr_mode: String, // "metal" (Lanczos+CAS on GPU) | "ane" (Dual-ANE CoreML SPAN-2x Neural SR)
+    #[serde(default = "d_ane_workers")]
+    ane_workers: usize,
     #[serde(default)]
     shutdown: bool,
 }
@@ -68,6 +72,8 @@ fn d_fps() -> u32 { 24 }
 fn d_out_dir() -> String { "/Users/Shared/h3-agy/out/longlive_last".to_string() }
 fn d_mux() -> bool { true }
 fn d_local_win() -> usize { 12 }
+fn d_sr_mode() -> String { "metal".to_string() }
+fn d_ane_workers() -> usize { 4 }
 
 #[derive(Debug, Serialize)]
 struct StreamResponse {
@@ -184,6 +190,8 @@ fn main() -> Result<(), Exception> {
     let args: Vec<String> = std::env::args().collect();
     let mut model_dir = "/Users/Shared/models/LongLive-1.3B".to_string();
     let mut mux_bin = "/Users/Shared/h3-agy/bin/mux_mp4".to_string();
+    let mut ane_mux_bin = "/Users/Shared/h3-agy/bin/ane_sr_mux".to_string();
+    let mut ane_model_dir = "/Users/Shared/models/SR-2x/coreml".to_string();
     let mut port: u16 = 8022;
     let mut nax_group: Option<i32> = None; // BF16 default (can pass --nax-group 0 for W8A8 NAX!)
     let mut mode = "sp".to_string(); // "sp" (4-Mac SP=4) | "pp" (4-Mac 4-stage zero-bubble ring pipeline!)
@@ -193,6 +201,8 @@ fn main() -> Result<(), Exception> {
         match args[i].as_str() {
             "--model-dir" => { i += 1; model_dir = args[i].clone(); }
             "--mux-bin" => { i += 1; mux_bin = args[i].clone(); }
+            "--ane-mux-bin" => { i += 1; ane_mux_bin = args[i].clone(); }
+            "--ane-model-dir" => { i += 1; ane_model_dir = args[i].clone(); }
             "--port" => { i += 1; port = args[i].parse().unwrap(); }
             "--nax-group" => { i += 1; nax_group = Some(args[i].parse().unwrap()); }
             "--mode" => { i += 1; mode = args[i].clone(); }
@@ -333,6 +343,13 @@ fn main() -> Result<(), Exception> {
         let mut total_frames = 0usize;
         let t_stream_start = Instant::now();
 
+        let ane_model_path = PathBuf::from(&ane_model_dir).join(format!("sr2x_span_{width}x{height}.mlmodelc"));
+        let use_ane_sr = req.sr_mode.eq_ignore_ascii_case("ane")
+            && out_w == width * 2
+            && out_h == height * 2
+            && ane_model_path.exists()
+            && std::path::Path::new(&ane_mux_bin).exists();
+
         if let Some(ref m_pp) = model_pp {
             let (emitted_ms, first_ms) = m_pp.stream_chunks_pp4(
                 req.num_chunks,
@@ -348,12 +365,17 @@ fn main() -> Result<(), Exception> {
                 &dist,
                 |_c, clean| {
                     let mut rgb = tae.as_ref().unwrap().decode_chunk(clean, &mut tae_state)?;
-                    if out_w != width || out_h != height {
+                    if !use_ane_sr && (out_w != width || out_h != height) {
                         rgb = upscale_rgb_metal(&rgb, out_h as i32, out_w as i32)?;
                     }
-                    mlx_rs::transforms::async_eval([&rgb])?;
-                    total_frames += rgb.shape()[0] as usize;
-                    all_rgb_chunks.push(rgb);
+                    // Immediately quantize to Uint8 to cut accumulated GPU RAM 4x (prevents late-chunk drift!)
+                    let rgb_u8 = rgb
+                        .multiply(Array::from_f32(255.0))?
+                        .round(None)?
+                        .as_dtype(Dtype::Uint8)?;
+                    mlx_rs::transforms::async_eval([&rgb_u8])?;
+                    total_frames += rgb_u8.shape()[0] as usize;
+                    all_rgb_chunks.push(rgb_u8);
                     Ok(())
                 },
             )?;
@@ -408,12 +430,16 @@ fn main() -> Result<(), Exception> {
 
                 if rank == 0 {
                     let mut rgb = tae.as_ref().unwrap().decode_chunk(&clean, &mut tae_state)?;
-                    if out_w != width || out_h != height {
+                    if !use_ane_sr && (out_w != width || out_h != height) {
                         rgb = upscale_rgb_metal(&rgb, out_h as i32, out_w as i32)?;
-                        rgb.eval()?;
                     }
-                    total_frames += rgb.shape()[0] as usize;
-                    all_rgb_chunks.push(rgb);
+                    let rgb_u8 = rgb
+                        .multiply(Array::from_f32(255.0))?
+                        .round(None)?
+                        .as_dtype(Dtype::Uint8)?;
+                    rgb_u8.eval()?;
+                    total_frames += rgb_u8.shape()[0] as usize;
+                    all_rgb_chunks.push(rgb_u8);
                 }
                 let dt_ms = tc0.elapsed().as_secs_f64() * 1000.0;
                 chunk_ms.push(dt_ms);
@@ -434,11 +460,7 @@ fn main() -> Result<(), Exception> {
             let mp4_path = PathBuf::from(&req.out_dir).join("output.mp4");
 
             let refs: Vec<&Array> = all_rgb_chunks.iter().collect();
-            let full_rgb = concatenate_axis(&refs, 0)?
-                .multiply(Array::from_f32(255.0))?
-                .round(None)?
-                .as_dtype(Dtype::Uint8)?
-                .contiguous()?;
+            let full_rgb = concatenate_axis(&refs, 0)?.contiguous()?;
             full_rgb.eval()?;
             std::fs::write(&rgb_path, full_rgb.as_slice::<u8>())
                 .map_err(|e| Exception::custom(format!("write video.rgb: {e}")))?;
@@ -448,16 +470,31 @@ fn main() -> Result<(), Exception> {
             if req.mux_mp4 {
                 write_silent_wav(&wav_path, total_frames, req.fps);
                 let tm = Instant::now();
-                let st = Command::new(&mux_bin)
-                    .args([
-                        rgb_path.to_str().unwrap(),
-                        wav_path.to_str().unwrap(),
-                        mp4_path.to_str().unwrap(),
-                        &out_w.to_string(),
-                        &out_h.to_string(),
-                        &req.fps.to_string(),
-                    ])
-                    .status();
+                let st = if use_ane_sr {
+                    Command::new(&ane_mux_bin)
+                        .args([
+                            rgb_path.to_str().unwrap(),
+                            wav_path.to_str().unwrap(),
+                            mp4_path.to_str().unwrap(),
+                            &width.to_string(),
+                            &height.to_string(),
+                            &req.fps.to_string(),
+                            ane_model_path.to_str().unwrap(),
+                            &req.ane_workers.max(1).to_string(),
+                        ])
+                        .status()
+                } else {
+                    Command::new(&mux_bin)
+                        .args([
+                            rgb_path.to_str().unwrap(),
+                            wav_path.to_str().unwrap(),
+                            mp4_path.to_str().unwrap(),
+                            &out_w.to_string(),
+                            &out_h.to_string(),
+                            &req.fps.to_string(),
+                        ])
+                        .status()
+                };
                 mux_s = tm.elapsed().as_secs_f64();
                 if matches!(st, Ok(s) if s.success()) {
                     out_mp4 = Some(mp4_path.to_string_lossy().to_string());

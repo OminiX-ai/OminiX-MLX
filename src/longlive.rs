@@ -334,6 +334,87 @@ fn fused_wan_kv_unpack_q8(kv_q: &Array, kv_s: &Array, s_full: i32) -> Result<(Ar
     Ok((k_out, v_out))
 }
 
+// Fused QKV split + exact full-dim WanRMSNorm(1536) on Q,K + 3D interleaved RoPE + direct Q INT8 quantize + transpose!
+// Uses 12 simdgroups (384 threads, 1 simdgroup = 1 complete 128-dim head!) so Q quantization completes
+// in-register via `simd_max` with ZERO extra barriers, eliminating 14.4 MB BF16 `q_r` + 150 `quant_q` launches/chunk!
+const WAN_QKV_RMSNORM_ROPE_Q8_SRC: &str = r#"
+    uint s     = threadgroup_position_in_grid.y;
+    uint h     = simdgroup_index_in_threadgroup;   // 0..11 (1 simdgroup = 1 full 128-dim head!)
+    uint lane  = thread_index_in_simdgroup;        // 0..31 (2 bfloat2 pairs = 4 floats/lane)
+    uint S     = params[0];
+    uint sq_pad = params[1];
+    float scale_l2 = as_type<float>(params[2]);
+
+    ulong out_q_row = ulong(h) * ulong(sq_pad) + ulong(s);
+    if (s >= S) {
+        device char4* qi4 = (device char4*)(q_i8 + out_q_row * 128ul);
+        qi4[lane] = char4(0);
+        if (lane == 0) q_scale[out_q_row] = 0.0f;
+        return;
+    }
+
+    const device bfloat2* qkv2 = (const device bfloat2*)qkv;
+    const device bfloat2* qw2  = (const device bfloat2*)qw;
+    const device bfloat2* kw2  = (const device bfloat2*)kw;
+    device bfloat2* K2 = (device bfloat2*)K_out;
+    device bfloat2* V2 = (device bfloat2*)V_out;
+
+    ulong row_base2 = ulong(s) * 2304ul; // 4608 / 2
+    uint pg0 = h * 64u + lane;
+    uint pg1 = pg0 + 32u;
+
+    float2 qv0 = float2(qkv2[row_base2 + pg0]);
+    float2 qv1 = float2(qkv2[row_base2 + pg1]);
+    float2 kv0 = float2(qkv2[row_base2 + 768u + pg0]);
+    float2 kv1 = float2(qkv2[row_base2 + 768u + pg1]);
+    float2 vv0 = float2(qkv2[row_base2 + 1536u + pg0]);
+    float2 vv1 = float2(qkv2[row_base2 + 1536u + pg1]);
+
+    float sq = simd_sum(dot(qv0, qv0) + dot(qv1, qv1));
+    float sk = simd_sum(dot(kv0, kv0) + dot(kv1, kv1));
+    threadgroup float sh_q[12];
+    threadgroup float sh_k[12];
+    if (lane == 0) { sh_q[h] = sq; sh_k[h] = sk; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tot_q = (sh_q[0]+sh_q[1]+sh_q[2]+sh_q[3]) + (sh_q[4]+sh_q[5]+sh_q[6]+sh_q[7]) + (sh_q[8]+sh_q[9]+sh_q[10]+sh_q[11]);
+    float tot_k = (sh_k[0]+sh_k[1]+sh_k[2]+sh_k[3]) + (sh_k[4]+sh_k[5]+sh_k[6]+sh_k[7]) + (sh_k[8]+sh_k[9]+sh_k[10]+sh_k[11]);
+    float inv_q = rsqrt(tot_q * (1.0f / 1536.0f) + 1e-6f);
+    float inv_k = rsqrt(tot_k * (1.0f / 1536.0f) + 1e-6f);
+
+    ulong cs_base = ulong(s) * 64ul;
+    float c0  = cos_buf[cs_base + ulong(lane)];
+    float sn0 = sin_buf[cs_base + ulong(lane)];
+    float c1  = cos_buf[cs_base + ulong(lane + 32u)];
+    float sn1 = sin_buf[cs_base + ulong(lane + 32u)];
+
+    float2 qn0 = qv0 * inv_q * float2(qw2[pg0]);
+    float2 qn1 = qv1 * inv_q * float2(qw2[pg1]);
+    float2 kn0 = kv0 * inv_k * float2(kw2[pg0]);
+    float2 kn1 = kv1 * inv_k * float2(kw2[pg1]);
+
+    float2 qr0 = float2(qn0.x * c0 - qn0.y * sn0, qn0.x * sn0 + qn0.y * c0);
+    float2 qr1 = float2(qn1.x * c1 - qn1.y * sn1, qn1.x * sn1 + qn1.y * c1);
+    float2 kr0 = float2(kn0.x * c0 - kn0.y * sn0, kn0.x * sn0 + kn0.y * c0);
+    float2 kr1 = float2(kn1.x * c1 - kn1.y * sn1, kn1.x * sn1 + kn1.y * c1);
+
+    ulong out2_base = (ulong(h) * ulong(S) + ulong(s)) * 64ul;
+    K2[out2_base + ulong(lane)]       = bfloat2(kr0);
+    K2[out2_base + ulong(lane + 32u)] = bfloat2(kr1);
+    V2[out2_base + ulong(lane)]       = bfloat2(vv0);
+    V2[out2_base + ulong(lane + 32u)] = bfloat2(vv1);
+
+    // Per-head Q INT8 quantize in-register inside simdgroup `h` (ZERO barriers!)
+    float amax = max(max(abs(qr0.x), abs(qr0.y)), max(abs(qr1.x), abs(qr1.y)));
+    float rmax = simd_max(amax);
+    float sc = max(rmax * (1.0f / 127.0f), 1e-8f);
+    float inv_sc = 1.0f / sc;
+    device char2* qi2 = (device char2*)(q_i8 + out_q_row * 128ul);
+    qi2[lane]       = char2(int2(clamp(rint(qr0 * inv_sc), -127.0f, 127.0f)));
+    qi2[lane + 32u] = char2(int2(clamp(rint(qr1 * inv_sc), -127.0f, 127.0f)));
+    if (lane == 0) q_scale[out_q_row] = sc * scale_l2;
+"#;
+
 // Fused QKV split + exact full-dim WanRMSNorm(1536) on Q,K + 3D interleaved RoPE + transpose `[S_pad, 4608] -> 3 x [1, 12, S, 128]`!
 // Replaces 8 separate launches (3 slices + 2 RMSNorms + 2 RoPE kernels + V transpose) with ONE register-resident pass!
 const WAN_QKV_RMSNORM_ROPE_TRANSPOSE_SRC: &str = r#"
@@ -779,6 +860,52 @@ const WAN_UNPACK_ACT_I8_SRC: &str = r#"
         x4[out_base4 + tid + 256] = bfloat4(float4(p4[in_base4 + tid + 256]) * sc);
     }
 "#;
+
+fn fused_wan_qkv_rmsnorm_rope_q8(
+    qkv: &Array,
+    qw: &Array,
+    kw: &Array,
+    cos: &Array,
+    sin: &Array,
+    s: i32,
+    attn_scale: f32,
+) -> Result<(Array, Array, Array, Array), Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let kern = K.get_or_init(|| {
+        MetalKernel::new(
+            "wan_qkv_rmsnorm_rope_q8_v1",
+            &["qkv", "qw", "kw", "cos_buf", "sin_buf", "params"],
+            &["q_i8", "q_scale", "K_out", "V_out"],
+            WAN_QKV_RMSNORM_ROPE_Q8_SRC,
+            "",
+        )
+        .expect("create wan_qkv_rmsnorm_rope_q8_v1")
+    });
+    let sq_pad = ((s + 31) / 32) * 32;
+    let scale_l2_bits = (attn_scale * 1.4426950408889634f32).to_bits();
+    let params = Array::from_slice(&[s as u32, sq_pad as u32, scale_l2_bits], &[3]);
+    let mut outs = kern.apply(
+        &[qkv, qw, kw, cos, sin, &params],
+        &Launch {
+            outputs: &[
+                (&[WAN_HEADS, sq_pad, WAN_HEAD_DIM], Dtype::Int8),
+                (&[WAN_HEADS, sq_pad], Dtype::Float32),
+                (&[1, WAN_HEADS, s, WAN_HEAD_DIM], Dtype::Bfloat16),
+                (&[1, WAN_HEADS, s, WAN_HEAD_DIM], Dtype::Bfloat16),
+            ],
+            grid: [384, sq_pad, 1],
+            threadgroup: [384, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let v_out = outs.pop().unwrap();
+    let k_out = outs.pop().unwrap();
+    let q_scale = outs.pop().unwrap();
+    let q_i8 = outs.pop().unwrap();
+    Ok((q_i8, q_scale, k_out, v_out))
+}
 
 fn fused_wan_ffn_gate_res_next_ln_q8(
     x2: &Array,
@@ -1314,35 +1441,60 @@ impl CausalWanBlock {
                 .add(e0)?;
             self.sa_qkv.forward(&h1)?
         };
-        let (q_r, k_r, v_h) = fused_wan_qkv_rmsnorm_rope_transpose(
-            &qkv_raw,
-            &self.sa_norm_q_w,
-            &self.sa_norm_k_w,
-            cos_local,
-            sin_local,
-            s_local,
-        )?;
-
         let attn_scale = (WAN_HEAD_DIM as f32).powf(-0.5);
+        let use_preq = crate::nax_sage::sage_attn_enabled() && s_local >= 128 && !(commit_kv && commit_kv_only);
 
-        // 2. Zero-requantize Split-KV Self-Attention (runs BEFORE overwriting `kv.past_sage` on commit!)
-        let sa_sdpa_opt = if commit_kv && commit_kv_only {
-            None
-        } else {
-            Some(crate::nax_sage::sage2_attention_split_kv(
-                &q_r,
+        // 2. Fused QKV RMSNorm + RoPE + Direct Q INT8 Quantize -> Zero-requantize Split-KV Self-Attention!
+        let (k_r, v_h, sa_sdpa_opt) = if use_preq {
+            let (q_i8, q_scale, k_r, v_h) = fused_wan_qkv_rmsnorm_rope_q8(
+                &qkv_raw,
+                &self.sa_norm_q_w,
+                &self.sa_norm_k_w,
+                cos_local,
+                sin_local,
+                s_local,
+                attn_scale,
+            )?;
+            let sa = crate::nax_sage::sage2_attention_split_kv_preq(
+                &q_i8,
+                &q_scale,
+                s_local,
                 kv.past_sage.as_ref(),
                 &k_r,
                 &v_h,
-                attn_scale,
                 sink_tokens,
                 frame_seqlen,
                 past_keep_frac,
-            )?)
+            )?;
+            (k_r, v_h, Some(sa))
+        } else {
+            let (q_r, k_r, v_h) = fused_wan_qkv_rmsnorm_rope_transpose(
+                &qkv_raw,
+                &self.sa_norm_q_w,
+                &self.sa_norm_k_w,
+                cos_local,
+                sin_local,
+                s_local,
+            )?;
+            let sa_opt = if commit_kv && commit_kv_only {
+                None
+            } else {
+                Some(crate::nax_sage::sage2_attention_split_kv(
+                    &q_r,
+                    kv.past_sage.as_ref(),
+                    &k_r,
+                    &v_h,
+                    attn_scale,
+                    sink_tokens,
+                    frame_seqlen,
+                    past_keep_frac,
+                )?)
+            };
+            (k_r, v_h, sa_opt)
         };
 
         // 3. On `commit_kv` (p == 4 ONLY!), advance rolling BF16 window trimmed to `max_past = max_kv_tokens - s_full`
-        //    and quantize `SageKvPast` ONCE for all 5 passes of the next chunk!
+        //    and quantize `SageKvPast` ONCE for all 5 passes of the next chunk (skipping centroids in Dense mode)!
         if commit_kv {
             let max_past = (max_kv_tokens - s_full).max(sink_tokens);
             let (k_next, v_next) = if let (Some(ck), Some(cv)) = (&kv.k, &kv.v) {
@@ -1373,7 +1525,8 @@ impl CausalWanBlock {
             };
             let k_c = k_next.contiguous()?;
             let v_c = v_next.contiguous()?;
-            let sage_past = crate::nax_sage::SageKvPast::from_bf16(&k_c, &v_c)?;
+            let need_centroids = past_keep_frac.map_or(false, |kf| kf < 0.99);
+            let sage_past = crate::nax_sage::SageKvPast::from_bf16_opt(&k_c, &v_c, need_centroids)?;
             kv.k = Some(k_c);
             kv.v = Some(v_c);
             kv.past_sage = Some(sage_past);

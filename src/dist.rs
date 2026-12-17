@@ -78,8 +78,7 @@ impl Group {
         }
     }
 
-    pub fn send(&self, x: &Array, dst: i32) -> Result<Array, Exception> {
-        let stream = Stream::cpu();
+    pub fn send_on(&self, x: &Array, dst: i32, stream: &Stream) -> Result<Array, Exception> {
         unsafe {
             let mut res = mlx_sys::mlx_array_new();
             let status = mlx_sys::mlx_distributed_send(&mut res, x.as_ptr(), dst, self.raw, stream.as_ptr());
@@ -91,8 +90,11 @@ impl Group {
         }
     }
 
-    pub fn recv_like(&self, like: &Array, src: i32) -> Result<Array, Exception> {
-        let stream = Stream::cpu();
+    pub fn send(&self, x: &Array, dst: i32) -> Result<Array, Exception> {
+        self.send_on(x, dst, &Stream::cpu())
+    }
+
+    pub fn recv_like_on(&self, like: &Array, src: i32, stream: &Stream) -> Result<Array, Exception> {
         unsafe {
             let mut res = mlx_sys::mlx_array_new();
             let status = mlx_sys::mlx_distributed_recv_like(&mut res, like.as_ptr(), src, self.raw, stream.as_ptr());
@@ -102,6 +104,10 @@ impl Group {
             }
             Ok(Array::from_ptr(res))
         }
+    }
+
+    pub fn recv_like(&self, like: &Array, src: i32) -> Result<Array, Exception> {
+        self.recv_like_on(like, src, &Stream::cpu())
     }
 
     pub fn recv(&self, shape: &[i32], dtype: Dtype, src: i32) -> Result<Array, Exception> {
@@ -149,11 +155,11 @@ impl Group {
             "all_to_all requires power-of-two world size, got {world}"
         );
 
+        // Deadlock-free XOR pair scheduling across JACCL dual-wire RDMA.
+        // Note: MLX 0.32.5 JACCL deadlocks on multi-stream send/recv inside a single eval,
+        // so sequential XOR rounds are the verified safe path.
         let mut parts: Vec<Option<Array>> = vec![None; world];
         parts[rank] = Some(input.index(rank as i32));
-
-        // Evaluate each XOR round in strict deadlock-free order (lower rank sends first, higher receives first)
-        // because MLX distributed send/recv ops are lazy until `eval()`.
         for step in 1..world {
             let peer = rank ^ step;
             let tx = input.index(peer as i32).contiguous()?;
