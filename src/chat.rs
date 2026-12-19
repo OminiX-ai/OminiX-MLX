@@ -516,18 +516,60 @@ pub fn parse_glm53_output(
     }
 }
 
-/// Incremental SSE delta emitter for GLM-5.3 (`<think>...</think>` + `<tool_call>...</tool_call>`).
+/// Incremental SSE / OASP delta emitter for GLM-5.3 (`<think>...</think>` + real-time `<tool_call>` streaming).
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamDelta {
     Reasoning(String),
     Content(String),
-    ToolCall { index: usize, call: ParsedToolCall },
+    /// Emitted immediately as soon as `<tool_call>{name}` is parsed (before arguments finish).
+    ToolCallStart {
+        index: usize,
+        id: String,
+        name: String,
+    },
+    /// Incremental RFC 8259 JSON argument fragment streamed live during long tool calls.
+    ToolCallArgs {
+        index: usize,
+        id: String,
+        delta: String,
+    },
+    /// Emitted on `</tool_call>` with the complete parsed `ParsedToolCall` for history / output.
+    ToolCallComplete {
+        index: usize,
+        call: ParsedToolCall,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ActiveToolStream {
+    index: usize,
+    id: String,
+    name: String,
+    args_json: String,
+    first_arg: bool,
+    cur_key: String,
 }
 
 enum StreamState {
     InThink,
     InContent,
-    InToolCall,
+    ToolName,
+    ToolJsonFallback,
+    ToolArgKey,
+    ToolWaitArgVal,
+    ToolArgValStreamString,
+    ToolArgValBuffer,
+    ToolBetweenArgs,
+}
+
+/// Escape `s` as the interior of a JSON string (strips outer `"` quotes from `serde_json::to_string`).
+fn json_escape_inner(s: &str) -> String {
+    let quoted = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+    if quoted.len() >= 2 {
+        quoted[1..quoted.len() - 1].to_string()
+    } else {
+        String::new()
+    }
 }
 
 pub struct Glm53StreamParser {
@@ -537,6 +579,7 @@ pub struct Glm53StreamParser {
     req_tag: String,
     tool_idx: usize,
     emitted_any_content: bool,
+    cur_tool: Option<ActiveToolStream>,
 }
 
 impl Glm53StreamParser {
@@ -552,6 +595,7 @@ impl Glm53StreamParser {
             req_tag,
             tool_idx: 0,
             emitted_any_content: false,
+            cur_tool: None,
         }
     }
 
@@ -564,6 +608,41 @@ impl Glm53StreamParser {
             }
         }
         0
+    }
+
+    fn emit_args(&mut self, out: &mut Vec<StreamDelta>, fragment: String) {
+        if fragment.is_empty() {
+            return;
+        }
+        if let Some(ref mut t) = self.cur_tool {
+            t.args_json.push_str(&fragment);
+            out.push(StreamDelta::ToolCallArgs {
+                index: t.index,
+                id: t.id.clone(),
+                delta: fragment,
+            });
+        }
+    }
+
+    fn finish_active_tool(&mut self, out: &mut Vec<StreamDelta>) {
+        if let Some(mut t) = self.cur_tool.take() {
+            t.args_json.push('}');
+            out.push(StreamDelta::ToolCallArgs {
+                index: t.index,
+                id: t.id.clone(),
+                delta: "}".to_string(),
+            });
+            out.push(StreamDelta::ToolCallComplete {
+                index: t.index,
+                call: ParsedToolCall {
+                    id: t.id,
+                    name: t.name,
+                    arguments: t.args_json,
+                },
+            });
+            self.tool_idx += 1;
+        }
+        self.state = StreamState::InContent;
     }
 
     pub fn push(&mut self, piece: &str) -> Vec<StreamDelta> {
@@ -587,7 +666,7 @@ impl Glm53StreamParser {
                             out.push(StreamDelta::Reasoning(r));
                         }
                         self.buf = self.buf[pos + "<tool_call>".len()..].to_string();
-                        self.state = StreamState::InToolCall;
+                        self.state = StreamState::ToolName;
                         continue;
                     }
                     let hold = Self::pending_tag_suffix(&self.buf, "</think>")
@@ -613,7 +692,7 @@ impl Glm53StreamParser {
                             out.push(StreamDelta::Content(to_emit));
                         }
                         self.buf = self.buf[pos + "<tool_call>".len()..].to_string();
-                        self.state = StreamState::InToolCall;
+                        self.state = StreamState::ToolName;
                         continue;
                     }
                     let hold = Self::pending_tag_suffix(&self.buf, "<tool_call>");
@@ -622,7 +701,6 @@ impl Glm53StreamParser {
                         let emit = if !self.emitted_any_content {
                             let s = self.buf[..safe].trim_start().to_string();
                             if s.is_empty() {
-                                // Keep trimming leading whitespace right after </think>
                                 self.buf = self.buf[safe..].to_string();
                                 break;
                             }
@@ -638,14 +716,117 @@ impl Glm53StreamParser {
                     }
                     break;
                 }
-                StreamState::InToolCall => {
+                StreamState::ToolName => {
+                    let trimmed = self.buf.trim_start();
+                    if trimmed.starts_with('{') {
+                        self.state = StreamState::ToolJsonFallback;
+                        continue;
+                    }
+                    let k_pos = self.buf.find("<arg_key>");
+                    let end_pos = self.buf.find("</tool_call>");
+                    match (k_pos, end_pos) {
+                        (Some(kp), Some(ep)) if ep < kp => {
+                            let name = self.buf[..ep].trim().to_string();
+                            self.buf = self.buf[ep + "</tool_call>".len()..].to_string();
+                            if !name.is_empty() {
+                                let id = format!("call_{}_{}", self.req_tag, self.tool_idx);
+                                let idx = self.tool_idx;
+                                out.push(StreamDelta::ToolCallStart {
+                                    index: idx,
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                });
+                                out.push(StreamDelta::ToolCallArgs {
+                                    index: idx,
+                                    id: id.clone(),
+                                    delta: "{}".to_string(),
+                                });
+                                out.push(StreamDelta::ToolCallComplete {
+                                    index: idx,
+                                    call: ParsedToolCall {
+                                        id,
+                                        name,
+                                        arguments: "{}".to_string(),
+                                    },
+                                });
+                                self.tool_idx += 1;
+                            }
+                            self.state = StreamState::InContent;
+                            continue;
+                        }
+                        (Some(kp), _) => {
+                            let name = self.buf[..kp].trim().to_string();
+                            self.buf = self.buf[kp + "<arg_key>".len()..].to_string();
+                            let id = format!("call_{}_{}", self.req_tag, self.tool_idx);
+                            let idx = self.tool_idx;
+                            out.push(StreamDelta::ToolCallStart {
+                                index: idx,
+                                id: id.clone(),
+                                name: name.clone(),
+                            });
+                            self.cur_tool = Some(ActiveToolStream {
+                                index: idx,
+                                id,
+                                name,
+                                args_json: String::new(),
+                                first_arg: true,
+                                cur_key: String::new(),
+                            });
+                            self.emit_args(&mut out, "{".to_string());
+                            self.state = StreamState::ToolArgKey;
+                            continue;
+                        }
+                        (None, Some(ep)) => {
+                            let name = self.buf[..ep].trim().to_string();
+                            self.buf = self.buf[ep + "</tool_call>".len()..].to_string();
+                            if !name.is_empty() {
+                                let id = format!("call_{}_{}", self.req_tag, self.tool_idx);
+                                let idx = self.tool_idx;
+                                out.push(StreamDelta::ToolCallStart {
+                                    index: idx,
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                });
+                                out.push(StreamDelta::ToolCallArgs {
+                                    index: idx,
+                                    id: id.clone(),
+                                    delta: "{}".to_string(),
+                                });
+                                out.push(StreamDelta::ToolCallComplete {
+                                    index: idx,
+                                    call: ParsedToolCall {
+                                        id,
+                                        name,
+                                        arguments: "{}".to_string(),
+                                    },
+                                });
+                                self.tool_idx += 1;
+                            }
+                            self.state = StreamState::InContent;
+                            continue;
+                        }
+                        (None, None) => break,
+                    }
+                }
+                StreamState::ToolJsonFallback => {
                     if let Some(pos) = self.buf.find("</tool_call>") {
                         let inner = self.buf[..pos].to_string();
                         self.buf = self.buf[pos + "</tool_call>".len()..].to_string();
                         let call_id = format!("call_{}_{}", self.req_tag, self.tool_idx);
                         if let Some(tc) = parse_single_tool_call(&inner, &self.arg_types, call_id) {
-                            out.push(StreamDelta::ToolCall {
-                                index: self.tool_idx,
+                            let idx = self.tool_idx;
+                            out.push(StreamDelta::ToolCallStart {
+                                index: idx,
+                                id: tc.id.clone(),
+                                name: tc.name.clone(),
+                            });
+                            out.push(StreamDelta::ToolCallArgs {
+                                index: idx,
+                                id: tc.id.clone(),
+                                delta: tc.arguments.clone(),
+                            });
+                            out.push(StreamDelta::ToolCallComplete {
+                                index: idx,
                                 call: tc,
                             });
                             self.tool_idx += 1;
@@ -655,6 +836,147 @@ impl Glm53StreamParser {
                     }
                     break;
                 }
+                StreamState::ToolArgKey => {
+                    if let Some(pos) = self.buf.find("</arg_key>") {
+                        let key = self.buf[..pos].trim().to_string();
+                        self.buf = self.buf[pos + "</arg_key>".len()..].to_string();
+                        if let Some(ref mut t) = self.cur_tool {
+                            t.cur_key = key;
+                        }
+                        self.state = StreamState::ToolWaitArgVal;
+                        continue;
+                    }
+                    break;
+                }
+                StreamState::ToolWaitArgVal => {
+                    if let Some(pos) = self.buf.find("<arg_value>") {
+                        self.buf = self.buf[pos + "<arg_value>".len()..].to_string();
+                        let (is_string, key, first) = if let Some(ref t) = self.cur_tool {
+                            let ty = self
+                                .arg_types
+                                .get(&t.name)
+                                .and_then(|m| m.get(&t.cur_key))
+                                .map(|s| s.as_str());
+                            (ty == Some("string"), t.cur_key.clone(), t.first_arg)
+                        } else {
+                            (false, String::new(), true)
+                        };
+                        if is_string {
+                            let comma = if first { "" } else { "," };
+                            let key_json =
+                                serde_json::to_string(&key).unwrap_or_else(|_| "\"\"".to_string());
+                            if let Some(ref mut t) = self.cur_tool {
+                                t.first_arg = false;
+                            }
+                            self.emit_args(&mut out, format!("{comma}{key_json}:\""));
+                            self.state = StreamState::ToolArgValStreamString;
+                        } else {
+                            self.state = StreamState::ToolArgValBuffer;
+                        }
+                        continue;
+                    }
+                    if let Some(pos) = self.buf.find("</tool_call>") {
+                        self.buf = self.buf[pos + "</tool_call>".len()..].to_string();
+                        self.finish_active_tool(&mut out);
+                        continue;
+                    }
+                    break;
+                }
+                StreamState::ToolArgValStreamString => {
+                    if let Some(pos) = self.buf.find("</arg_value>") {
+                        let raw_val = self.buf[..pos].to_string();
+                        self.buf = self.buf[pos + "</arg_value>".len()..].to_string();
+                        let mut frag = json_escape_inner(&raw_val);
+                        frag.push('"');
+                        self.emit_args(&mut out, frag);
+                        self.state = StreamState::ToolBetweenArgs;
+                        continue;
+                    }
+                    let hold = Self::pending_tag_suffix(&self.buf, "</arg_value>");
+                    let mut safe = self.buf.len() - hold;
+                    while safe > 0 && !self.buf.is_char_boundary(safe) {
+                        safe -= 1;
+                    }
+                    if safe > 0 {
+                        let slice = self.buf[..safe].to_string();
+                        self.buf = self.buf[safe..].to_string();
+                        let frag = json_escape_inner(&slice);
+                        self.emit_args(&mut out, frag);
+                    }
+                    break;
+                }
+                StreamState::ToolArgValBuffer => {
+                    if let Some(pos) = self.buf.find("</arg_value>") {
+                        let raw_val = self.buf[..pos].to_string();
+                        self.buf = self.buf[pos + "</arg_value>".len()..].to_string();
+                        let (expected_ty, key, first) = if let Some(ref t) = self.cur_tool {
+                            let ty = self
+                                .arg_types
+                                .get(&t.name)
+                                .and_then(|m| m.get(&t.cur_key))
+                                .cloned();
+                            (ty, t.cur_key.clone(), t.first_arg)
+                        } else {
+                            (None, String::new(), true)
+                        };
+                        let coerced = coerce_arg_value(&raw_val, expected_ty.as_deref());
+                        let comma = if first { "" } else { "," };
+                        let key_json =
+                            serde_json::to_string(&key).unwrap_or_else(|_| "\"\"".to_string());
+                        let val_json =
+                            serde_json::to_string(&coerced).unwrap_or_else(|_| "null".to_string());
+                        if let Some(ref mut t) = self.cur_tool {
+                            t.first_arg = false;
+                        }
+                        self.emit_args(&mut out, format!("{comma}{key_json}:{val_json}"));
+                        self.state = StreamState::ToolBetweenArgs;
+                        continue;
+                    }
+                    // Safety net: promote unknown-schema huge text values (>256B, non-JSON) to live string streaming!
+                    let trimmed = self.buf.trim_start();
+                    if self.buf.len() > 256
+                        && !trimmed.starts_with('{')
+                        && !trimmed.starts_with('[')
+                    {
+                        let (key, first) = if let Some(ref t) = self.cur_tool {
+                            (t.cur_key.clone(), t.first_arg)
+                        } else {
+                            (String::new(), true)
+                        };
+                        let comma = if first { "" } else { "," };
+                        let key_json =
+                            serde_json::to_string(&key).unwrap_or_else(|_| "\"\"".to_string());
+                        if let Some(ref mut t) = self.cur_tool {
+                            t.first_arg = false;
+                        }
+                        self.emit_args(&mut out, format!("{comma}{key_json}:\""));
+                        self.state = StreamState::ToolArgValStreamString;
+                        continue;
+                    }
+                    break;
+                }
+                StreamState::ToolBetweenArgs => {
+                    let k_pos = self.buf.find("<arg_key>");
+                    let end_pos = self.buf.find("</tool_call>");
+                    match (k_pos, end_pos) {
+                        (Some(kp), Some(ep)) if ep < kp => {
+                            self.buf = self.buf[ep + "</tool_call>".len()..].to_string();
+                            self.finish_active_tool(&mut out);
+                            continue;
+                        }
+                        (Some(kp), _) => {
+                            self.buf = self.buf[kp + "<arg_key>".len()..].to_string();
+                            self.state = StreamState::ToolArgKey;
+                            continue;
+                        }
+                        (None, Some(ep)) => {
+                            self.buf = self.buf[ep + "</tool_call>".len()..].to_string();
+                            self.finish_active_tool(&mut out);
+                            continue;
+                        }
+                        (None, None) => break,
+                    }
+                }
             }
         }
         out
@@ -663,30 +985,77 @@ impl Glm53StreamParser {
     pub fn finish(&mut self) -> Vec<StreamDelta> {
         let mut out = Vec::new();
         let tail = std::mem::take(&mut self.buf);
-        if tail.is_empty() {
-            return out;
-        }
         match self.state {
-            StreamState::InThink => out.push(StreamDelta::Reasoning(tail)),
-            StreamState::InContent => {
-                let c = if !self.emitted_any_content {
-                    tail.trim().to_string()
-                } else {
-                    tail.trim_end().to_string()
-                };
-                if !c.is_empty() {
-                    out.push(StreamDelta::Content(c));
+            StreamState::InThink => {
+                if !tail.is_empty() {
+                    out.push(StreamDelta::Reasoning(tail));
                 }
             }
-            StreamState::InToolCall => {
-                let call_id = format!("call_{}_{}", self.req_tag, self.tool_idx);
-                if let Some(tc) = parse_single_tool_call(&tail, &self.arg_types, call_id) {
-                    out.push(StreamDelta::ToolCall {
-                        index: self.tool_idx,
-                        call: tc,
-                    });
-                    self.tool_idx += 1;
+            StreamState::InContent => {
+                if !tail.is_empty() {
+                    let c = if !self.emitted_any_content {
+                        tail.trim().to_string()
+                    } else {
+                        tail.trim_end().to_string()
+                    };
+                    if !c.is_empty() {
+                        out.push(StreamDelta::Content(c));
+                    }
                 }
+            }
+            StreamState::ToolName | StreamState::ToolJsonFallback => {
+                if !tail.is_empty() {
+                    let call_id = format!("call_{}_{}", self.req_tag, self.tool_idx);
+                    if let Some(tc) = parse_single_tool_call(&tail, &self.arg_types, call_id) {
+                        let idx = self.tool_idx;
+                        out.push(StreamDelta::ToolCallStart {
+                            index: idx,
+                            id: tc.id.clone(),
+                            name: tc.name.clone(),
+                        });
+                        out.push(StreamDelta::ToolCallArgs {
+                            index: idx,
+                            id: tc.id.clone(),
+                            delta: tc.arguments.clone(),
+                        });
+                        out.push(StreamDelta::ToolCallComplete {
+                            index: idx,
+                            call: tc,
+                        });
+                        self.tool_idx += 1;
+                    }
+                }
+            }
+            StreamState::ToolArgValStreamString => {
+                let mut frag = json_escape_inner(&tail);
+                frag.push('"');
+                self.emit_args(&mut out, frag);
+                self.finish_active_tool(&mut out);
+            }
+            StreamState::ToolArgValBuffer => {
+                if !tail.is_empty() {
+                    let (expected_ty, key, first) = if let Some(ref t) = self.cur_tool {
+                        let ty = self
+                            .arg_types
+                            .get(&t.name)
+                            .and_then(|m| m.get(&t.cur_key))
+                            .cloned();
+                        (ty, t.cur_key.clone(), t.first_arg)
+                    } else {
+                        (None, String::new(), true)
+                    };
+                    let coerced = coerce_arg_value(&tail, expected_ty.as_deref());
+                    let comma = if first { "" } else { "," };
+                    let key_json =
+                        serde_json::to_string(&key).unwrap_or_else(|_| "\"\"".to_string());
+                    let val_json =
+                        serde_json::to_string(&coerced).unwrap_or_else(|_| "null".to_string());
+                    self.emit_args(&mut out, format!("{comma}{key_json}:{val_json}"));
+                }
+                self.finish_active_tool(&mut out);
+            }
+            StreamState::ToolArgKey | StreamState::ToolWaitArgVal | StreamState::ToolBetweenArgs => {
+                self.finish_active_tool(&mut out);
             }
         }
         out
@@ -843,17 +1212,26 @@ mod tests {
         assert_eq!(a0["background"], json!(false)); // coerced boolean!
 
         // Streaming test with adversarial 3-byte chunks splitting tags mid-way!
-        let mut sp = Glm53StreamParser::new(true, arg_types, "t1".into());
+        let mut sp = Glm53StreamParser::new(true, arg_types.clone(), "t1".into());
         let mut s_reason = String::new();
         let mut s_content = String::new();
         let mut s_calls = Vec::new();
+        let mut streamed_args: HashMap<usize, String> = HashMap::new();
+        let mut args_chunk_count = 0usize;
         for ch in raw.as_bytes().chunks(3) {
             let piece = std::str::from_utf8(ch).unwrap();
             for d in sp.push(piece) {
                 match d {
                     StreamDelta::Reasoning(s) => s_reason.push_str(&s),
                     StreamDelta::Content(s) => s_content.push_str(&s),
-                    StreamDelta::ToolCall { call, .. } => s_calls.push(call),
+                    StreamDelta::ToolCallStart { index, .. } => {
+                        streamed_args.entry(index).or_default();
+                    }
+                    StreamDelta::ToolCallArgs { index, delta, .. } => {
+                        args_chunk_count += 1;
+                        streamed_args.entry(index).or_default().push_str(&delta);
+                    }
+                    StreamDelta::ToolCallComplete { call, .. } => s_calls.push(call),
                 }
             }
         }
@@ -861,11 +1239,62 @@ mod tests {
             match d {
                 StreamDelta::Reasoning(s) => s_reason.push_str(&s),
                 StreamDelta::Content(s) => s_content.push_str(&s),
-                StreamDelta::ToolCall { call, .. } => s_calls.push(call),
+                StreamDelta::ToolCallStart { index, .. } => {
+                    streamed_args.entry(index).or_default();
+                }
+                StreamDelta::ToolCallArgs { index, delta, .. } => {
+                    args_chunk_count += 1;
+                    streamed_args.entry(index).or_default().push_str(&delta);
+                }
+                StreamDelta::ToolCallComplete { call, .. } => s_calls.push(call),
             }
         }
         assert_eq!(s_reason, "Need to inspect files.");
         assert_eq!(s_content, "Checking now.");
-        assert_eq!(s_calls, parsed.tool_calls);
+        assert_eq!(s_calls.len(), parsed.tool_calls.len());
+        assert!(args_chunk_count >= 5);
+        for (idx, (sc, pc)) in s_calls.iter().zip(parsed.tool_calls.iter()).enumerate() {
+            assert_eq!(sc.id, pc.id);
+            assert_eq!(sc.name, pc.name);
+            let sv: Value = serde_json::from_str(&sc.arguments).unwrap();
+            let pv: Value = serde_json::from_str(&pc.arguments).unwrap();
+            assert_eq!(sv, pv);
+            assert_eq!(streamed_args[&idx], sc.arguments);
+        }
+
+        // Large 5KB write_file streaming test (ensures live deltas stream mid-call -> zero 90s idle timeout!)
+        let big_body = "def f(x):\n    return \"quote \\\\ and unicode — ok\"\n".repeat(120);
+        let big_raw = format!(
+            "Writing script.</think><tool_call>bash<arg_key>command</arg_key><arg_value>{big_body}</arg_value></tool_call>"
+        );
+        let mut sp3 = Glm53StreamParser::new(true, arg_types, "t3".into());
+        let mut live_chunks_before_close = 0usize;
+        let mut completed = Vec::new();
+        let mut buf_args = String::new();
+        let chars: Vec<char> = big_raw.chars().collect();
+        for ch in chars.chunks(19) {
+            let piece: String = ch.iter().collect();
+            for d in sp3.push(&piece) {
+                match d {
+                    StreamDelta::ToolCallArgs { delta, .. } => {
+                        if completed.is_empty() {
+                            live_chunks_before_close += 1;
+                        }
+                        buf_args.push_str(&delta);
+                    }
+                    StreamDelta::ToolCallComplete { call, .. } => completed.push(call),
+                    _ => {}
+                }
+            }
+        }
+        for d in sp3.finish() {
+            if let StreamDelta::ToolCallComplete { call, .. } = d {
+                completed.push(call);
+            }
+        }
+        assert!(live_chunks_before_close > 200, "expected live streaming mid-tool-call, got {live_chunks_before_close}");
+        assert_eq!(completed.len(), 1);
+        let v: Value = serde_json::from_str(&buf_args).unwrap();
+        assert_eq!(v["command"], json!(big_body));
     }
 }

@@ -404,6 +404,77 @@ impl Glm53Model {
         Ok((first_tok, last_h))
     }
 
+    /// Start a preemptible decode session (runs prefill suffix + emits first token immediately).
+    /// Enables fair round-robin quantum time-slicing across concurrent agent slots with zero HoL stall!
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_decode_session(
+        &self,
+        prompt: &[i32],
+        mut cache: ModelCache,
+        cached_prefix_len: usize,
+        max_new_tokens: usize,
+        spec_k: usize,
+        chunk_size: usize,
+        ignore_eos: bool,
+        group: Option<&Group>,
+    ) -> Result<(DecodeSession, Vec<i32>), Exception> {
+        let eos_ids = self.config.eos_token_ids();
+        let use_mtp = spec_k > 0 && self.mtp.is_some();
+
+        let t0 = Instant::now();
+        let (cur_tok, cur_h) = self.prefill_suffix(
+            prompt,
+            cached_prefix_len,
+            &mut cache,
+            chunk_size,
+            use_mtp,
+            group,
+        )?;
+        let prefill_secs = t0.elapsed().as_secs_f64();
+
+        let mut generated = Vec::with_capacity(max_new_tokens.min(4096));
+        let first_is_eos = !ignore_eos && eos_ids.contains(&cur_tok);
+        generated.push(cur_tok);
+        let first_stream = if !first_is_eos { vec![cur_tok] } else { Vec::new() };
+
+        let mtp_valid_len = if use_mtp {
+            let v = prompt.len().saturating_sub(1);
+            cache.truncate_mtp(v as i32);
+            v
+        } else {
+            0
+        };
+        let finished = first_is_eos || generated.len() >= max_new_tokens;
+
+        Ok((
+            DecodeSession {
+                cache,
+                prompt_len: prompt.len(),
+                cached_prompt_tokens: cached_prefix_len,
+                max_new_tokens,
+                spec_k,
+                use_mtp,
+                ignore_eos,
+                eos_ids,
+                cur_tok,
+                cur_h,
+                generated,
+                prefill_secs,
+                decode_secs: 0.0,
+                verify_steps: 0,
+                total_drafted: 0,
+                total_accepted_drafts: 0,
+                draft_secs_acc: 0.0,
+                verify_secs_acc: 0.0,
+                mtp_valid_len,
+                hit_eos: first_is_eos,
+                finished,
+                mtp_lazy_pending: false,
+            },
+            first_stream,
+        ))
+    }
+
     /// Generate up to `max_new_tokens` tokens using a fresh cache.
     pub fn generate_greedy(
         &self,
@@ -446,153 +517,171 @@ impl Glm53Model {
     where
         F: FnMut(&[i32]),
     {
-        let eos_ids = self.config.eos_token_ids();
-        let use_mtp = spec_k > 0 && self.mtp.is_some();
-
-        let t0 = Instant::now();
-        let (mut cur_tok, mut cur_h) = self.prefill_suffix(
+        let owned_cache = std::mem::replace(cache, self.new_cache());
+        let (mut sess, first) = self.start_decode_session(
             prompt,
+            owned_cache,
             cached_prefix_len,
-            cache,
+            max_new_tokens,
+            spec_k,
             chunk_size,
-            use_mtp,
+            ignore_eos,
             group,
         )?;
-        let prefill_secs = t0.elapsed().as_secs_f64();
-
-        let mut generated = Vec::with_capacity(max_new_tokens);
-        let first_is_eos = !ignore_eos && eos_ids.contains(&cur_tok);
-        generated.push(cur_tok);
-        if !first_is_eos {
-            on_tokens(&[cur_tok]);
+        if !first.is_empty() {
+            on_tokens(&first);
         }
-        if first_is_eos || generated.len() >= max_new_tokens {
-            let mtp_valid_len = if use_mtp {
-                let v = prompt.len().saturating_sub(1);
-                cache.truncate_mtp(v as i32);
-                v
-            } else {
-                0
-            };
-            return Ok(GenStats {
-                prompt_tokens: prompt.len(),
-                cached_prompt_tokens: cached_prefix_len,
-                generated_tokens: generated.len(),
-                prefill_secs,
-                decode_secs: 0.0,
-                verify_steps: 0,
-                total_drafted: 0,
-                total_accepted_drafts: 0,
-                mtp_valid_len,
-                hit_eos: first_is_eos,
-                tokens: generated,
-            });
+        while !sess.finished {
+            sess.step_quantum(self, usize::MAX, group, &mut on_tokens)?;
         }
+        let (ret_cache, stats) = sess.finish_into_stats(self.rank);
+        *cache = ret_cache;
+        Ok(stats)
+    }
+}
 
-        let t_dec = Instant::now();
-        let mut verify_steps = 0usize;
-        let mut total_drafted = 0usize;
-        let mut total_accepted_drafts = 0usize;
-        let mut draft_secs_acc = 0.0f64;
-        let mut verify_secs_acc = 0.0f64;
-        let mut ended_by_eos = false;
-        let mut mtp_valid_len = 0usize;
+/// Preemptible decode session owning a `ModelCache` so the server can fairly time-slice
+/// concurrent agent streams (`~24` MTP verify steps / `~1.2s` quantum) with zero HoL starvation.
+pub struct DecodeSession {
+    pub cache: ModelCache,
+    prompt_len: usize,
+    cached_prompt_tokens: usize,
+    max_new_tokens: usize,
+    spec_k: usize,
+    use_mtp: bool,
+    ignore_eos: bool,
+    eos_ids: Vec<i32>,
+    cur_tok: i32,
+    cur_h: Array,
+    pub generated: Vec<i32>,
+    prefill_secs: f64,
+    decode_secs: f64,
+    verify_steps: usize,
+    total_drafted: usize,
+    total_accepted_drafts: usize,
+    draft_secs_acc: f64,
+    verify_secs_acc: f64,
+    pub mtp_valid_len: usize,
+    pub hit_eos: bool,
+    pub finished: bool,
+    mtp_lazy_pending: bool,
+}
 
-        if !use_mtp {
-            // Pure 1-token autoregressive decode (piggyback idx_k caches into the single argmax eval!)
-            while generated.len() < max_new_tokens {
-                let inp = Array::from_slice(&[cur_tok], &[1, 1]);
-                let h = self.forward_hidden(&inp, cache, group)?;
-                let idx_refs: Vec<&Array> = cache
+impl DecodeSession {
+    /// Advance at most `max_steps` decode/verify steps, emitting non-EOS tokens via `on_tokens`.
+    /// Returns `Ok(true)` once the session is finished (EOS or `max_new_tokens`).
+    pub fn step_quantum<F>(
+        &mut self,
+        model: &Glm53Model,
+        max_steps: usize,
+        group: Option<&Group>,
+        mut on_tokens: F,
+    ) -> Result<bool, Exception>
+    where
+        F: FnMut(&[i32]),
+    {
+        if self.finished || max_steps == 0 {
+            return Ok(self.finished);
+        }
+        let t_q = Instant::now();
+        let mut steps_done = 0usize;
+
+        if !self.use_mtp {
+            while !self.finished && steps_done < max_steps && self.generated.len() < self.max_new_tokens {
+                let inp = Array::from_slice(&[self.cur_tok], &[1, 1]);
+                let h = model.forward_hidden(&inp, &mut self.cache, group)?;
+                let idx_refs: Vec<&Array> = self
+                    .cache
                     .layers
                     .iter()
                     .filter_map(|c| c.idx_k.as_ref())
                     .collect();
-                let next_tok = self.lm_head_argmax_with_extras(&h, &idx_refs, group)?[0];
-                let is_eos = !ignore_eos && eos_ids.contains(&next_tok);
-                generated.push(next_tok);
-                verify_steps += 1;
+                let next_tok = model.lm_head_argmax_with_extras(&h, &idx_refs, group)?[0];
+                let is_eos = !self.ignore_eos && self.eos_ids.contains(&next_tok);
+                self.generated.push(next_tok);
+                self.verify_steps += 1;
+                steps_done += 1;
                 if !is_eos {
                     on_tokens(&[next_tok]);
                 }
-                cur_tok = next_tok;
-                if is_eos {
-                    ended_by_eos = true;
+                self.cur_tok = next_tok;
+                if is_eos || self.generated.len() >= self.max_new_tokens {
+                    self.hit_eos = is_eos;
+                    self.finished = true;
                     break;
                 }
             }
         } else {
-            // Lossless Layer 78 MTP speculative decoding!
-            let init_mtp = (prompt.len() as i32) - 1;
-            cache.truncate_mtp(init_mtp);
-            mtp_valid_len = init_mtp.max(0) as usize;
-            let mtp = self.mtp.as_ref().unwrap();
-
-            while generated.len() < max_new_tokens {
-                let rem = max_new_tokens - generated.len();
-                let k = spec_k.min(rem);
-                let base_main_off = cache.offset();
-                let base_mtp_off = cache.mtp_offset();
+            let mtp = model.mtp.as_ref().unwrap();
+            while !self.finished && steps_done < max_steps && self.generated.len() < self.max_new_tokens {
+                let rem = self.max_new_tokens - self.generated.len();
+                let k = self.spec_k.min(rem);
+                let base_main_off = self.cache.offset();
+                let base_mtp_off = self.cache.mtp_offset();
 
                 // 1. Draft K tokens with Layer 78 MTP
                 let td0 = Instant::now();
                 let mut drafts = Vec::with_capacity(k);
-                let mut draft_tok = cur_tok;
-                let mut draft_h = cur_h.clone();
+                let mut draft_tok = self.cur_tok;
+                let mut draft_h = self.cur_h.clone();
                 let mut shared_mtp_topk: Option<Array> = None;
 
                 for step in 0..k {
                     let d_inp = Array::from_slice(&[draft_tok], &[1, 1]);
-                    let reuse = if step > 0 && self.config.index_share_for_mtp_iteration {
+                    let reuse = if step > 0 && model.config.index_share_for_mtp_iteration {
                         shared_mtp_topk.as_ref()
                     } else {
                         None
                     };
                     let (mh, mtopk) = mtp.forward(
-                        &self.embed_tokens,
+                        &model.embed_tokens,
                         &d_inp,
                         &draft_h,
                         false,
-                        cache.mtp_layer.as_mut().unwrap(),
+                        self.cache.mtp_layer.as_mut().unwrap(),
                         reuse,
-                        &self.fp8,
-                        &self.idx_kernel,
+                        &model.fp8,
+                        &model.idx_kernel,
                         group,
                     )?;
                     if step == 0 {
                         shared_mtp_topk = mtopk;
                     }
-                    let mtp_ik: Vec<&Array> = cache
+                    let mtp_ik: Vec<&Array> = self
+                        .cache
                         .mtp_layer
                         .as_ref()
                         .and_then(|c| c.idx_k.as_ref())
                         .into_iter()
                         .collect();
-                    let pred = self.lm_head_argmax_with_extras(&mh, &mtp_ik, group)?[0];
+                    let pred = model.lm_head_argmax_with_extras(&mh, &mtp_ik, group)?[0];
                     drafts.push(pred);
                     draft_tok = pred;
                     draft_h = mh;
                 }
-                total_drafted += k;
-                draft_secs_acc += td0.elapsed().as_secs_f64();
+                self.mtp_lazy_pending = false;
+                self.total_drafted += k;
+                self.draft_secs_acc += td0.elapsed().as_secs_f64();
 
-                // 2. Target Verify: feed [cur_tok, d_1, ..., d_K] (M = K + 1) in ONE batched forward pass!
+                // 2. Target Verify: feed [cur_tok, d_1, ..., d_K] in ONE batched forward pass!
                 let tv0 = Instant::now();
                 let mut verify_ids = Vec::with_capacity(k + 1);
-                verify_ids.push(cur_tok);
+                verify_ids.push(self.cur_tok);
                 verify_ids.extend_from_slice(&drafts);
                 let v_inp = Array::from_slice(&verify_ids, &[1, (k + 1) as i32]);
-                let v_h = self.forward_hidden(&v_inp, cache, group)?; // [1, K+1, D]
-                let idx_refs: Vec<&Array> = cache
+                let v_h = model.forward_hidden(&v_inp, &mut self.cache, group)?;
+                let idx_refs: Vec<&Array> = self
+                    .cache
                     .layers
                     .iter()
                     .filter_map(|c| c.idx_k.as_ref())
                     .collect();
-                let target_preds = self.lm_head_argmax_with_extras(&v_h, &idx_refs, group)?; // [K+1]
-                verify_secs_acc += tv0.elapsed().as_secs_f64();
-                verify_steps += 1;
+                let target_preds = model.lm_head_argmax_with_extras(&v_h, &idx_refs, group)?;
+                self.verify_secs_acc += tv0.elapsed().as_secs_f64();
+                self.verify_steps += 1;
+                steps_done += 1;
 
-                // 3. Exact greedy acceptance check (100% lossless!)
+                // 3. Exact greedy acceptance check
                 let mut accepted = 0usize;
                 for i in 0..k {
                     if target_preds[i] == drafts[i] {
@@ -601,27 +690,26 @@ impl Glm53Model {
                         break;
                     }
                 }
-                total_accepted_drafts += accepted;
+                self.total_accepted_drafts += accepted;
 
-                // Emit accepted drafts + 1 exact target/bonus token
                 let mut hit_eos = false;
                 let mut stream_batch = Vec::with_capacity(accepted + 1);
                 for i in 0..accepted {
                     let t = drafts[i];
-                    generated.push(t);
-                    if !ignore_eos && eos_ids.contains(&t) {
+                    self.generated.push(t);
+                    if !self.ignore_eos && self.eos_ids.contains(&t) {
                         hit_eos = true;
                         break;
                     }
                     stream_batch.push(t);
-                    if generated.len() >= max_new_tokens {
+                    if self.generated.len() >= self.max_new_tokens {
                         break;
                     }
                 }
                 let bonus_tok = target_preds[accepted];
-                if !hit_eos && generated.len() < max_new_tokens {
-                    generated.push(bonus_tok);
-                    if !ignore_eos && eos_ids.contains(&bonus_tok) {
+                if !hit_eos && self.generated.len() < self.max_new_tokens {
+                    self.generated.push(bonus_tok);
+                    if !self.ignore_eos && self.eos_ids.contains(&bonus_tok) {
                         hit_eos = true;
                     } else {
                         stream_batch.push(bonus_tok);
@@ -631,68 +719,97 @@ impl Glm53Model {
                     on_tokens(&stream_batch);
                 }
 
-                // 4. O(1) KV cache rollback to exact accepted prefix!
-                let max_valid_main = (prompt.len() + generated.len() - 1) as i32;
+                // 4. O(1) KV cache rollback to exact accepted prefix
+                let max_valid_main = (self.prompt_len + self.generated.len() - 1) as i32;
                 let new_main_off = (base_main_off + (accepted as i32) + 1).min(max_valid_main);
-                cache.truncate_main(new_main_off);
+                self.cache.truncate_main(new_main_off);
 
-                if hit_eos || generated.len() >= max_new_tokens {
-                    ended_by_eos = hit_eos;
-                    // Truncate MTP cache to the exact pre-draft boundary (zero unverified drafts!)
+                if hit_eos || self.generated.len() >= self.max_new_tokens {
+                    self.hit_eos = hit_eos;
+                    self.finished = true;
                     let exact_mtp = (base_mtp_off + 1).min(new_main_off.saturating_sub(1)).max(0);
-                    cache.truncate_mtp(exact_mtp);
-                    mtp_valid_len = exact_mtp as usize;
+                    self.cache.truncate_mtp(exact_mtp);
+                    self.mtp_valid_len = exact_mtp as usize;
                     break;
                 }
 
-                // 5. Sync Layer 78 MTP KV cache with true main-model hidden states for `accepted` pairs
+                // 5. Sync Layer 78 MTP KV cache with true main-model hidden states
                 if accepted == 0 {
-                    cache.truncate_mtp(base_mtp_off + 1);
-                    mtp_valid_len = (base_mtp_off + 1) as usize;
+                    self.cache.truncate_mtp(base_mtp_off + 1);
+                    self.mtp_valid_len = (base_mtp_off + 1) as usize;
+                    self.mtp_lazy_pending = false;
                 } else {
-                    cache.truncate_mtp(base_mtp_off + 1);
+                    self.cache.truncate_mtp(base_mtp_off + 1);
                     let sync_ids = Array::from_slice(&drafts[..accepted], &[1, accepted as i32]);
                     let sync_h = v_h.index((.., ..accepted as i32, ..));
                     let (_sh, _) = mtp.forward(
-                        &self.embed_tokens,
+                        &model.embed_tokens,
                         &sync_ids,
                         &sync_h,
                         false,
-                        cache.mtp_layer.as_mut().unwrap(),
+                        self.cache.mtp_layer.as_mut().unwrap(),
                         None,
-                        &self.fp8,
-                        &self.idx_kernel,
+                        &model.fp8,
+                        &model.idx_kernel,
                         group,
                     )?;
-                    mtp_valid_len = (base_mtp_off + 1 + accepted as i32) as usize;
+                    self.mtp_valid_len = (base_mtp_off + 1 + accepted as i32) as usize;
+                    self.mtp_lazy_pending = true;
                 }
 
-                cur_tok = bonus_tok;
-                cur_h = v_h.index((.., accepted as i32..(accepted as i32 + 1), ..));
+                self.cur_tok = bonus_tok;
+                self.cur_h = v_h.index((.., accepted as i32..(accepted as i32 + 1), ..));
             }
         }
 
-        let decode_secs = t_dec.elapsed().as_secs_f64();
-        if self.rank == 0 && use_mtp && verify_steps > 0 {
+        // Materialize pending lazy MTP sync before yielding the GPU to another active slot
+        if !self.finished && self.mtp_lazy_pending {
+            let mut refs: Vec<&Array> = vec![&self.cur_h];
+            if let Some(ref m) = self.cache.mtp_layer {
+                if let Some(ref a) = m.kv_latent {
+                    refs.push(a);
+                }
+                if let Some(ref a) = m.k_pe {
+                    refs.push(a);
+                }
+                if let Some(ref a) = m.idx_k {
+                    refs.push(a);
+                }
+            }
+            mlx_rs::transforms::eval(refs)?;
+            self.mtp_lazy_pending = false;
+        }
+
+        self.decode_secs += t_q.elapsed().as_secs_f64();
+        Ok(self.finished)
+    }
+
+    /// Consume the session and return `(cache, GenStats)`.
+    pub fn finish_into_stats(self, rank: i32) -> (ModelCache, GenStats) {
+        if rank == 0 && self.use_mtp && self.verify_steps > 0 {
             eprintln!(
-                "  [MTP breakdown spec_k={spec_k}] steps={verify_steps}, draft={:.2}ms/step, verify={:.2}ms/step, other={:.2}ms/step",
-                draft_secs_acc * 1e3 / verify_steps as f64,
-                verify_secs_acc * 1e3 / verify_steps as f64,
-                (decode_secs - draft_secs_acc - verify_secs_acc) * 1e3 / verify_steps as f64,
+                "  [MTP breakdown spec_k={}] steps={}, draft={:.2}ms/step, verify={:.2}ms/step, other={:.2}ms/step",
+                self.spec_k,
+                self.verify_steps,
+                self.draft_secs_acc * 1e3 / self.verify_steps as f64,
+                self.verify_secs_acc * 1e3 / self.verify_steps as f64,
+                (self.decode_secs - self.draft_secs_acc - self.verify_secs_acc) * 1e3
+                    / self.verify_steps as f64,
             );
         }
-        Ok(GenStats {
-            prompt_tokens: prompt.len(),
-            cached_prompt_tokens: cached_prefix_len,
-            generated_tokens: generated.len(),
-            prefill_secs,
-            decode_secs,
-            verify_steps,
-            total_drafted,
-            total_accepted_drafts,
-            mtp_valid_len,
-            hit_eos: ended_by_eos,
-            tokens: generated,
-        })
+        let stats = GenStats {
+            prompt_tokens: self.prompt_len,
+            cached_prompt_tokens: self.cached_prompt_tokens,
+            generated_tokens: self.generated.len(),
+            prefill_secs: self.prefill_secs,
+            decode_secs: self.decode_secs,
+            verify_steps: self.verify_steps,
+            total_drafted: self.total_drafted,
+            total_accepted_drafts: self.total_accepted_drafts,
+            mtp_valid_len: self.mtp_valid_len,
+            hit_eos: self.hit_eos,
+            tokens: self.generated,
+        };
+        (self.cache, stats)
     }
 }
