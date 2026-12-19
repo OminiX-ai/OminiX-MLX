@@ -173,6 +173,7 @@ impl PrefixCachePool {
         prompt: &[i32],
         use_mtp: bool,
         parent_ctx_id: Option<&str>,
+        active: &HashMap<u64, ActiveSlot>,
         active_tokens: usize,
     ) -> (ModelCache, usize) {
         if self.max_slots == 0 || prompt.len() < 2 {
@@ -235,30 +236,39 @@ impl PrefixCachePool {
             }
         }
 
-        // 3. When pool is at slot capacity (or needs to evict for token budget), take the OLDEST
-        //    (LRU) finished slot and donate its shared prefix (e.g. 8,195-token system prompt!)
-        //    instead of throwing away its KV cache!
-        let need_reclaim = self.slots.len() >= self.max_slots
+        // 3. When pool + active slots are at capacity (or over token budget), take the OLDEST
+        //    (LRU) idle slot and donate its shared prefix (zero copy!) — unless another idle slot
+        //    has a substantially deeper prefix match (e.g. a sibling/retry continuation), in which
+        //    case we evict the LRU slot and let step 4 clone the deeper prefix.
+        let need_reclaim = self.slots.len() + active.len() >= self.max_slots
             || self.total_tokens() + active_tokens + prompt.len() > self.max_total_tokens;
         if need_reclaim {
             if let Some(lru_idx) = self.oldest_index() {
-                let keep = Self::compute_keep(&self.slots[lru_idx], prompt, use_mtp);
+                let lru_keep = Self::compute_keep(&self.slots[lru_idx], prompt, use_mtp);
+                let best_other_keep = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != lru_idx)
+                    .map(|(_, s)| Self::compute_keep(s, prompt, use_mtp))
+                    .max()
+                    .unwrap_or(0);
                 let mut donor = self.slots.remove(lru_idx);
-                while self.slots.len() >= self.max_slots
+                while self.slots.len() + active.len() >= self.max_slots
                     || self.total_tokens() + active_tokens + prompt.len() > self.max_total_tokens
                 {
                     if !self.evict_lru_one() {
                         break;
                     }
                 }
-                if keep >= 16 {
-                    donor.cache.truncate_main(keep as i32);
+                if lru_keep >= 16 && best_other_keep <= lru_keep + 256 {
+                    donor.cache.truncate_main(lru_keep as i32);
                     if use_mtp {
-                        donor.cache.truncate_mtp(keep as i32);
+                        donor.cache.truncate_mtp(lru_keep as i32);
                     } else {
                         donor.cache.truncate_mtp(0);
                     }
-                    return (donor.cache, keep);
+                    return (donor.cache, lru_keep);
                 } else {
                     donor.cache.reset();
                     drop(donor);
@@ -267,6 +277,72 @@ impl PrefixCachePool {
                     }
                 }
             }
+        }
+
+        // 4. Zero-eviction shared prefix clone (e.g. 8,195-token system prompt + tool definitions):
+        //    copy only the shared prefix [..keep] into a fresh owned cache (~1 ms vs ~8.4 s prefill)
+        //    without stealing or evicting any sibling slot! Break ties deterministically across all
+        //    4 TP ranks so every rank picks the identical donor and `keep`.
+        let mut best_idle: Option<(usize, usize)> = None;
+        for (idx, s) in self.slots.iter().enumerate() {
+            let keep = Self::compute_keep(s, prompt, use_mtp);
+            if keep >= 256 && best_idle.map_or(true, |(_, bk)| keep > bk) {
+                best_idle = Some((idx, keep));
+            }
+        }
+        let mut best_active: Option<(u64, usize)> = None;
+        for (&sid, s) in active {
+            let lcp = Self::longest_common_prefix(&s.prompt_ids, prompt);
+            let main_off = s.session.cache.offset().max(0) as usize;
+            let keep = if use_mtp {
+                lcp.saturating_sub(1)
+                    .min(s.session.mtp_valid_len)
+                    .min(main_off)
+                    .min(prompt.len().saturating_sub(1))
+            } else {
+                lcp.min(main_off).min(prompt.len().saturating_sub(1))
+            };
+            if keep >= 256 {
+                let better = match best_active {
+                    None => true,
+                    Some((bsid, bk)) => keep > bk || (keep == bk && sid < bsid),
+                };
+                if better {
+                    best_active = Some((sid, keep));
+                }
+            }
+        }
+
+        let idle_keep = best_idle.map_or(0, |(_, k)| k);
+        let active_keep = best_active.map_or(0, |(_, k)| k);
+        let cloned_res = if idle_keep >= active_keep && idle_keep >= 256 {
+            let (idx, keep) = best_idle.unwrap();
+            self.slots[idx]
+                .cache
+                .clone_prefix(keep, use_mtp)
+                .ok()
+                .flatten()
+                .map(|c| (c, keep))
+        } else if active_keep >= 256 {
+            let (sid, keep) = best_active.unwrap();
+            active[&sid]
+                .session
+                .cache
+                .clone_prefix(keep, use_mtp)
+                .ok()
+                .flatten()
+                .map(|c| (c, keep))
+        } else {
+            None
+        };
+
+        if let Some((cloned_cache, keep)) = cloned_res {
+            while self.total_tokens() + active_tokens + prompt.len() > self.max_total_tokens {
+                if !self.evict_lru_one() {
+                    break;
+                }
+            }
+            return (cloned_cache, keep);
         }
 
         (model.new_cache(), 0)
@@ -668,16 +744,27 @@ fn oasp_state_json(shared: &ServerShared) -> Value {
         .lock()
         .map(|g| g.entries.len())
         .unwrap_or(0);
+    let active = shared.active_slots.load(Ordering::Relaxed);
+    let waiting = shared.waiting_count.load(Ordering::Relaxed);
     json!({
         "protocol": OASP_PROTOCOL_VERSION,
         "engine_epoch_id": shared.engine_epoch_id,
         "ts_ms": unix_ms(),
         "model": shared.model_id,
-        "active_slots": shared.active_slots.load(Ordering::Relaxed),
+        "active_slots": active,
         "max_slots": shared.max_active_slots,
-        "waiting_count": shared.waiting_count.load(Ordering::Relaxed),
+        "waiting_count": waiting,
         "stored_contexts": stored,
         "context_window": shared.context_window,
+        "replicas": [{
+            "id": "glm53-tp4-0",
+            "models": [shared.model_id],
+            "active_slots": active,
+            "max_slots": shared.max_active_slots,
+            "waiting_count": waiting,
+            "stored_contexts": stored,
+            "overload": false
+        }]
     })
 }
 
@@ -892,7 +979,7 @@ fn handle_oasp_ws_connection(
                                 &json!({
                                     "jsonrpc": "2.0",
                                     "id": id,
-                                    "result": { "ctx_id": cid, "accepted": true }
+                                    "result": { "ok": true, "ctx_id": cid, "current_tier": "l1" }
                                 }),
                             );
                         }
@@ -915,7 +1002,7 @@ fn handle_oasp_ws_connection(
                                     &json!({
                                         "jsonrpc": "2.0",
                                         "id": id,
-                                        "result": { "ctx_id": cid, "pinned_until_ms": u, "tier": "l1" }
+                                        "result": { "ok": true, "ctx_id": cid, "pinned_until_ms": u, "tier": "l1" }
                                     }),
                                 );
                             } else {
@@ -941,7 +1028,7 @@ fn handle_oasp_ws_connection(
                                 &json!({
                                     "jsonrpc": "2.0",
                                     "id": id,
-                                    "result": { "ctx_id": cid, "unpinned": true }
+                                    "result": { "ok": true, "ctx_id": cid }
                                 }),
                             );
                         }
@@ -954,12 +1041,17 @@ fn handle_oasp_ws_connection(
                             .map(|mut s| s.remove(cid))
                             .unwrap_or(false);
                         if let Some(id) = id_opt {
+                            let dropped_ids: Vec<&str> = if removed { vec![cid] } else { vec![] };
                             let _ = ws_send_json(
                                 &writer,
                                 &json!({
                                     "jsonrpc": "2.0",
                                     "id": id,
-                                    "result": { "ctx_id": cid, "dropped": removed }
+                                    "result": {
+                                        "deleted": removed,
+                                        "dropped_ids": dropped_ids,
+                                        "freed_tokens_est": 0
+                                    }
                                 }),
                             );
                         }
@@ -1163,8 +1255,8 @@ fn handle_oasp_ws_connection(
                                         "jsonrpc": "2.0",
                                         "id": id,
                                         "error": {
-                                            "code": -32000,
-                                            "message": format!("context_length exceeded: prompt_len={prompt_len} >= {}", shared.context_window)
+                                            "code": -32022,
+                                            "message": format!("context_window_exceeded: prompt_len={prompt_len} >= {}", shared.context_window)
                                         }
                                     }),
                                 );
@@ -1361,43 +1453,64 @@ fn handle_oasp_ws_connection(
                                                     );
                                                 }
 
-                                                let mut next_msgs = messages;
-                                                let tc_values: Option<Vec<Value>> =
-                                                    if acc_calls.is_empty() {
-                                                        None
-                                                    } else {
-                                                        Some(
-                                                            acc_calls
-                                                                .iter()
-                                                                .map(tool_call_to_openai_json)
-                                                                .collect(),
-                                                        )
-                                                    };
-                                                next_msgs.push(ChatMessage {
-                                                    role: "assistant".into(),
-                                                    content: Some(Value::String(acc_text.clone())),
-                                                    reasoning_content: if acc_reasoning.is_empty() {
-                                                        None
-                                                    } else {
-                                                        Some(acc_reasoning.clone())
-                                                    },
-                                                    tool_calls: tc_values,
-                                                    tool_call_id: None,
-                                                    name: None,
-                                                });
-                                                if let Ok(mut store) = shared_c.oasp_ctxs.lock() {
-                                                    store.insert(OaspStoredCtx {
-                                                        ctx_id: out_ctx_id.clone(),
-                                                        parent_ctx_id: parent_ctx_id.clone(),
-                                                        messages: next_msgs,
-                                                        tools: tools_opt.clone(),
-                                                        reasoning_effort: reasoning_effort.clone(),
-                                                        token_count: prompt_len
-                                                            + st.generated_tokens,
-                                                        pinned_until_ms: None,
-                                                        last_used_ms: unix_ms(),
+                                                let hit_max_tokens = !st.hit_eos
+                                                    && st.generated_tokens >= max_tokens
+                                                    && acc_calls.is_empty();
+                                                let status_str = if hit_max_tokens {
+                                                    "incomplete"
+                                                } else {
+                                                    "completed"
+                                                };
+
+                                                let emitted_ctx = if hit_max_tokens {
+                                                    Value::Null
+                                                } else {
+                                                    let mut next_msgs = messages;
+                                                    let tc_values: Option<Vec<Value>> =
+                                                        if acc_calls.is_empty() {
+                                                            None
+                                                        } else {
+                                                            Some(
+                                                                acc_calls
+                                                                    .iter()
+                                                                    .map(tool_call_to_openai_json)
+                                                                    .collect(),
+                                                            )
+                                                        };
+                                                    next_msgs.push(ChatMessage {
+                                                        role: "assistant".into(),
+                                                        content: Some(Value::String(
+                                                            acc_text.clone(),
+                                                        )),
+                                                        reasoning_content: if acc_reasoning
+                                                            .is_empty()
+                                                        {
+                                                            None
+                                                        } else {
+                                                            Some(acc_reasoning.clone())
+                                                        },
+                                                        tool_calls: tc_values,
+                                                        tool_call_id: None,
+                                                        name: None,
                                                     });
-                                                }
+                                                    if let Ok(mut store) =
+                                                        shared_c.oasp_ctxs.lock()
+                                                    {
+                                                        store.insert(OaspStoredCtx {
+                                                            ctx_id: out_ctx_id.clone(),
+                                                            parent_ctx_id: parent_ctx_id.clone(),
+                                                            messages: next_msgs,
+                                                            tools: tools_opt.clone(),
+                                                            reasoning_effort: reasoning_effort
+                                                                .clone(),
+                                                            token_count: prompt_len
+                                                                + st.generated_tokens,
+                                                            pinned_until_ms: None,
+                                                            last_used_ms: unix_ms(),
+                                                        });
+                                                    }
+                                                    Value::String(out_ctx_id.clone())
+                                                };
 
                                                 let mut output_items: Vec<Value> = Vec::new();
                                                 if !acc_text.is_empty() {
@@ -1422,28 +1535,39 @@ fn handle_oasp_ws_connection(
 
                                                 if ws_alive {
                                                     seq += 1;
+                                                    let mut done_params = json!({
+                                                        "type": "task.completed",
+                                                        "task_id": task_id,
+                                                        "seq": seq,
+                                                        "status": status_str,
+                                                        "output_ctx_id": emitted_ctx,
+                                                        "output": output_items,
+                                                        "usage": oasp_usage_json(
+                                                            prompt_len,
+                                                            st.cached_prompt_tokens,
+                                                            st.generated_tokens
+                                                        )
+                                                    });
+                                                    if hit_max_tokens {
+                                                        done_params["incomplete_details"] = json!({
+                                                            "reason": "max_output_tokens"
+                                                        });
+                                                    }
                                                     let done_frame = json!({
                                                         "jsonrpc": "2.0",
                                                         "method": "task/event",
-                                                        "params": {
-                                                            "type": "task.completed",
-                                                            "task_id": task_id,
-                                                            "seq": seq,
-                                                            "status": "completed",
-                                                            "output_ctx_id": out_ctx_id,
-                                                            "output": output_items,
-                                                            "usage": oasp_usage_json(
-                                                                prompt_len,
-                                                                st.cached_prompt_tokens,
-                                                                st.generated_tokens
-                                                            )
-                                                        }
+                                                        "params": done_params
                                                     });
                                                     let _ = ws_send_json(&writer_c, &done_frame);
                                                 }
 
+                                                let inc_tag = if hit_max_tokens {
+                                                    " [INCOMPLETE:max_tokens]"
+                                                } else {
+                                                    ""
+                                                };
                                                 eprintln!(
-                                                    "[oasp #{req_num} {task_id}] {parent_label}->{out_ctx_id} prompt={prompt_len} (hit={}, {:.0}%) gen={} (tools={}) pp={:.0}t/s tg={:.1}t/s accept={:.2}",
+                                                    "[oasp #{req_num} {task_id}] {parent_label}->{out_ctx_id} prompt={prompt_len} (hit={}, {:.0}%) gen={} (tools={}){inc_tag} pp={:.0}t/s tg={:.1}t/s accept={:.2}",
                                                     st.cached_prompt_tokens,
                                                     (st.cached_prompt_tokens as f64 * 100.0)
                                                         / (prompt_len as f64),
@@ -2039,6 +2163,7 @@ fn exec_ctrl_msg(
                 &prompt_ids,
                 use_mtp,
                 parent_ctx_id.as_deref(),
+                active,
                 act_toks,
             );
             match model.start_decode_session(

@@ -355,28 +355,25 @@ impl Glm53Model {
         let last_h = last_h.unwrap();
         let first_tok = self.lm_head_argmax(&last_h, group)?[0];
 
-        // Prefill Layer 78 MTP KV cache for the newly prefilled suffix if MTP is enabled
-        if need_mtp_prefill {
+        // Prefill Layer 78 MTP KV cache for the newly prefilled suffix if MTP is enabled.
+        // MTP position `p` pairs `(prompt[p + 1], h[p])`, so valid prefill positions are `cached..n-1`
+        // (length `suffix_len - 1`); position `n - 1` (`first_tok`) is drafted on step 0.
+        if need_mtp_prefill && cached_prefix_len + 1 < n {
             if let (Some(ref mtp), Some(ref mut mtp_cache)) = (&self.mtp, &mut cache.mtp_layer) {
-                let suffix_len = n - cached_prefix_len;
+                let mtp_len = n - 1 - cached_prefix_len;
                 let all_h = if mtp_h_chunks.len() == 1 {
                     mtp_h_chunks.into_iter().next().unwrap()
                 } else {
                     let refs: Vec<&Array> = mtp_h_chunks.iter().collect();
                     mlx_rs::ops::concatenate_axis(&refs, 1)?
                 };
-                // Pair shifted tokens [prompt[cached+1..n], first_tok] with h[cached..n]
-                let mut mtp_ids = Vec::with_capacity(suffix_len);
-                if cached_prefix_len + 1 < n {
-                    mtp_ids.extend_from_slice(&prompt[(cached_prefix_len + 1)..]);
-                }
-                mtp_ids.push(first_tok);
+                let mtp_ids = &prompt[(cached_prefix_len + 1)..n];
                 let mask_pos0 = std::env::var("GLM53_MTP_MASK_POS0")
                     .map(|v| v == "1")
                     .unwrap_or(false);
                 let mut mpos = 0;
-                while mpos < suffix_len {
-                    let mend = (mpos + chunk_size).min(suffix_len);
+                while mpos < mtp_len {
+                    let mend = (mpos + chunk_size).min(mtp_len);
                     let m_chunk =
                         Array::from_slice(&mtp_ids[mpos..mend], &[1, (mend - mpos) as i32]);
                     let h_slice = all_h.index((.., mpos as i32..mend as i32, ..));

@@ -44,6 +44,56 @@ impl LayerCache {
         }
     }
 
+    /// Clone the prefix `[..keep]` into a brand-new owned, contiguous preallocated cache buffer
+    /// (`refcount == 1`) so sibling root tasks share the system prompt KV cache in ~1 ms without
+    /// evicting or aliasing the donor slot.
+    pub fn clone_prefix(&self, keep: i32) -> Result<Option<Self>, Exception> {
+        if keep <= 0 || self.offset < keep {
+            return Ok(None);
+        }
+        let (Some(old_kv), Some(old_pe)) = (&self.kv_latent, &self.k_pe) else {
+            return Ok(None);
+        };
+        if self.has_indexer && (self.idx_offset < keep || self.idx_k.is_none()) {
+            return Ok(None);
+        }
+
+        // Always allocate strictly more than `keep` so `concatenate_axis` yields a fresh
+        // owned buffer (never sharing storage with the donor) and gives headroom for appends.
+        let new_cap = ((keep / STEP_ALLOC) + 1) * STEP_ALLOC;
+        let pad_len = new_cap - keep;
+
+        let b = old_kv.shape()[0];
+        let d_kv = old_kv.shape()[3];
+        let d_pe = old_pe.shape()[3];
+
+        let kv_valid = old_kv.index((.., .., ..keep, ..));
+        let pe_valid = old_pe.index((.., .., ..keep, ..));
+        let kv_pad = mlx_rs::ops::zeros_dtype(&[b, 1, pad_len, d_kv], Dtype::Bfloat16)?;
+        let pe_pad = mlx_rs::ops::zeros_dtype(&[b, 1, pad_len, d_pe], Dtype::Bfloat16)?;
+        let kv_buf = mlx_rs::ops::concatenate_axis(&[&kv_valid, &kv_pad], 2)?;
+        let pe_buf = mlx_rs::ops::concatenate_axis(&[&pe_valid, &pe_pad], 2)?;
+
+        let idx_k = if self.has_indexer {
+            let old_ik = self.idx_k.as_ref().unwrap();
+            let d_ik = old_ik.shape()[3];
+            let ik_valid = old_ik.index((.., .., ..keep, ..));
+            let ik_pad = mlx_rs::ops::zeros_dtype(&[b, 1, pad_len, d_ik], Dtype::Bfloat16)?;
+            Some(mlx_rs::ops::concatenate_axis(&[&ik_valid, &ik_pad], 2)?)
+        } else {
+            None
+        };
+
+        Ok(Some(Self {
+            kv_latent: Some(kv_buf),
+            k_pe: Some(pe_buf),
+            idx_k,
+            offset: keep,
+            idx_offset: if self.has_indexer { keep } else { 0 },
+            has_indexer: self.has_indexer,
+        }))
+    }
+
     /// Append `new_kv [B, 1, L, D_kv]` and `new_kpe [B, 1, L, D_pe]` and return `(all_kv, all_kpe)`
     /// sliced up to `offset + L`.
     pub fn update_mla(&mut self, new_kv: &Array, new_kpe: &Array) -> Result<(Array, Array), Exception> {
@@ -249,5 +299,33 @@ impl ModelCache {
             mlx_rs::transforms::eval(refs)?;
         }
         Ok(())
+    }
+
+    /// Materialize a fresh owned `ModelCache` containing the first `keep` tokens from `self`.
+    /// Calls `eval_all()` immediately so all temporary slice views on `self` are released before
+    /// the donor resumes in-place `slice_update_axis2`.
+    pub fn clone_prefix(&self, keep: usize, use_mtp: bool) -> Result<Option<Self>, Exception> {
+        if keep < 16 {
+            return Ok(None);
+        }
+        let keep_i32 = keep as i32;
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for c in &self.layers {
+            match c.clone_prefix(keep_i32)? {
+                Some(cloned) => layers.push(cloned),
+                None => return Ok(None),
+            }
+        }
+        let mtp_layer = match &self.mtp_layer {
+            Some(m) if use_mtp => match m.clone_prefix(keep_i32)? {
+                Some(cloned) => Some(cloned),
+                None => return Ok(None),
+            },
+            Some(_) => Some(LayerCache::new(true)),
+            None => None,
+        };
+        let cloned = Self { layers, mtp_layer };
+        cloned.eval_all()?;
+        Ok(Some(cloned))
     }
 }
