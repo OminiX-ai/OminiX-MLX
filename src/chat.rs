@@ -1,21 +1,715 @@
-//! Official GLM-5.3 tokenizer (`tokenizer.json`) and Jinja chat template (`chat_template.jinja`).
+//! Official GLM-5.3 tokenizer (`tokenizer.json`), exact pure-Rust `chat_template.jinja` renderer
+//! (tools, `reasoning_effort`, `<think>`, `<tool_call>`, `<|observation|>`), and batch/streaming
+//! `<think>` + `<tool_call>` parser.
 
-use std::fs;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use minijinja::{context, Environment};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use tokenizers::Tokenizer;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
+    #[serde(default)]
+    pub content: Option<Value>,
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<Value>>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn text(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: Some(Value::String(content.into())),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ParsedToolCall {
+    pub id: String,
+    pub name: String,
+    /// Compact JSON object string for OpenAI `function.arguments`.
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParsedAssistantOutput {
+    pub reasoning_content: Option<String>,
     pub content: String,
+    pub tool_calls: Vec<ParsedToolCall>,
+}
+
+/// Extract visible text from string, OpenAI content-part array, or null (matching `chat_template.jinja`).
+pub fn visible_text(content: Option<&Value>) -> String {
+    let Some(v) = content else {
+        return String::new();
+    };
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            let mut out = String::new();
+            for item in arr {
+                match item {
+                    Value::String(s) => out.push_str(s),
+                    Value::Object(map) => {
+                        let ty = map.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                        if matches!(ty, "text" | "input_text" | "output_text") {
+                            if let Some(t) = map.get("text").and_then(|x| x.as_str()) {
+                                out.push_str(t);
+                            }
+                        } else if matches!(
+                            ty,
+                            "image"
+                                | "image_url"
+                                | "video"
+                                | "video_url"
+                                | "audio"
+                                | "audio_url"
+                                | "input_audio"
+                        ) {
+                            let media = ty.replace("_url", "").replace("input_", "");
+                            out.push_str(&format!(
+                                "<reminder>You are unable to process this {media} because you don't have multi-modal input ability. Try different methods.</reminder>"
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Format a tool definition matching `chat_template.jinja`'s `tool_to_json(tool)` macro
+/// (strips `defer_loading` and `strict`, preserves insertion order with `": "` and `", "`).
+fn tool_to_json(raw_tool: &Value) -> String {
+    let tool = raw_tool.get("function").unwrap_or(raw_tool);
+    let Some(obj) = tool.as_object() else {
+        return serde_json::to_string(tool).unwrap_or_default();
+    };
+    let mut parts = Vec::new();
+    for (k, v) in obj {
+        if k == "defer_loading" || k == "strict" {
+            continue;
+        }
+        let key_json = serde_json::to_string(k).unwrap_or_default();
+        let val_json = serde_json::to_string(v).unwrap_or_default();
+        parts.push(format!("{key_json}: {val_json}"));
+    }
+    format!("{{{}}}", parts.join(", "))
+}
+
+fn id_of_value(obj: &Value) -> String {
+    obj.get("tool_call_id")
+        .and_then(|v| v.as_str())
+        .or_else(|| obj.get("id").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string()
+}
+
+fn id_of_msg(m: &ChatMessage) -> String {
+    m.tool_call_id.clone().unwrap_or_default()
+}
+
+/// Pure-Rust implementation of official `zai-org/GLM-5.3` `chat_template.jinja`.
+pub fn render_glm53_prompt(
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    reasoning_effort: Option<&str>,
+    clear_thinking: bool,
+    add_generation_prompt: bool,
+) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str("[gMASK]<sop>");
+
+    let effort_norm = reasoning_effort.map(|s| s.to_ascii_lowercase());
+    let disable_thinking = matches!(effort_norm.as_deref(), Some("none") | Some("off"));
+    let eff_label = match effort_norm.as_deref() {
+        Some("low") => "Low",
+        Some("medium") | Some("high") => "High",
+        Some("none") | Some("off") => "Low",
+        _ => "Max",
+    };
+    out.push_str("<|system|>Reasoning Effort: ");
+    out.push_str(eff_label);
+
+    if let Some(tool_list) = tools {
+        if !tool_list.is_empty() {
+            out.push_str(
+                "<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+            );
+            for raw_t in tool_list {
+                let inner = raw_t.get("function").unwrap_or(raw_t);
+                let deferred = inner
+                    .get("defer_loading")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !deferred {
+                    out.push_str(&tool_to_json(raw_t));
+                    out.push('\n');
+                }
+            }
+            out.push_str(
+                "</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>",
+            );
+        }
+    }
+
+    let last_user_index: isize = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == "user")
+        .map(|(i, _)| i as isize)
+        .last()
+        .unwrap_or(-1);
+
+    let mut i = 0usize;
+    while i < messages.len() {
+        let m = &messages[i];
+        match m.role.as_str() {
+            "system" | "developer" => {
+                out.push_str("<|system|>");
+                out.push_str(&visible_text(m.content.as_ref()));
+                i += 1;
+            }
+            "user" => {
+                out.push_str("<|user|>");
+                out.push_str(&visible_text(m.content.as_ref()));
+                i += 1;
+            }
+            "assistant" => {
+                out.push_str("<|assistant|>");
+                let mut content = visible_text(m.content.as_ref());
+                let reasoning: Option<String> = if let Some(ref r) = m.reasoning_content {
+                    Some(r.clone())
+                } else if let Some(end_idx) = content.find("</think>") {
+                    let before = &content[..end_idx];
+                    let r = before
+                        .rsplit_once("<think>")
+                        .map(|(_, tail)| tail)
+                        .unwrap_or(before)
+                        .to_string();
+                    content = content[end_idx + "</think>".len()..].to_string();
+                    Some(r)
+                } else {
+                    None
+                };
+
+                if (!clear_thinking || (i as isize) > last_user_index) && reasoning.is_some() {
+                    out.push_str("<think>");
+                    out.push_str(reasoning.as_deref().unwrap_or(""));
+                    out.push_str("</think>");
+                } else {
+                    out.push_str("<think></think>");
+                }
+
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    out.push_str(trimmed);
+                }
+
+                if let Some(ref tcs) = m.tool_calls {
+                    for tc_raw in tcs {
+                        let tc = tc_raw.get("function").unwrap_or(tc_raw);
+                        let name = tc.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        out.push_str("<tool_call>");
+                        out.push_str(name);
+                        if let Some(args_val) = tc.get("arguments") {
+                            let parsed_obj: Option<serde_json::Map<String, Value>> = match args_val
+                            {
+                                Value::Object(map) => Some(map.clone()),
+                                Value::String(s) => serde_json::from_str::<Value>(s)
+                                    .ok()
+                                    .and_then(|v| v.as_object().cloned()),
+                                _ => None,
+                            };
+                            if let Some(map) = parsed_obj {
+                                for (k, v) in map {
+                                    out.push_str("<arg_key>");
+                                    out.push_str(&k);
+                                    out.push_str("</arg_key><arg_value>");
+                                    match v {
+                                        Value::String(s) => out.push_str(&s),
+                                        other => out.push_str(
+                                            &serde_json::to_string(&other).unwrap_or_default(),
+                                        ),
+                                    }
+                                    out.push_str("</arg_value>");
+                                }
+                            }
+                        }
+                        out.push_str("</tool_call>");
+                    }
+                }
+                i += 1;
+            }
+            "tool" => {
+                // Group consecutive tool messages into one <|observation|> block,
+                // reordering to match preceding assistant.tool_calls IDs when unique & matching.
+                let block_start = i;
+                while i < messages.len() && messages[i].role == "tool" {
+                    i += 1;
+                }
+                let block_end = i; // exclusive
+                out.push_str("<|observation|>");
+
+                let prev_tcs: Option<&Vec<Value>> = if block_start > 0
+                    && messages[block_start - 1].role == "assistant"
+                {
+                    messages[block_start - 1].tool_calls.as_ref()
+                } else {
+                    None
+                };
+
+                let mut order: Vec<usize> = (block_start..block_end).collect();
+                if let Some(tcs) = prev_tcs {
+                    let tc_ids: Vec<String> = tcs.iter().map(id_of_value).collect();
+                    let res_ids: Vec<String> =
+                        (block_start..block_end).map(|k| id_of_msg(&messages[k])).collect();
+                    let tc_set: HashSet<&str> = tc_ids.iter().map(|s| s.as_str()).collect();
+                    let res_set: HashSet<&str> = res_ids.iter().map(|s| s.as_str()).collect();
+                    let can_sort = !tc_ids.iter().any(|s| s.is_empty())
+                        && !res_ids.iter().any(|s| s.is_empty())
+                        && tc_set.len() == tc_ids.len()
+                        && res_set.len() == res_ids.len()
+                        && res_ids.iter().all(|id| tc_set.contains(id.as_str()));
+                    if can_sort {
+                        let tc_pos: HashMap<&str, usize> = tc_ids
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, s)| (s.as_str(), idx))
+                            .collect();
+                        order.sort_by_key(|&k| tc_pos[id_of_msg(&messages[k]).as_str()]);
+                    }
+                }
+
+                for k in order {
+                    out.push_str("<tool_response>");
+                    out.push_str(&visible_text(messages[k].content.as_ref()));
+                    out.push_str("</tool_response>");
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    if add_generation_prompt {
+        out.push_str("<|assistant|><think>");
+        if disable_thinking {
+            out.push_str("</think>");
+        }
+    }
+    out
+}
+
+/// Build a lookup `tool_name -> (arg_name -> json_schema_type)` from OpenAI `tools`.
+pub type ToolArgTypes = HashMap<String, HashMap<String, String>>;
+
+pub fn extract_tool_arg_types(tools: Option<&[Value]>) -> ToolArgTypes {
+    let mut map: ToolArgTypes = HashMap::new();
+    let Some(list) = tools else {
+        return map;
+    };
+    for raw in list {
+        let f = raw.get("function").unwrap_or(raw);
+        let Some(name) = f.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let mut props_map = HashMap::new();
+        if let Some(props) = f
+            .get("parameters")
+            .and_then(|p| p.get("properties"))
+            .and_then(|p| p.as_object())
+        {
+            for (k, v) in props {
+                if let Some(ty) = v.get("type").and_then(|t| t.as_str()) {
+                    props_map.insert(k.clone(), ty.to_string());
+                }
+            }
+        }
+        map.insert(name.to_string(), props_map);
+    }
+    map
+}
+
+fn coerce_arg_value(val: &str, expected_type: Option<&str>) -> Value {
+    if expected_type == Some("string") {
+        return Value::String(val.to_string());
+    }
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Value::String(val.to_string());
+    }
+    if expected_type.is_some()
+        || trimmed == "true"
+        || trimmed == "false"
+        || trimmed == "null"
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.parse::<i64>().is_ok()
+        || trimmed.parse::<f64>().is_ok()
+    {
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            // Respect numeric/bool/object/array schema types; avoid double-unquoting raw strings
+            if !matches!(parsed, Value::String(_)) {
+                return parsed;
+            }
+        }
+    }
+    Value::String(val.to_string())
+}
+
+/// Parse a single `<tool_call>...</tool_call>` inner body into `(name, arguments_json_string)`.
+pub fn parse_single_tool_call(
+    inner: &str,
+    arg_types: &ToolArgTypes,
+    call_id: String,
+) -> Option<ParsedToolCall> {
+    let body = inner.trim();
+    if body.is_empty() {
+        return None;
+    }
+
+    // Fallback: JSON payload inside <tool_call>{"name": ..., "arguments": ...}</tool_call>
+    if body.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(body) {
+            if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
+                let args = match v.get("arguments") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".into()),
+                    None => "{}".to_string(),
+                };
+                return Some(ParsedToolCall {
+                    id: call_id,
+                    name: name.to_string(),
+                    arguments: args,
+                });
+            }
+        }
+    }
+
+    // Official GLM-5.3 XML format:
+    //   {func_name}<arg_key>k1</arg_key><arg_value>v1</arg_value>...
+    let (raw_name, mut rest) = match body.find("<arg_key>") {
+        Some(pos) => (&body[..pos], &body[pos..]),
+        None => (body, ""),
+    };
+    let name = raw_name.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+
+    let tool_schema = arg_types.get(&name);
+    let mut args_map: BTreeMap<String, Value> = BTreeMap::new();
+    while let Some(k_start) = rest.find("<arg_key>") {
+        let after_k_open = &rest[k_start + "<arg_key>".len()..];
+        let Some(k_end) = after_k_open.find("</arg_key>") else {
+            break;
+        };
+        let key = after_k_open[..k_end].trim().to_string();
+        let after_k_close = &after_k_open[k_end + "</arg_key>".len()..];
+        let Some(v_start) = after_k_close.find("<arg_value>") else {
+            break;
+        };
+        let after_v_open = &after_k_close[v_start + "<arg_value>".len()..];
+        let (val_str, next_rest) = match after_v_open.find("</arg_value>") {
+            Some(v_end) => (
+                &after_v_open[..v_end],
+                &after_v_open[v_end + "</arg_value>".len()..],
+            ),
+            None => (after_v_open, ""),
+        };
+        let expected_ty = tool_schema.and_then(|m| m.get(&key)).map(|s| s.as_str());
+        args_map.insert(key, coerce_arg_value(val_str, expected_ty));
+        rest = next_rest;
+    }
+
+    let arguments = serde_json::to_string(&args_map).unwrap_or_else(|_| "{}".to_string());
+    Some(ParsedToolCall {
+        id: call_id,
+        name,
+        arguments,
+    })
+}
+
+/// Parse complete raw assistant generation (prompt ended with `<|assistant|><think>` unless `starts_in_think == false`).
+pub fn parse_glm53_output(
+    raw: &str,
+    starts_in_think: bool,
+    arg_types: &ToolArgTypes,
+    req_tag: &str,
+) -> ParsedAssistantOutput {
+    let (reasoning_opt, post_think) = if starts_in_think {
+        if let Some(idx) = raw.find("</think>") {
+            let r = raw[..idx].trim_start_matches("<think>").to_string();
+            (Some(r), &raw[idx + "</think>".len()..])
+        } else if let Some(tc_idx) = raw.find("<tool_call>") {
+            let r = raw[..tc_idx].trim_start_matches("<think>").to_string();
+            (Some(r), &raw[tc_idx..])
+        } else {
+            // Model hit max_tokens inside <think>
+            (
+                Some(raw.trim_start_matches("<think>").to_string()),
+                "",
+            )
+        }
+    } else if let Some(idx) = raw.find("</think>") {
+        let r = raw[..idx]
+            .rsplit_once("<think>")
+            .map(|(_, t)| t)
+            .unwrap_or(&raw[..idx])
+            .to_string();
+        (Some(r), &raw[idx + "</think>".len()..])
+    } else {
+        (None, raw)
+    };
+
+    let mut content_buf = String::new();
+    let mut tool_calls = Vec::new();
+    let mut rest = post_think;
+    let mut call_idx = 0usize;
+
+    while let Some(tc_start) = rest.find("<tool_call>") {
+        content_buf.push_str(&rest[..tc_start]);
+        let after_open = &rest[tc_start + "<tool_call>".len()..];
+        let (inner, after_close) = match after_open.find("</tool_call>") {
+            Some(tc_end) => (
+                &after_open[..tc_end],
+                &after_open[tc_end + "</tool_call>".len()..],
+            ),
+            None => (after_open, ""),
+        };
+        let call_id = format!("call_{req_tag}_{call_idx}");
+        if let Some(tc) = parse_single_tool_call(inner, arg_types, call_id) {
+            tool_calls.push(tc);
+            call_idx += 1;
+        }
+        rest = after_close;
+    }
+    content_buf.push_str(rest);
+
+    let content = content_buf.trim().to_string();
+    let reasoning_content = reasoning_opt.filter(|r| !r.is_empty());
+
+    ParsedAssistantOutput {
+        reasoning_content,
+        content,
+        tool_calls,
+    }
+}
+
+/// Incremental SSE delta emitter for GLM-5.3 (`<think>...</think>` + `<tool_call>...</tool_call>`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamDelta {
+    Reasoning(String),
+    Content(String),
+    ToolCall { index: usize, call: ParsedToolCall },
+}
+
+enum StreamState {
+    InThink,
+    InContent,
+    InToolCall,
+}
+
+pub struct Glm53StreamParser {
+    state: StreamState,
+    buf: String,
+    arg_types: ToolArgTypes,
+    req_tag: String,
+    tool_idx: usize,
+    emitted_any_content: bool,
+}
+
+impl Glm53StreamParser {
+    pub fn new(starts_in_think: bool, arg_types: ToolArgTypes, req_tag: String) -> Self {
+        Self {
+            state: if starts_in_think {
+                StreamState::InThink
+            } else {
+                StreamState::InContent
+            },
+            buf: String::new(),
+            arg_types,
+            req_tag,
+            tool_idx: 0,
+            emitted_any_content: false,
+        }
+    }
+
+    /// Largest suffix length of `s` that could be a prefix of `tag`.
+    fn pending_tag_suffix(s: &str, tag: &str) -> usize {
+        let max_len = s.len().min(tag.len().saturating_sub(1));
+        for n in (1..=max_len).rev() {
+            if s.is_char_boundary(s.len() - n) && tag.starts_with(&s[s.len() - n..]) {
+                return n;
+            }
+        }
+        0
+    }
+
+    pub fn push(&mut self, piece: &str) -> Vec<StreamDelta> {
+        self.buf.push_str(piece);
+        let mut out = Vec::new();
+        loop {
+            match self.state {
+                StreamState::InThink => {
+                    if let Some(pos) = self.buf.find("</think>") {
+                        let r = self.buf[..pos].to_string();
+                        if !r.is_empty() {
+                            out.push(StreamDelta::Reasoning(r));
+                        }
+                        self.buf = self.buf[pos + "</think>".len()..].to_string();
+                        self.state = StreamState::InContent;
+                        continue;
+                    }
+                    if let Some(pos) = self.buf.find("<tool_call>") {
+                        let r = self.buf[..pos].to_string();
+                        if !r.is_empty() {
+                            out.push(StreamDelta::Reasoning(r));
+                        }
+                        self.buf = self.buf[pos + "<tool_call>".len()..].to_string();
+                        self.state = StreamState::InToolCall;
+                        continue;
+                    }
+                    let hold = Self::pending_tag_suffix(&self.buf, "</think>")
+                        .max(Self::pending_tag_suffix(&self.buf, "<tool_call>"));
+                    let safe = self.buf.len() - hold;
+                    if safe > 0 {
+                        let emit = self.buf[..safe].to_string();
+                        self.buf = self.buf[safe..].to_string();
+                        out.push(StreamDelta::Reasoning(emit));
+                    }
+                    break;
+                }
+                StreamState::InContent => {
+                    if let Some(pos) = self.buf.find("<tool_call>") {
+                        let c = self.buf[..pos].to_string();
+                        let to_emit = if !self.emitted_any_content {
+                            c.trim_start().to_string()
+                        } else {
+                            c
+                        };
+                        if !to_emit.is_empty() {
+                            self.emitted_any_content = true;
+                            out.push(StreamDelta::Content(to_emit));
+                        }
+                        self.buf = self.buf[pos + "<tool_call>".len()..].to_string();
+                        self.state = StreamState::InToolCall;
+                        continue;
+                    }
+                    let hold = Self::pending_tag_suffix(&self.buf, "<tool_call>");
+                    let safe = self.buf.len() - hold;
+                    if safe > 0 {
+                        let emit = if !self.emitted_any_content {
+                            let s = self.buf[..safe].trim_start().to_string();
+                            if s.is_empty() {
+                                // Keep trimming leading whitespace right after </think>
+                                self.buf = self.buf[safe..].to_string();
+                                break;
+                            }
+                            s
+                        } else {
+                            self.buf[..safe].to_string()
+                        };
+                        self.buf = self.buf[safe..].to_string();
+                        if !emit.is_empty() {
+                            self.emitted_any_content = true;
+                            out.push(StreamDelta::Content(emit));
+                        }
+                    }
+                    break;
+                }
+                StreamState::InToolCall => {
+                    if let Some(pos) = self.buf.find("</tool_call>") {
+                        let inner = self.buf[..pos].to_string();
+                        self.buf = self.buf[pos + "</tool_call>".len()..].to_string();
+                        let call_id = format!("call_{}_{}", self.req_tag, self.tool_idx);
+                        if let Some(tc) = parse_single_tool_call(&inner, &self.arg_types, call_id) {
+                            out.push(StreamDelta::ToolCall {
+                                index: self.tool_idx,
+                                call: tc,
+                            });
+                            self.tool_idx += 1;
+                        }
+                        self.state = StreamState::InContent;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<StreamDelta> {
+        let mut out = Vec::new();
+        let tail = std::mem::take(&mut self.buf);
+        if tail.is_empty() {
+            return out;
+        }
+        match self.state {
+            StreamState::InThink => out.push(StreamDelta::Reasoning(tail)),
+            StreamState::InContent => {
+                let c = if !self.emitted_any_content {
+                    tail.trim().to_string()
+                } else {
+                    tail.trim_end().to_string()
+                };
+                if !c.is_empty() {
+                    out.push(StreamDelta::Content(c));
+                }
+            }
+            StreamState::InToolCall => {
+                let call_id = format!("call_{}_{}", self.req_tag, self.tool_idx);
+                if let Some(tc) = parse_single_tool_call(&tail, &self.arg_types, call_id) {
+                    out.push(StreamDelta::ToolCall {
+                        index: self.tool_idx,
+                        call: tc,
+                    });
+                    self.tool_idx += 1;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn tool_call_count(&self) -> usize {
+        self.tool_idx
+    }
+}
+
+pub fn tool_call_to_openai_json(tc: &ParsedToolCall) -> Value {
+    json!({
+        "id": tc.id,
+        "type": "function",
+        "function": {
+            "name": tc.name,
+            "arguments": tc.arguments
+        }
+    })
 }
 
 pub struct Glm53Chat {
     pub tokenizer: Tokenizer,
-    template_src: String,
 }
 
 impl Glm53Chat {
@@ -23,15 +717,7 @@ impl Glm53Chat {
         let tok_path = model_dir.join("tokenizer.json");
         let tokenizer = Tokenizer::from_file(&tok_path)
             .map_err(|e| format!("failed to load {}: {e}", tok_path.display()))?;
-        let tpl_path = model_dir.join("chat_template.jinja");
-        let template_src = fs::read_to_string(&tpl_path).unwrap_or_else(|_| {
-            "{% for m in messages %}<|{{ m.role }}|>\n{{ m.content }}{% endfor %}<|assistant|>\n"
-                .to_string()
-        });
-        Ok(Self {
-            tokenizer,
-            template_src,
-        })
+        Ok(Self { tokenizer })
     }
 
     pub fn render_prompt(
@@ -39,28 +725,18 @@ impl Glm53Chat {
         messages: &[ChatMessage],
         enable_thinking: bool,
     ) -> Result<String, String> {
-        let mut env = Environment::new();
-        env.add_template("chat", &self.template_src)
-            .map_err(|e| format!("template parse error: {e}"))?;
-        let tpl = env.get_template("chat").map_err(|e| e.to_string())?;
-        let rendered = tpl
-            .render(context! {
-                messages => messages,
-                add_generation_prompt => true,
-                enable_thinking => enable_thinking,
-            })
-            .unwrap_or_else(|_| {
-                let mut s = String::from("[gMASK]<sop>");
-                for m in messages {
-                    s.push_str(&format!("<|{}|>\n{}", m.role, m.content));
-                }
-                s.push_str("<|assistant|>\n");
-                if !enable_thinking {
-                    s.push_str("<think></think>");
-                }
-                s
-            });
-        Ok(rendered)
+        let effort = if enable_thinking { None } else { Some("low") };
+        Ok(render_glm53_prompt(messages, None, effort, false, true))
+    }
+
+    pub fn render_chat(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[Value]>,
+        reasoning_effort: Option<&str>,
+        clear_thinking: bool,
+    ) -> String {
+        render_glm53_prompt(messages, tools, reasoning_effort, clear_thinking, true)
     }
 
     pub fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<i32>, String> {
@@ -76,5 +752,120 @@ impl Glm53Chat {
         self.tokenizer
             .decode(&u32_ids, skip_special_tokens)
             .map_err(|e| format!("detokenize failed: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tool_prompt_and_reorder() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "description": "Run shell command",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "timeout": {"type": "integer"}
+                    }
+                }
+            }
+        })];
+        let msgs = vec![
+            ChatMessage::text("system", "You are a coding agent."),
+            ChatMessage::text("user", "Check files"),
+            ChatMessage {
+                role: "assistant".into(),
+                content: Some(Value::String("".into())),
+                reasoning_content: Some("Let me list files.".into()),
+                tool_calls: Some(vec![
+                    json!({"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}}),
+                    json!({"id": "c2", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"pwd\"}"}}),
+                ]),
+                tool_call_id: None,
+                name: None,
+            },
+            // Intentionally reversed tool response order (c2 then c1) to test reordering
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(Value::String("/workspace".into())),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: Some("c2".into()),
+                name: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(Value::String("README.md".into())),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: Some("c1".into()),
+                name: None,
+            },
+        ];
+        let rendered = render_glm53_prompt(&msgs, Some(&tools), Some("low"), false, true);
+        assert!(rendered.starts_with("[gMASK]<sop><|system|>Reasoning Effort: Low<|system|>\n# Tools"));
+        assert!(rendered.contains("<tool_call>bash<arg_key>command</arg_key><arg_value>ls</arg_value></tool_call>"));
+        assert!(rendered.contains("<|observation|><tool_response>README.md</tool_response><tool_response>/workspace</tool_response>"));
+        assert!(rendered.ends_with("<|assistant|><think>"));
+    }
+
+    #[test]
+    fn test_parse_think_and_parallel_tool_calls_and_streaming() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "timeout": {"type": "integer"},
+                        "background": {"type": "boolean"}
+                    }
+                }
+            }
+        })];
+        let arg_types = extract_tool_arg_types(Some(&tools));
+        let raw = "Need to inspect files.</think>Checking now.<tool_call>bash<arg_key>command</arg_key><arg_value>123</arg_value><arg_key>timeout</arg_key><arg_value>30</arg_value><arg_key>background</arg_key><arg_value>false</arg_value></tool_call><tool_call>bash<arg_key>command</arg_key><arg_value>pwd</arg_value></tool_call>";
+
+        let parsed = parse_glm53_output(raw, true, &arg_types, "t1");
+        assert_eq!(parsed.reasoning_content.as_deref(), Some("Need to inspect files."));
+        assert_eq!(parsed.content, "Checking now.");
+        assert_eq!(parsed.tool_calls.len(), 2);
+        let a0: Value = serde_json::from_str(&parsed.tool_calls[0].arguments).unwrap();
+        assert_eq!(a0["command"], json!("123")); // kept string per schema!
+        assert_eq!(a0["timeout"], json!(30)); // coerced integer!
+        assert_eq!(a0["background"], json!(false)); // coerced boolean!
+
+        // Streaming test with adversarial 3-byte chunks splitting tags mid-way!
+        let mut sp = Glm53StreamParser::new(true, arg_types, "t1".into());
+        let mut s_reason = String::new();
+        let mut s_content = String::new();
+        let mut s_calls = Vec::new();
+        for ch in raw.as_bytes().chunks(3) {
+            let piece = std::str::from_utf8(ch).unwrap();
+            for d in sp.push(piece) {
+                match d {
+                    StreamDelta::Reasoning(s) => s_reason.push_str(&s),
+                    StreamDelta::Content(s) => s_content.push_str(&s),
+                    StreamDelta::ToolCall { call, .. } => s_calls.push(call),
+                }
+            }
+        }
+        for d in sp.finish() {
+            match d {
+                StreamDelta::Reasoning(s) => s_reason.push_str(&s),
+                StreamDelta::Content(s) => s_content.push_str(&s),
+                StreamDelta::ToolCall { call, .. } => s_calls.push(call),
+            }
+        }
+        assert_eq!(s_reason, "Need to inspect files.");
+        assert_eq!(s_content, "Checking now.");
+        assert_eq!(s_calls, parsed.tool_calls);
     }
 }

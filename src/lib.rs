@@ -8,4 +8,5 @@ pub mod fp8;
 pub mod idx_score;
 pub mod model;
 pub mod moe;
+pub mod oasp_ws;
 pub mod weights;

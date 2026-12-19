@@ -11,7 +11,6 @@ mlx-sys = { path = "../mlx-rs/mlx-sys" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokenizers = "0.21"
-minijinja = { version = "2", features = ["loop_controls", "json", "preserve_order"] }
 
 [[bin]]
 name = "glm53-bench"

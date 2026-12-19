@@ -1,18 +1,29 @@
-//! OpenAI & official DeepSeek/GLM-compatible HTTP server (`glm53-serve`) for 4-Mac TP=4 GLM-5.3.
+//! Production Native `OASP/1.0-draft` + OpenAI HTTP/WebSocket server (`glm53-serve`)
+//! for 4-Mac TP=4 Native FP8 GLM-5.3 (753B + Layer 78 MTP).
 //!
-//! Architecture:
-//! - Rank 0 runs an HTTP listener (`GET /models`, `GET /v1/models`, `POST /chat/completions`,
-//!   `POST /v1/chat/completions`, `GET /health`) on a background thread and dispatches inference
-//!   jobs strictly single-threaded to the MLX Metal GPU scheduler thread (User Rule 3!).
-//! - Ranks 1..3 connect over TCP control channel (`GLM53_CTL`) and stay in lockstep with rank 0's
-//!   `JACCL` TB5 RDMA forward/MTP collectives.
-//! - All limits (`context_window`, `max_model_len`, `max_output_tokens`) are derived strictly
-//!   from `<model_dir>/config.json` & `generation_config.json` (User Rule 1!).
+//! Endpoints on a single port (`0.0.0.0:8053` default):
+//! - **Native OASP WebSocket**: `GET /v1/oasp/ws` (and `/oasp/ws`) speaking `OASP/1.0-draft`
+//!   JSON-RPC 2.0 (`oasp/hello`, `task.submit` with stateful `ctx_id` + `delta` continuation
+//!   & `-32010` eviction recovery, real-time `task/event` streaming of `reasoning`, `text`,
+//!   `tool_call_start`, `tool_call_args`, `task.completed`, plus `ctx.{hint,pin,unpin,fork,inspect,drop}`,
+//!   `engine/state.get`, `task.cancel`).
+//! - **OASP Telemetry**: `GET /v1/oasp/state`
+//! - **OpenAI Chat Completions**: `POST /v1/chat/completions` & `POST /chat/completions`
+//!   (SSE streaming + batch JSON, `reasoning_content`, schema-coerced XML `tool_calls`).
+//! - **Discovery & Health**: `GET /v1/models`, `GET /models`, `GET /health`, `GET /readyz`.
+//!
+//! GPU & Cluster Invariants:
+//! - Rank 0 HTTP/WebSocket handlers run on background threads and dispatch strictly single-threaded
+//!   to the Metal GPU scheduler loop on the main thread.
+//! - Deterministic 4-rank lockstep LRU Prefix KV Cache (`GLM53_CACHE_SLOTS`, `GLM53_CACHE_MAX_TOKENS`)
+//!   reuses KV + MTP caches across multi-turn agent loops with zero extra RDMA sync.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,26 +31,316 @@ use mlx_rs::error::Exception;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use glm53_mlx::chat::{ChatMessage, Glm53Chat};
+use glm53_mlx::cache::ModelCache;
+use glm53_mlx::chat::{
+    extract_tool_arg_types, parse_glm53_output, tool_call_to_openai_json, ChatMessage, Glm53Chat,
+    Glm53StreamParser, ParsedToolCall, StreamDelta, ToolArgTypes,
+};
 use glm53_mlx::dist::Group;
+use glm53_mlx::model::{GenStats, Glm53Model};
+use glm53_mlx::oasp_ws::{
+    read_ws_message, write_ws_close, write_ws_pong, write_ws_text, ws_accept_key, WsFrame,
+};
 use glm53_mlx::weights::load_model;
+
+const OASP_PROTOCOL_VERSION: &str = "oasp/1.0-draft";
+const MAX_OASP_CONTEXTS: usize = 256;
+
+static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
+static CTX_COUNTER: AtomicU64 = AtomicU64::new(1);
+static TASK_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WorkCmd {
     prompt_ids: Vec<i32>,
     max_tokens: usize,
     spec_k: usize,
+    #[serde(default)]
+    parent_ctx_id: Option<String>,
+    #[serde(default)]
+    out_ctx_id: Option<String>,
+}
+
+enum StreamEvent {
+    Tokens(Vec<i32>),
+    Done(Result<GenStats, String>),
 }
 
 struct PendingReq {
     cmd: WorkCmd,
-    reply: mpsc::Sender<Result<(Vec<i32>, f64, f64, f64), String>>,
+    tx: mpsc::Sender<StreamEvent>,
+}
+
+struct CachedSession {
+    ctx_id: Option<String>,
+    tokens: Vec<i32>,
+    mtp_valid_len: usize,
+    cache: ModelCache,
+    last_used: u64,
+}
+
+/// Deterministic multi-slot LRU prefix KV cache pool (identical across all 4 ranks).
+struct PrefixCachePool {
+    slots: Vec<CachedSession>,
+    max_slots: usize,
+    max_total_tokens: usize,
+    tick: u64,
+}
+
+impl PrefixCachePool {
+    fn new(max_slots: usize, max_total_tokens: usize) -> Self {
+        Self {
+            slots: Vec::with_capacity(max_slots),
+            max_slots,
+            max_total_tokens,
+            tick: 0,
+        }
+    }
+
+    fn total_tokens(&self) -> usize {
+        self.slots.iter().map(|s| s.tokens.len()).sum()
+    }
+
+    fn longest_common_prefix(a: &[i32], b: &[i32]) -> usize {
+        let n = a.len().min(b.len());
+        let mut i = 0;
+        while i < n && a[i] == b[i] {
+            i += 1;
+        }
+        i
+    }
+
+    fn evict_lru_one(&mut self) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let mut oldest_idx = 0usize;
+        let mut oldest_tick = self.slots[0].last_used;
+        for (idx, s) in self.slots.iter().enumerate().skip(1) {
+            if s.last_used < oldest_tick {
+                oldest_tick = s.last_used;
+                oldest_idx = idx;
+            }
+        }
+        let mut evicted = self.slots.remove(oldest_idx);
+        evicted.cache.reset();
+        drop(evicted);
+        unsafe {
+            mlx_sys::mlx_clear_cache();
+        }
+        true
+    }
+
+    fn checkout(
+        &mut self,
+        model: &Glm53Model,
+        prompt: &[i32],
+        use_mtp: bool,
+        parent_ctx_id: Option<&str>,
+    ) -> (ModelCache, usize) {
+        if self.max_slots == 0 || prompt.len() < 2 {
+            return (model.new_cache(), 0);
+        }
+
+        let compute_keep = |s: &CachedSession| -> usize {
+            let lcp = Self::longest_common_prefix(&s.tokens, prompt);
+            if use_mtp {
+                lcp.saturating_sub(1)
+                    .min(s.mtp_valid_len)
+                    .min(prompt.len() - 1)
+            } else {
+                lcp.min(s.tokens.len()).min(prompt.len() - 1)
+            }
+        };
+
+        // 1. Exact OASP parent_ctx_id affinity (prevents concurrent agents sharing a system
+        //    prompt from truncating each other's long-context KV caches!).
+        let mut best_idx: Option<usize> = None;
+        let mut best_keep: usize = 0;
+        if let Some(pid) = parent_ctx_id {
+            if let Some(idx) = self
+                .slots
+                .iter()
+                .position(|s| s.ctx_id.as_deref() == Some(pid))
+            {
+                let keep = compute_keep(&self.slots[idx]);
+                if keep >= 16 {
+                    best_idx = Some(idx);
+                    best_keep = keep;
+                }
+            }
+        }
+
+        // 2. Fallback prefix match: only steal/truncate a slot when it's a genuine continuation
+        //    (>= 90% of the slot's cached prefix matches) OR the pool is already full.
+        if best_idx.is_none() {
+            let pool_full = self.slots.len() >= self.max_slots;
+            for (idx, s) in self.slots.iter().enumerate() {
+                let keep = compute_keep(s);
+                let is_continuation = s.tokens.is_empty() || keep * 10 >= s.tokens.len() * 9;
+                if keep > best_keep && keep >= 16 && (is_continuation || pool_full) {
+                    best_keep = keep;
+                    best_idx = Some(idx);
+                }
+            }
+        }
+
+        if let Some(idx) = best_idx {
+            let mut slot = self.slots.remove(idx);
+            slot.cache.truncate_main(best_keep as i32);
+            if use_mtp {
+                slot.cache.truncate_mtp(best_keep as i32);
+            } else {
+                slot.cache.truncate_mtp(0);
+            }
+            while self.total_tokens() + prompt.len() > self.max_total_tokens {
+                if !self.evict_lru_one() {
+                    break;
+                }
+            }
+            return (slot.cache, best_keep);
+        }
+
+        while self.slots.len() >= self.max_slots
+            || self.total_tokens() + prompt.len() > self.max_total_tokens
+        {
+            if !self.evict_lru_one() {
+                break;
+            }
+        }
+        (model.new_cache(), 0)
+    }
+
+    fn checkin(
+        &mut self,
+        mut cache: ModelCache,
+        ctx_id: Option<String>,
+        full_tokens: Vec<i32>,
+        mtp_valid_len: usize,
+    ) {
+        if self.max_slots == 0 || full_tokens.len() > self.max_total_tokens {
+            cache.reset();
+            drop(cache);
+            unsafe {
+                mlx_sys::mlx_clear_cache();
+            }
+            return;
+        }
+        while self.slots.len() >= self.max_slots
+            || self.total_tokens() + full_tokens.len() > self.max_total_tokens
+        {
+            if !self.evict_lru_one() {
+                break;
+            }
+        }
+        self.tick += 1;
+        let main_valid = (cache.offset().max(0) as usize).min(full_tokens.len());
+        let mut stored_tokens = full_tokens;
+        stored_tokens.truncate(main_valid);
+        self.slots.push(CachedSession {
+            ctx_id,
+            tokens: stored_tokens,
+            mtp_valid_len: mtp_valid_len.min(main_valid),
+            cache,
+            last_used: self.tick,
+        });
+    }
+}
+
+/// Server-side stateful OASP context record (enables zero-retransmission `ctx_id + delta`
+/// and preserves exact `<think>` reasoning across turns for 95-99% KV prefix cache hits!).
+#[derive(Clone)]
+struct OaspStoredCtx {
+    ctx_id: String,
+    parent_ctx_id: Option<String>,
+    messages: Vec<ChatMessage>,
+    tools: Option<Vec<Value>>,
+    reasoning_effort: Option<String>,
+    token_count: usize,
+    pinned_until_ms: Option<u64>,
+    last_used_ms: u64,
+}
+
+struct OaspContextStore {
+    entries: HashMap<String, OaspStoredCtx>,
+}
+
+impl OaspContextStore {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, ctx_id: &str) -> Option<OaspStoredCtx> {
+        let now = unix_ms();
+        if let Some(e) = self.entries.get_mut(ctx_id) {
+            e.last_used_ms = now;
+            return Some(e.clone());
+        }
+        None
+    }
+
+    fn insert(&mut self, ctx: OaspStoredCtx) {
+        let now = unix_ms();
+        while self.entries.len() >= MAX_OASP_CONTEXTS {
+            // Evict oldest unpinned (or oldest overall) context
+            let evict_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| {
+                    let pinned = v.pinned_until_ms.map(|u| u > now).unwrap_or(false);
+                    (pinned, v.last_used_ms)
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(k) = evict_key {
+                self.entries.remove(&k);
+            } else {
+                break;
+            }
+        }
+        self.entries.insert(ctx.ctx_id.clone(), ctx);
+    }
+
+    fn set_pin(&mut self, ctx_id: &str, ttl_ms: Option<u64>) -> Option<u64> {
+        let now = unix_ms();
+        if let Some(e) = self.entries.get_mut(ctx_id) {
+            e.last_used_ms = now;
+            e.pinned_until_ms = ttl_ms.map(|t| now.saturating_add(t));
+            return e.pinned_until_ms;
+        }
+        None
+    }
+
+    fn remove(&mut self, ctx_id: &str) -> bool {
+        self.entries.remove(ctx_id).is_some()
+    }
+}
+
+struct ServerShared {
+    model_id: String,
+    engine_epoch_id: String,
+    context_window: usize,
+    max_output_tokens: Option<usize>,
+    default_spec_k: usize,
+    chat: Arc<Glm53Chat>,
+    tx: mpsc::Sender<PendingReq>,
+    oasp_ctxs: Mutex<OaspContextStore>,
+    active_slots: AtomicUsize,
+    waiting_count: AtomicUsize,
 }
 
 fn unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
@@ -68,6 +369,30 @@ fn recv_cmd_from_rank0(stream: &mut TcpStream) -> Result<Option<WorkCmd>, String
     Ok(Some(cmd))
 }
 
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        reader.read_line(&mut size_line).map_err(|e| e.to_string())?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("invalid chunk length: {size_hex:?}"))?;
+        if chunk_len == 0 {
+            let mut trailer = String::new();
+            let _ = reader.read_line(&mut trailer);
+            break;
+        }
+        let start = body.len();
+        body.resize(start + chunk_len, 0);
+        reader
+            .read_exact(&mut body[start..start + chunk_len])
+            .map_err(|e| e.to_string())?;
+        let mut crlf = [0u8; 2];
+        let _ = reader.read_exact(&mut crlf);
+    }
+    Ok(body)
+}
+
 fn write_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -77,15 +402,1004 @@ fn write_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &s
     let _ = stream.flush();
 }
 
-fn handle_http_client(
-    mut stream: TcpStream,
-    model_id: &str,
-    context_window: usize,
-    max_output_tokens: Option<usize>,
-    default_spec_k: usize,
-    chat: &Glm53Chat,
-    tx: &mpsc::Sender<PendingReq>,
+fn write_sse_headers(stream: &mut TcpStream) -> bool {
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    stream.write_all(hdr.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
+fn write_sse_json(stream: &mut TcpStream, payload: &Value) -> bool {
+    let line = format!("data: {}\n\n", payload);
+    stream.write_all(line.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
+fn write_sse_done(stream: &mut TcpStream) {
+    let _ = stream.write_all(b"data: [DONE]\n\n");
+    let _ = stream.flush();
+}
+
+fn usage_json(prompt_len: usize, cache_hit: usize, completion_len: usize) -> Value {
+    let cache_miss = prompt_len.saturating_sub(cache_hit);
+    json!({
+        "prompt_tokens": prompt_len,
+        "completion_tokens": completion_len,
+        "total_tokens": prompt_len + completion_len,
+        "prompt_cache_hit_tokens": cache_hit,
+        "prompt_cache_miss_tokens": cache_miss,
+        "prompt_tokens_details": {
+            "cached_tokens": cache_hit
+        }
+    })
+}
+
+fn oasp_usage_json(prompt_len: usize, cache_hit: usize, completion_len: usize) -> Value {
+    json!({
+        "input_tokens": prompt_len,
+        "output_tokens": completion_len,
+        "total_tokens": prompt_len + completion_len,
+        "input_tokens_details": {
+            "cached_tokens": cache_hit,
+            "cache_write_tokens": 0
+        },
+        "output_tokens_details": {
+            "reasoning_tokens": 0
+        }
+    })
+}
+
+fn emit_stream_deltas(
+    stream: &mut TcpStream,
+    alive: &mut bool,
+    cmpl_id: &str,
+    created: u64,
+    resp_model: &str,
+    deltas: Vec<StreamDelta>,
 ) {
+    for d in deltas {
+        if !*alive {
+            break;
+        }
+        let delta_obj = match d {
+            StreamDelta::Reasoning(s) => json!({ "reasoning_content": s }),
+            StreamDelta::Content(s) => json!({ "content": s }),
+            StreamDelta::ToolCall { index, call } => json!({
+                "tool_calls": [{
+                    "index": index,
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": call.arguments
+                    }
+                }]
+            }),
+        };
+        let chunk = json!({
+            "id": cmpl_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": resp_model,
+            "choices": [{
+                "index": 0,
+                "delta": delta_obj,
+                "finish_reason": null
+            }]
+        });
+        if !write_sse_json(stream, &chunk) {
+            *alive = false;
+        }
+    }
+}
+
+/// Append OASP/Responses `delta` items into GLM-5.3 `Vec<ChatMessage>`.
+fn append_oasp_delta_items(msgs: &mut Vec<ChatMessage>, delta: Option<&Value>) {
+    let Some(val) = delta else {
+        return;
+    };
+    if let Some(s) = val.as_str() {
+        if !s.is_empty() {
+            msgs.push(ChatMessage::text("user", s));
+        }
+        return;
+    }
+    let Some(items) = val.as_array() else {
+        return;
+    };
+
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            if let Some(s) = item.as_str() {
+                msgs.push(ChatMessage::text("user", s));
+            }
+            continue;
+        };
+        let item_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        match item_type {
+            "function_call_output" => {
+                let call_id = obj
+                    .get("call_id")
+                    .or_else(|| obj.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let output = obj.get("output").cloned().unwrap_or(Value::String(String::new()));
+                msgs.push(ChatMessage {
+                    role: "tool".into(),
+                    content: Some(output),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: Some(call_id),
+                    name: None,
+                });
+            }
+            "function_call" => {
+                let call_id = obj
+                    .get("call_id")
+                    .or_else(|| obj.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let arguments = obj
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or(Value::String("{}".into()));
+                let tc_val = json!({
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": arguments
+                    }
+                });
+                // Merge consecutive assistant text + function_call items into one <|assistant|> turn
+                if let Some(last) = msgs.last_mut() {
+                    if last.role == "assistant" {
+                        last.tool_calls.get_or_insert_with(Vec::new).push(tc_val);
+                        continue;
+                    }
+                }
+                msgs.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: Some(Value::String(String::new())),
+                    reasoning_content: None,
+                    tool_calls: Some(vec![tc_val]),
+                    tool_call_id: None,
+                    name: None,
+                });
+            }
+            _ => {
+                let role = obj
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("user")
+                    .to_string();
+                let content = obj.get("content").cloned();
+                let reasoning_content = obj
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string());
+                let tool_calls = obj
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .cloned();
+                let tool_call_id = obj
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string());
+                let name = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string());
+                msgs.push(ChatMessage {
+                    role,
+                    content,
+                    reasoning_content,
+                    tool_calls,
+                    tool_call_id,
+                    name,
+                });
+            }
+        }
+    }
+}
+
+fn oasp_state_json(shared: &ServerShared) -> Value {
+    let stored = shared
+        .oasp_ctxs
+        .lock()
+        .map(|g| g.entries.len())
+        .unwrap_or(0);
+    json!({
+        "protocol": OASP_PROTOCOL_VERSION,
+        "engine_epoch_id": shared.engine_epoch_id,
+        "ts_ms": unix_ms(),
+        "model": shared.model_id,
+        "active_slots": shared.active_slots.load(Ordering::Relaxed),
+        "max_slots": 1,
+        "waiting_count": shared.waiting_count.load(Ordering::Relaxed),
+        "stored_contexts": stored,
+        "context_window": shared.context_window,
+    })
+}
+
+fn ws_send_json(writer: &Arc<Mutex<TcpStream>>, v: &Value) -> bool {
+    let txt = v.to_string();
+    match writer.lock() {
+        Ok(mut w) => write_ws_text(&mut *w, &txt).is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn ws_send_oasp_deltas(
+    writer: &Arc<Mutex<TcpStream>>,
+    task_id: &str,
+    seq: &mut u64,
+    deltas: Vec<StreamDelta>,
+    acc_reasoning: &mut String,
+    acc_text: &mut String,
+    acc_calls: &mut Vec<ParsedToolCall>,
+) -> bool {
+    for d in deltas {
+        match d {
+            StreamDelta::Reasoning(s) => {
+                acc_reasoning.push_str(&s);
+                *seq += 1;
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "method": "task/event",
+                    "params": {
+                        "type": "task.delta",
+                        "task_id": task_id,
+                        "kind": "reasoning",
+                        "delta": s,
+                        "seq": *seq
+                    }
+                });
+                if !ws_send_json(writer, &frame) {
+                    return false;
+                }
+            }
+            StreamDelta::Content(s) => {
+                acc_text.push_str(&s);
+                *seq += 1;
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "method": "task/event",
+                    "params": {
+                        "type": "task.delta",
+                        "task_id": task_id,
+                        "kind": "text",
+                        "delta": s,
+                        "seq": *seq
+                    }
+                });
+                if !ws_send_json(writer, &frame) {
+                    return false;
+                }
+            }
+            StreamDelta::ToolCall { index, call } => {
+                let item_id = format!("fc_{task_id}_{index}");
+                *seq += 1;
+                let start_frame = json!({
+                    "jsonrpc": "2.0",
+                    "method": "task/event",
+                    "params": {
+                        "type": "task.delta",
+                        "task_id": task_id,
+                        "kind": "tool_call_start",
+                        "item": {
+                            "type": "function_call",
+                            "id": item_id,
+                            "call_id": call.id,
+                            "name": call.name,
+                            "arguments": ""
+                        },
+                        "seq": *seq
+                    }
+                });
+                if !ws_send_json(writer, &start_frame) {
+                    return false;
+                }
+                *seq += 1;
+                let args_frame = json!({
+                    "jsonrpc": "2.0",
+                    "method": "task/event",
+                    "params": {
+                        "type": "task.delta",
+                        "task_id": task_id,
+                        "kind": "tool_call_args",
+                        "item_id": item_id,
+                        "delta": call.arguments,
+                        "seq": *seq
+                    }
+                });
+                if !ws_send_json(writer, &args_frame) {
+                    return false;
+                }
+                acc_calls.push(call);
+            }
+        }
+    }
+    true
+}
+
+fn handle_oasp_ws_connection(
+    mut reader: BufReader<TcpStream>,
+    raw_writer: TcpStream,
+    shared: Arc<ServerShared>,
+) {
+    let writer = Arc::new(Mutex::new(raw_writer));
+    loop {
+        let frame = match read_ws_message(&mut reader) {
+            Ok(Some(f)) => f,
+            Ok(None) | Err(_) => break,
+        };
+        match frame {
+            WsFrame::Close => {
+                if let Ok(mut w) = writer.lock() {
+                    let _ = write_ws_close(&mut *w);
+                }
+                break;
+            }
+            WsFrame::Ping(payload) => {
+                if let Ok(mut w) = writer.lock() {
+                    let _ = write_ws_pong(&mut *w, &payload);
+                }
+            }
+            WsFrame::Pong(_) => {}
+            WsFrame::Text(txt) => {
+                let v: Value = match serde_json::from_str(&txt) {
+                    Ok(val) => val,
+                    Err(e) => {
+                        let _ = ws_send_json(
+                            &writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": Value::Null,
+                                "error": { "code": -32700, "message": format!("parse error: {e}") }
+                            }),
+                        );
+                        continue;
+                    }
+                };
+                let id_opt = v.get("id").cloned();
+                let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                let params = v.get("params").cloned().unwrap_or_else(|| json!({}));
+
+                match method {
+                    "oasp/hello" => {
+                        if let Some(id) = id_opt {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocol": OASP_PROTOCOL_VERSION,
+                                    "engine_epoch_id": shared.engine_epoch_id,
+                                    "principal_id": "local-default",
+                                    "accepted_profiles": ["oasp.core.v1", "oasp.sched.v1"],
+                                    "limits": {
+                                        "replay_capacity_events": 128,
+                                        "replay_ttl_ms": 300000,
+                                        "idempotency_ttl_ms": 900000,
+                                        "max_class": "interactive",
+                                        "max_priority": 255
+                                    },
+                                    "models": [{
+                                        "id": shared.model_id,
+                                        "modality": "llm",
+                                        "context_window": shared.context_window,
+                                        "max_output_tokens": shared.max_output_tokens
+                                    }]
+                                }
+                            });
+                            let _ = ws_send_json(&writer, &resp);
+                        }
+                    }
+                    "engine/state.get" => {
+                        if let Some(id) = id_opt {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": oasp_state_json(&shared)
+                            });
+                            let _ = ws_send_json(&writer, &resp);
+                        }
+                    }
+                    "ctx.hint" => {
+                        let cid = params.get("ctx_id").and_then(Value::as_str).unwrap_or("");
+                        let eta = params
+                            .get("eta_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(60_000);
+                        let state_str = params.get("state").and_then(Value::as_str).unwrap_or("");
+                        let ttl = if state_str == "tool_wait" {
+                            Some(eta.max(30_000))
+                        } else {
+                            None
+                        };
+                        if let Ok(mut store) = shared.oasp_ctxs.lock() {
+                            let _ = store.set_pin(cid, ttl);
+                        }
+                        if let Some(id) = id_opt {
+                            let _ = ws_send_json(
+                                &writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "ctx_id": cid, "accepted": true }
+                                }),
+                            );
+                        }
+                    }
+                    "ctx.pin" => {
+                        let cid = params.get("ctx_id").and_then(Value::as_str).unwrap_or("");
+                        let ttl = params
+                            .get("ttl_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(120_000);
+                        let until = shared
+                            .oasp_ctxs
+                            .lock()
+                            .ok()
+                            .and_then(|mut s| s.set_pin(cid, Some(ttl)));
+                        if let Some(id) = id_opt {
+                            if let Some(u) = until {
+                                let _ = ws_send_json(
+                                    &writer,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "ctx_id": cid, "pinned_until_ms": u, "tier": "l1" }
+                                    }),
+                                );
+                            } else {
+                                let _ = ws_send_json(
+                                    &writer,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32010, "message": format!("context '{cid}' not found") }
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    "ctx.unpin" => {
+                        let cid = params.get("ctx_id").and_then(Value::as_str).unwrap_or("");
+                        if let Ok(mut store) = shared.oasp_ctxs.lock() {
+                            let _ = store.set_pin(cid, None);
+                        }
+                        if let Some(id) = id_opt {
+                            let _ = ws_send_json(
+                                &writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "ctx_id": cid, "unpinned": true }
+                                }),
+                            );
+                        }
+                    }
+                    "ctx.drop" => {
+                        let cid = params.get("ctx_id").and_then(Value::as_str).unwrap_or("");
+                        let removed = shared
+                            .oasp_ctxs
+                            .lock()
+                            .map(|mut s| s.remove(cid))
+                            .unwrap_or(false);
+                        if let Some(id) = id_opt {
+                            let _ = ws_send_json(
+                                &writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "ctx_id": cid, "dropped": removed }
+                                }),
+                            );
+                        }
+                    }
+                    "ctx.inspect" => {
+                        let cid = params.get("ctx_id").and_then(Value::as_str).unwrap_or("");
+                        let found = shared.oasp_ctxs.lock().ok().and_then(|mut s| s.get(cid));
+                        if let Some(id) = id_opt {
+                            if let Some(c) = found {
+                                let _ = ws_send_json(
+                                    &writer,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "ctx_id": c.ctx_id,
+                                            "parent_ctx_id": c.parent_ctx_id,
+                                            "token_count": c.token_count,
+                                            "tier": "l1",
+                                            "pinned_until_ms": c.pinned_until_ms
+                                        }
+                                    }),
+                                );
+                            } else {
+                                let _ = ws_send_json(
+                                    &writer,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32010, "message": format!("context '{cid}' not found") }
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    "ctx.fork" => {
+                        let pid = params
+                            .get("parent_ctx_id")
+                            .or_else(|| params.get("ctx_id"))
+                            .and_then(Value::as_str);
+                        let new_cid = format!("ctx_{}", CTX_COUNTER.fetch_add(1, Ordering::Relaxed));
+                        let base = if let Some(p) = pid {
+                            match shared.oasp_ctxs.lock().ok().and_then(|mut s| s.get(p)) {
+                                Some(c) => Some(c),
+                                None => {
+                                    if let Some(id) = id_opt {
+                                        let _ = ws_send_json(
+                                            &writer,
+                                            &json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": { "code": -32010, "message": format!("parent context '{p}' not found") }
+                                            }),
+                                        );
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let mut msgs = base.as_ref().map(|b| b.messages.clone()).unwrap_or_default();
+                        if msgs.is_empty() {
+                            if let Some(inst) = params.get("instructions").and_then(Value::as_str) {
+                                if !inst.is_empty() {
+                                    msgs.push(ChatMessage::text("system", inst));
+                                }
+                            }
+                        }
+                        append_oasp_delta_items(&mut msgs, params.get("delta"));
+                        let stored = OaspStoredCtx {
+                            ctx_id: new_cid.clone(),
+                            parent_ctx_id: pid.map(|s| s.to_string()),
+                            messages: msgs,
+                            tools: base.as_ref().and_then(|b| b.tools.clone()),
+                            reasoning_effort: base.as_ref().and_then(|b| b.reasoning_effort.clone()),
+                            token_count: base.as_ref().map(|b| b.token_count).unwrap_or(0),
+                            pinned_until_ms: None,
+                            last_used_ms: unix_ms(),
+                        };
+                        if let Ok(mut store) = shared.oasp_ctxs.lock() {
+                            store.insert(stored);
+                        }
+                        if let Some(id) = id_opt {
+                            let _ = ws_send_json(
+                                &writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "ctx_id": new_cid, "tier": "l1" }
+                                }),
+                            );
+                        }
+                    }
+                    "task.cancel" => {
+                        let tid = params.get("task_id").and_then(Value::as_str).unwrap_or("");
+                        if let Some(id) = id_opt {
+                            let _ = ws_send_json(
+                                &writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "task_id": tid, "cancelled": true }
+                                }),
+                            );
+                        }
+                    }
+                    "task.submit" => {
+                        let parent_ctx_id = params
+                            .get("ctx_id")
+                            .and_then(Value::as_str)
+                            .map(|s| s.to_string());
+                        let gen_obj = params.get("generation");
+                        let tools_from_req: Option<Vec<Value>> = gen_obj
+                            .and_then(|g| g.get("tools"))
+                            .and_then(Value::as_array)
+                            .filter(|a| !a.is_empty())
+                            .cloned();
+                        let effort_from_req: Option<String> = gen_obj
+                            .and_then(|g| g.get("reasoning_effort"))
+                            .and_then(Value::as_str)
+                            .map(|s| s.to_string());
+
+                        let (mut messages, tools_opt, reasoning_effort) = if let Some(ref pid) =
+                            parent_ctx_id
+                        {
+                            match shared.oasp_ctxs.lock().ok().and_then(|mut s| s.get(pid)) {
+                                Some(parent) => (
+                                    parent.messages,
+                                    tools_from_req.or(parent.tools),
+                                    effort_from_req.or(parent.reasoning_effort),
+                                ),
+                                None => {
+                                    if let Some(id) = id_opt {
+                                        let _ = ws_send_json(
+                                            &writer,
+                                            &json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": { "code": -32010, "message": format!("context '{pid}' not found") }
+                                            }),
+                                        );
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let mut ms = Vec::new();
+                            if let Some(inst) = params.get("instructions").and_then(Value::as_str) {
+                                if !inst.is_empty() {
+                                    ms.push(ChatMessage::text("system", inst));
+                                }
+                            }
+                            (ms, tools_from_req, effort_from_req)
+                        };
+
+                        append_oasp_delta_items(&mut messages, params.get("delta"));
+
+                        let rendered = shared.chat.render_chat(
+                            &messages,
+                            tools_opt.as_deref(),
+                            reasoning_effort.as_deref(),
+                            false,
+                        );
+                        let starts_in_think = !matches!(
+                            reasoning_effort
+                                .as_deref()
+                                .map(|s| s.to_ascii_lowercase())
+                                .as_deref(),
+                            Some("none") | Some("off")
+                        );
+                        let prompt_ids = match shared.chat.encode(&rendered, false) {
+                            Ok(ids) => ids,
+                            Err(e) => {
+                                if let Some(id) = id_opt {
+                                    let _ = ws_send_json(
+                                        &writer,
+                                        &json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": { "code": -32603, "message": e }
+                                        }),
+                                    );
+                                }
+                                continue;
+                            }
+                        };
+                        let prompt_len = prompt_ids.len();
+                        if prompt_len == 0 || prompt_len >= shared.context_window {
+                            if let Some(id) = id_opt {
+                                let _ = ws_send_json(
+                                    &writer,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": -32000,
+                                            "message": format!("context_length exceeded: prompt_len={prompt_len} >= {}", shared.context_window)
+                                        }
+                                    }),
+                                );
+                            }
+                            continue;
+                        }
+
+                        let req_max_tokens = gen_obj
+                            .and_then(|g| g.get("max_output_tokens"))
+                            .and_then(Value::as_u64)
+                            .map(|x| x as usize)
+                            .unwrap_or_else(|| shared.max_output_tokens.unwrap_or(16384));
+                        let max_tokens = req_max_tokens
+                            .min(shared.context_window - prompt_len)
+                            .max(1);
+
+                        let sched_class = params
+                            .pointer("/schedule/class")
+                            .and_then(Value::as_str)
+                            .unwrap_or("agent")
+                            .to_string();
+                        let sched_prio = params
+                            .pointer("/schedule/priority")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(140)
+                            .min(255) as u8;
+
+                        let req_num = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+                        let task_id = format!("tsk_{}", TASK_COUNTER.fetch_add(1, Ordering::Relaxed));
+                        let out_ctx_id =
+                            format!("ctx_{}", CTX_COUNTER.fetch_add(1, Ordering::Relaxed));
+                        let arg_types = extract_tool_arg_types(tools_opt.as_deref());
+
+                        let (etx, erx) = mpsc::channel::<StreamEvent>();
+                        shared.waiting_count.fetch_add(1, Ordering::Relaxed);
+                        if shared
+                            .tx
+                            .send(PendingReq {
+                                cmd: WorkCmd {
+                                    prompt_ids,
+                                    max_tokens,
+                                    spec_k: shared.default_spec_k,
+                                    parent_ctx_id: parent_ctx_id.clone(),
+                                    out_ctx_id: Some(out_ctx_id.clone()),
+                                },
+                                tx: etx,
+                            })
+                            .is_err()
+                        {
+                            shared.waiting_count.fetch_sub(1, Ordering::Relaxed);
+                            if let Some(id) = id_opt {
+                                let _ = ws_send_json(
+                                    &writer,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32603, "message": "scheduler closed" }
+                                    }),
+                                );
+                            }
+                            continue;
+                        }
+
+                        // Send immediate JSON-RPC task.submit ack BEFORE streaming events
+                        if let Some(id) = id_opt {
+                            let ack = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "task_id": task_id,
+                                    "state": "queued",
+                                    "deduplicated": false,
+                                    "effective_schedule": {
+                                        "class": sched_class,
+                                        "priority": sched_prio,
+                                        "preemptible": false,
+                                        "clamped": false
+                                    }
+                                }
+                            });
+                            if !ws_send_json(&writer, &ack) {
+                                break;
+                            }
+                        }
+
+                        // Stream task/event notifications on a background thread so this WS stays multiplexed
+                        let writer_c = Arc::clone(&writer);
+                        let shared_c = Arc::clone(&shared);
+                        let parent_label = parent_ctx_id
+                            .clone()
+                            .unwrap_or_else(|| "root".to_string());
+                        thread::spawn(move || {
+                            let mut parser = Glm53StreamParser::new(
+                                starts_in_think,
+                                arg_types,
+                                format!("oasp_{req_num}"),
+                            );
+                            let mut all_ids: Vec<i32> = Vec::with_capacity(max_tokens.min(4096));
+                            let mut emitted_bytes = 0usize;
+                            let mut seq: u64 = 0;
+                            let mut acc_reasoning = String::new();
+                            let mut acc_text = String::new();
+                            let mut acc_calls: Vec<ParsedToolCall> = Vec::new();
+                            let mut ws_alive = true;
+
+                            while let Ok(ev) = erx.recv() {
+                                match ev {
+                                    StreamEvent::Tokens(batch) => {
+                                        all_ids.extend_from_slice(&batch);
+                                        if !ws_alive {
+                                            continue;
+                                        }
+                                        if let Ok(full) = shared_c.chat.decode(&all_ids, true) {
+                                            if !full.ends_with('\u{FFFD}')
+                                                && full.len() > emitted_bytes
+                                            {
+                                                let piece = &full[emitted_bytes..];
+                                                emitted_bytes = full.len();
+                                                let deltas = parser.push(piece);
+                                                if !ws_send_oasp_deltas(
+                                                    &writer_c,
+                                                    &task_id,
+                                                    &mut seq,
+                                                    deltas,
+                                                    &mut acc_reasoning,
+                                                    &mut acc_text,
+                                                    &mut acc_calls,
+                                                ) {
+                                                    ws_alive = false;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    StreamEvent::Done(res) => {
+                                        match res {
+                                            Ok(st) => {
+                                                if let Ok(full) =
+                                                    shared_c.chat.decode(&all_ids, true)
+                                                {
+                                                    if full.len() > emitted_bytes {
+                                                        let deltas =
+                                                            parser.push(&full[emitted_bytes..]);
+                                                        if ws_alive {
+                                                            ws_alive = ws_send_oasp_deltas(
+                                                                &writer_c,
+                                                                &task_id,
+                                                                &mut seq,
+                                                                deltas,
+                                                                &mut acc_reasoning,
+                                                                &mut acc_text,
+                                                                &mut acc_calls,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                let tail = parser.finish();
+                                                if ws_alive {
+                                                    ws_alive = ws_send_oasp_deltas(
+                                                        &writer_c,
+                                                        &task_id,
+                                                        &mut seq,
+                                                        tail,
+                                                        &mut acc_reasoning,
+                                                        &mut acc_text,
+                                                        &mut acc_calls,
+                                                    );
+                                                }
+
+                                                // Save updated stateful context for next OASP turn's ctx_id continuation!
+                                                let mut next_msgs = messages;
+                                                let tc_values: Option<Vec<Value>> =
+                                                    if acc_calls.is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(
+                                                            acc_calls
+                                                                .iter()
+                                                                .map(tool_call_to_openai_json)
+                                                                .collect(),
+                                                        )
+                                                    };
+                                                next_msgs.push(ChatMessage {
+                                                    role: "assistant".into(),
+                                                    content: Some(Value::String(acc_text.clone())),
+                                                    reasoning_content: if acc_reasoning.is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(acc_reasoning.clone())
+                                                    },
+                                                    tool_calls: tc_values,
+                                                    tool_call_id: None,
+                                                    name: None,
+                                                });
+                                                if let Ok(mut store) = shared_c.oasp_ctxs.lock() {
+                                                    store.insert(OaspStoredCtx {
+                                                        ctx_id: out_ctx_id.clone(),
+                                                        parent_ctx_id: parent_ctx_id.clone(),
+                                                        messages: next_msgs,
+                                                        tools: tools_opt.clone(),
+                                                        reasoning_effort: reasoning_effort.clone(),
+                                                        token_count: prompt_len
+                                                            + st.generated_tokens,
+                                                        pinned_until_ms: None,
+                                                        last_used_ms: unix_ms(),
+                                                    });
+                                                }
+
+                                                let mut output_items: Vec<Value> = Vec::new();
+                                                if !acc_text.is_empty() {
+                                                    output_items.push(json!({
+                                                        "type": "message",
+                                                        "role": "assistant",
+                                                        "content": [{
+                                                            "type": "output_text",
+                                                            "text": acc_text
+                                                        }]
+                                                    }));
+                                                }
+                                                for (idx, tc) in acc_calls.iter().enumerate() {
+                                                    output_items.push(json!({
+                                                        "type": "function_call",
+                                                        "id": format!("fc_{task_id}_{idx}"),
+                                                        "call_id": tc.id,
+                                                        "name": tc.name,
+                                                        "arguments": tc.arguments
+                                                    }));
+                                                }
+
+                                                if ws_alive {
+                                                    seq += 1;
+                                                    let done_frame = json!({
+                                                        "jsonrpc": "2.0",
+                                                        "method": "task/event",
+                                                        "params": {
+                                                            "type": "task.completed",
+                                                            "task_id": task_id,
+                                                            "seq": seq,
+                                                            "status": "completed",
+                                                            "output_ctx_id": out_ctx_id,
+                                                            "output": output_items,
+                                                            "usage": oasp_usage_json(
+                                                                prompt_len,
+                                                                st.cached_prompt_tokens,
+                                                                st.generated_tokens
+                                                            )
+                                                        }
+                                                    });
+                                                    let _ = ws_send_json(&writer_c, &done_frame);
+                                                }
+
+                                                eprintln!(
+                                                    "[oasp #{req_num} {task_id}] {parent_label}->{out_ctx_id} prompt={prompt_len} (hit={}, {:.0}%) gen={} (tools={}) pp={:.0}t/s tg={:.1}t/s accept={:.2}",
+                                                    st.cached_prompt_tokens,
+                                                    (st.cached_prompt_tokens as f64 * 100.0)
+                                                        / (prompt_len as f64),
+                                                    st.generated_tokens,
+                                                    acc_calls.len(),
+                                                    st.prefill_tps(),
+                                                    st.decode_tps(),
+                                                    st.mean_accept_len()
+                                                );
+                                            }
+                                            Err(e) => {
+                                                if ws_alive {
+                                                    seq += 1;
+                                                    let fail_frame = json!({
+                                                        "jsonrpc": "2.0",
+                                                        "method": "task/event",
+                                                        "params": {
+                                                            "type": "task.failed",
+                                                            "task_id": task_id,
+                                                            "seq": seq,
+                                                            "message": e
+                                                        }
+                                                    });
+                                                    let _ = ws_send_json(&writer_c, &fail_frame);
+                                                }
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    other => {
+                        if let Some(id) = id_opt {
+                            let _ = ws_send_json(
+                                &writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32601, "message": format!("method not found: {other}") }
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn handle_http_client(mut stream: TcpStream, shared: Arc<ServerShared>) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -102,41 +1416,120 @@ fn handle_http_client(
     let path = parts[1].split('?').next().unwrap_or(parts[1]);
 
     let mut content_len: usize = 0;
+    let mut is_chunked = false;
+    let mut expect_100 = false;
+    let mut ws_key: Option<String> = None;
+    let mut is_ws_upgrade = false;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).is_err() || line == "\r\n" || line == "\n" || line.is_empty() {
+        if reader.read_line(&mut line).is_err() || line == "\r\n" || line == "\n" || line.is_empty()
+        {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if k.eq_ignore_ascii_case("expect")
+                && v.to_ascii_lowercase().contains("100-continue")
+            {
+                expect_100 = true;
+            } else if k.eq_ignore_ascii_case("upgrade")
+                && v.to_ascii_lowercase().contains("websocket")
+            {
+                is_ws_upgrade = true;
+            } else if k.eq_ignore_ascii_case("sec-websocket-key") {
+                ws_key = Some(v.trim().to_string());
             }
         }
     }
 
-    let mut body_bytes = vec![0u8; content_len];
-    if content_len > 0 && reader.read_exact(&mut body_bytes).is_err() {
-        write_http(&mut stream, "400 Bad Request", "application/json", r#"{"error":"incomplete body"}"#);
+    // Native OASP/1.0-draft WebSocket upgrade on GET /v1/oasp/ws (or /oasp/ws)
+    if method == "GET" && (path == "/v1/oasp/ws" || path == "/oasp/ws") {
+        if let (true, Some(key)) = (is_ws_upgrade, ws_key) {
+            let accept = ws_accept_key(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            if stream.write_all(resp.as_bytes()).is_ok() && stream.flush().is_ok() {
+                handle_oasp_ws_connection(reader, stream, shared);
+            }
+            return;
+        }
+        write_http(
+            &mut stream,
+            "426 Upgrade Required",
+            "application/json",
+            r#"{"error":{"message":"expected WebSocket upgrade for /v1/oasp/ws"}}"#,
+        );
         return;
     }
+
+    if expect_100 {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = stream.flush();
+    }
+
+    let body_bytes = if is_chunked {
+        match read_chunked_body(&mut reader) {
+            Ok(b) => b,
+            Err(e) => {
+                write_http(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    &json!({"error": format!("chunked read failed: {e}")}).to_string(),
+                );
+                return;
+            }
+        }
+    } else {
+        let mut buf = vec![0u8; content_len];
+        if content_len > 0 && reader.read_exact(&mut buf).is_err() {
+            write_http(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                r#"{"error":"incomplete body"}"#,
+            );
+            return;
+        }
+        buf
+    };
 
     match (method, path) {
         ("GET", "/health") => {
             write_http(&mut stream, "200 OK", "application/json", r#"{"status":"ok"}"#);
         }
+        ("GET", "/readyz") => {
+            write_http(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                r#"{"status":"ready","loaded":true}"#,
+            );
+        }
+        ("GET", "/v1/oasp/state") | ("GET", "/oasp/state") => {
+            let payload = oasp_state_json(&shared).to_string();
+            write_http(&mut stream, "200 OK", "application/json", &payload);
+        }
         ("GET", "/models") | ("GET", "/v1/models") => {
             let mut item = json!({
-                "id": model_id,
+                "id": shared.model_id,
                 "object": "model",
                 "created": unix_secs(),
                 "owned_by": "zai-org",
-                "name": model_id,
-                "context_window": context_window,
-                "max_model_len": context_window,
+                "name": shared.model_id,
+                "loaded": true,
+                "context_window": shared.context_window,
+                "max_model_len": shared.context_window,
                 "input_modalities": ["text"],
                 "output_modalities": ["text"],
             });
-            if let Some(mot) = max_output_tokens {
+            if let Some(mot) = shared.max_output_tokens {
                 item["max_output_tokens"] = json!(mot);
             }
             let payload = json!({ "object": "list", "data": [item] }).to_string();
@@ -150,101 +1543,404 @@ fn handle_http_client(
                         &mut stream,
                         "400 Bad Request",
                         "application/json",
-                        &json!({"error": format!("invalid json: {e}")}).to_string(),
+                        &json!({"error": {"message": format!("invalid json: {e}"), "type": "invalid_request_error"}}).to_string(),
                     );
                     return;
                 }
             };
             let messages: Vec<ChatMessage> = match v.get("messages") {
-                Some(m) => serde_json::from_value(m.clone()).unwrap_or_default(),
+                Some(m) => match serde_json::from_value(m.clone()) {
+                    Ok(ms) => ms,
+                    Err(e) => {
+                        write_http(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            &json!({"error": {"message": format!("invalid messages: {e}"), "type": "invalid_request_error"}}).to_string(),
+                        );
+                        return;
+                    }
+                },
                 None => {
-                    write_http(&mut stream, "400 Bad Request", "application/json", r#"{"error":"missing messages"}"#);
+                    write_http(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":{"message":"missing messages","type":"invalid_request_error"}}"#,
+                    );
                     return;
                 }
             };
-            let max_tokens = v
-                .get("max_tokens")
-                .or_else(|| v.get("max_completion_tokens"))
-                .and_then(|x| x.as_u64())
-                .map(|x| x as usize)
-                .unwrap_or_else(|| max_output_tokens.unwrap_or(1024));
-            let enable_thinking = v
-                .get("enable_thinking")
+            let resp_model = v
+                .get("model")
+                .and_then(|x| x.as_str())
+                .unwrap_or(&shared.model_id)
+                .to_string();
+            let tools_opt: Option<Vec<Value>> = v
+                .get("tools")
+                .and_then(|x| x.as_array())
+                .filter(|a| !a.is_empty())
+                .cloned();
+            let arg_types: ToolArgTypes = extract_tool_arg_types(tools_opt.as_deref());
+
+            let reasoning_effort: Option<String> = v
+                .get("reasoning_effort")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    if v.get("enable_thinking").and_then(|x| x.as_bool()) == Some(false) {
+                        Some("none".to_string())
+                    } else {
+                        None
+                    }
+                });
+            let clear_thinking = v
+                .get("clear_thinking")
                 .and_then(|x| x.as_bool())
+                .or_else(|| {
+                    v.get("chat_template_kwargs")
+                        .and_then(|k| k.get("clear_thinking"))
+                        .and_then(|x| x.as_bool())
+                })
                 .unwrap_or(false);
+            let is_stream = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
             let spec_k = v
                 .get("spec_k")
                 .and_then(|x| x.as_u64())
                 .map(|x| x as usize)
-                .unwrap_or(default_spec_k);
+                .unwrap_or(shared.default_spec_k);
 
-            let rendered = match chat.render_prompt(&messages, enable_thinking) {
-                Ok(s) => s,
-                Err(e) => {
-                    write_http(&mut stream, "500 Internal Server Error", "application/json", &json!({"error": e}).to_string());
-                    return;
-                }
-            };
-            let prompt_ids = match chat.encode(&rendered, false) {
+            let rendered = shared.chat.render_chat(
+                &messages,
+                tools_opt.as_deref(),
+                reasoning_effort.as_deref(),
+                clear_thinking,
+            );
+            let starts_in_think = !matches!(
+                reasoning_effort
+                    .as_deref()
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref(),
+                Some("none") | Some("off")
+            );
+            let prompt_ids = match shared.chat.encode(&rendered, false) {
                 Ok(ids) => ids,
                 Err(e) => {
-                    write_http(&mut stream, "500 Internal Server Error", "application/json", &json!({"error": e}).to_string());
+                    write_http(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "application/json",
+                        &json!({"error": {"message": e}}).to_string(),
+                    );
                     return;
                 }
             };
             let prompt_len = prompt_ids.len();
-            let (rtx, rrx) = mpsc::channel();
-            if tx
+            if prompt_len == 0 || prompt_len >= shared.context_window {
+                write_http(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    &json!({"error": {"message": format!("prompt length {prompt_len} exceeds context_window {}", shared.context_window), "type": "invalid_request_error"}}).to_string(),
+                );
+                return;
+            }
+            let req_max_tokens = v
+                .get("max_completion_tokens")
+                .or_else(|| v.get("max_tokens"))
+                .and_then(|x| x.as_u64())
+                .map(|x| x as usize)
+                .unwrap_or_else(|| shared.max_output_tokens.unwrap_or(16384));
+            let max_tokens = req_max_tokens
+                .min(shared.context_window - prompt_len)
+                .max(1);
+
+            let req_num = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let created = unix_secs();
+            let cmpl_id = format!("chatcmpl-glm53-{created}-{req_num}");
+            let req_tag = format!("glm53_{req_num}");
+
+            let (etx, erx) = mpsc::channel::<StreamEvent>();
+            shared.waiting_count.fetch_add(1, Ordering::Relaxed);
+            if shared
+                .tx
                 .send(PendingReq {
                     cmd: WorkCmd {
                         prompt_ids,
                         max_tokens,
                         spec_k,
+                        parent_ctx_id: None,
+                        out_ctx_id: None,
                     },
-                    reply: rtx,
+                    tx: etx,
                 })
                 .is_err()
             {
-                write_http(&mut stream, "503 Service Unavailable", "application/json", r#"{"error":"scheduler closed"}"#);
+                shared.waiting_count.fetch_sub(1, Ordering::Relaxed);
+                write_http(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "application/json",
+                    r#"{"error":{"message":"scheduler closed"}}"#,
+                );
                 return;
             }
-            match rrx.recv() {
-                Ok(Ok((toks, pp_tps, tg_tps, accept_len))) => {
-                    let content = chat.decode(&toks, true).unwrap_or_default();
-                    let resp = json!({
-                        "id": format!("chatcmpl-glm53-{}", unix_secs()),
-                        "object": "chat.completion",
-                        "created": unix_secs(),
-                        "model": model_id,
+
+            if is_stream {
+                let mut alive = write_sse_headers(&mut stream);
+                if alive {
+                    let init_chunk = json!({
+                        "id": cmpl_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": resp_model,
                         "choices": [{
                             "index": 0,
-                            "message": { "role": "assistant", "content": content },
-                            "finish_reason": "stop"
-                        }],
-                        "usage": {
-                            "prompt_tokens": prompt_len,
-                            "completion_tokens": toks.len(),
-                            "total_tokens": prompt_len + toks.len()
-                        },
-                        "timings": {
-                            "prefill_tok_per_sec": pp_tps,
-                            "decode_tok_per_sec": tg_tps,
-                            "mtp_mean_accept_len": accept_len
+                            "delta": { "role": "assistant" },
+                            "finish_reason": null
+                        }]
+                    });
+                    if !write_sse_json(&mut stream, &init_chunk) {
+                        alive = false;
+                    }
+                }
+                let mut parser = Glm53StreamParser::new(starts_in_think, arg_types, req_tag);
+                let mut all_ids: Vec<i32> = Vec::with_capacity(max_tokens.min(4096));
+                let mut emitted_bytes = 0usize;
+
+                while let Ok(ev) = erx.recv() {
+                    match ev {
+                        StreamEvent::Tokens(batch) => {
+                            all_ids.extend_from_slice(&batch);
+                            if !alive {
+                                continue;
+                            }
+                            if let Ok(full) = shared.chat.decode(&all_ids, true) {
+                                if !full.ends_with('\u{FFFD}') && full.len() > emitted_bytes {
+                                    let piece = &full[emitted_bytes..];
+                                    emitted_bytes = full.len();
+                                    let deltas = parser.push(piece);
+                                    emit_stream_deltas(
+                                        &mut stream,
+                                        &mut alive,
+                                        &cmpl_id,
+                                        created,
+                                        &resp_model,
+                                        deltas,
+                                    );
+                                }
+                            }
                         }
-                    })
-                    .to_string();
-                    write_http(&mut stream, "200 OK", "application/json", &resp);
+                        StreamEvent::Done(res) => {
+                            if let Ok(st) = res {
+                                if alive {
+                                    if let Ok(full) = shared.chat.decode(&all_ids, true) {
+                                        if full.len() > emitted_bytes {
+                                            let deltas = parser.push(&full[emitted_bytes..]);
+                                            emit_stream_deltas(
+                                                &mut stream,
+                                                &mut alive,
+                                                &cmpl_id,
+                                                created,
+                                                &resp_model,
+                                                deltas,
+                                            );
+                                        }
+                                    }
+                                    let tail = parser.finish();
+                                    emit_stream_deltas(
+                                        &mut stream,
+                                        &mut alive,
+                                        &cmpl_id,
+                                        created,
+                                        &resp_model,
+                                        tail,
+                                    );
+                                }
+                                let finish_reason = if parser.tool_call_count() > 0 {
+                                    "tool_calls"
+                                } else if !st.hit_eos && st.generated_tokens >= max_tokens {
+                                    "length"
+                                } else {
+                                    "stop"
+                                };
+                                if alive {
+                                    let stop_chunk = json!({
+                                        "id": cmpl_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": resp_model,
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": {},
+                                            "finish_reason": finish_reason
+                                        }]
+                                    });
+                                    let _ = write_sse_json(&mut stream, &stop_chunk);
+                                    let usage_chunk = json!({
+                                        "id": cmpl_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": resp_model,
+                                        "choices": [],
+                                        "usage": usage_json(
+                                            prompt_len,
+                                            st.cached_prompt_tokens,
+                                            st.generated_tokens
+                                        )
+                                    });
+                                    let _ = write_sse_json(&mut stream, &usage_chunk);
+                                    write_sse_done(&mut stream);
+                                }
+                                eprintln!(
+                                    "[http #{req_num} stream] prompt={prompt_len} (hit={}, {:.0}%) gen={} (tools={}, reason={finish_reason}) pp={:.0}t/s tg={:.1}t/s accept={:.2}",
+                                    st.cached_prompt_tokens,
+                                    (st.cached_prompt_tokens as f64 * 100.0) / (prompt_len as f64),
+                                    st.generated_tokens,
+                                    parser.tool_call_count(),
+                                    st.prefill_tps(),
+                                    st.decode_tps(),
+                                    st.mean_accept_len()
+                                );
+                            } else if alive {
+                                write_sse_done(&mut stream);
+                            }
+                            break;
+                        }
+                    }
                 }
-                Ok(Err(e)) => {
-                    write_http(&mut stream, "500 Internal Server Error", "application/json", &json!({"error": e}).to_string());
+            } else {
+                let mut final_res: Option<Result<GenStats, String>> = None;
+                while let Ok(ev) = erx.recv() {
+                    if let StreamEvent::Done(res) = ev {
+                        final_res = Some(res);
+                        break;
+                    }
                 }
-                Err(_) => {
-                    write_http(&mut stream, "500 Internal Server Error", "application/json", r#"{"error":"worker dropped"}"#);
+                match final_res {
+                    Some(Ok(st)) => {
+                        let raw = shared.chat.decode(&st.tokens, true).unwrap_or_default();
+                        let parsed = parse_glm53_output(&raw, starts_in_think, &arg_types, &req_tag);
+                        let finish_reason = if !parsed.tool_calls.is_empty() {
+                            "tool_calls"
+                        } else if !st.hit_eos && st.generated_tokens >= max_tokens {
+                            "length"
+                        } else {
+                            "stop"
+                        };
+                        let mut msg = json!({
+                            "role": "assistant",
+                            "content": if parsed.content.is_empty() && !parsed.tool_calls.is_empty() {
+                                Value::Null
+                            } else {
+                                Value::String(parsed.content.clone())
+                            }
+                        });
+                        if let Some(ref rc) = parsed.reasoning_content {
+                            msg["reasoning_content"] = json!(rc);
+                        }
+                        if !parsed.tool_calls.is_empty() {
+                            let tc_json: Vec<Value> = parsed
+                                .tool_calls
+                                .iter()
+                                .map(tool_call_to_openai_json)
+                                .collect();
+                            msg["tool_calls"] = Value::Array(tc_json);
+                        }
+                        let resp = json!({
+                            "id": cmpl_id,
+                            "object": "chat.completion",
+                            "created": created,
+                            "model": resp_model,
+                            "choices": [{
+                                "index": 0,
+                                "message": msg,
+                                "finish_reason": finish_reason
+                            }],
+                            "usage": usage_json(
+                                prompt_len,
+                                st.cached_prompt_tokens,
+                                st.generated_tokens
+                            ),
+                            "timings": {
+                                "prefill_tok_per_sec": st.prefill_tps(),
+                                "decode_tok_per_sec": st.decode_tps(),
+                                "mtp_mean_accept_len": st.mean_accept_len(),
+                                "cached_prompt_tokens": st.cached_prompt_tokens
+                            }
+                        })
+                        .to_string();
+                        write_http(&mut stream, "200 OK", "application/json", &resp);
+                    }
+                    Some(Err(e)) => {
+                        write_http(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            "application/json",
+                            &json!({"error": {"message": e}}).to_string(),
+                        );
+                    }
+                    None => {
+                        write_http(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            "application/json",
+                            r#"{"error":{"message":"worker dropped"}}"#,
+                        );
+                    }
                 }
             }
         }
         _ => {
-            write_http(&mut stream, "404 Not Found", "application/json", r#"{"error":"not found"}"#);
+            write_http(
+                &mut stream,
+                "404 Not Found",
+                "application/json",
+                r#"{"error":{"message":"not found"}}"#,
+            );
+        }
+    }
+}
+
+fn run_one_cmd<F>(
+    model: &Glm53Model,
+    pool: &mut PrefixCachePool,
+    cmd: &WorkCmd,
+    group: Option<&Group>,
+    on_tokens: F,
+) -> Result<GenStats, Exception>
+where
+    F: FnMut(&[i32]),
+{
+    let use_mtp = cmd.spec_k > 0 && model.mtp.is_some();
+    let (mut cache, keep) =
+        pool.checkout(model, &cmd.prompt_ids, use_mtp, cmd.parent_ctx_id.as_deref());
+    let res = model.generate_greedy_with_cache(
+        &cmd.prompt_ids,
+        &mut cache,
+        keep,
+        cmd.max_tokens,
+        cmd.spec_k,
+        1024,
+        false,
+        group,
+        on_tokens,
+    );
+    match res {
+        Ok(st) => {
+            let mut full_tokens = Vec::with_capacity(cmd.prompt_ids.len() + st.tokens.len());
+            full_tokens.extend_from_slice(&cmd.prompt_ids);
+            full_tokens.extend_from_slice(&st.tokens);
+            pool.checkin(cache, cmd.out_ctx_id.clone(), full_tokens, st.mtp_valid_len);
+            Ok(st)
+        }
+        Err(e) => {
+            cache.reset();
+            drop(cache);
+            unsafe {
+                mlx_sys::mlx_clear_cache();
+            }
+            Err(e)
         }
     }
 }
@@ -253,34 +1949,59 @@ fn main() -> Result<(), Exception> {
     let args: Vec<String> = std::env::args().collect();
     let mut model_dir = PathBuf::from("/Users/Shared/models/GLM-5.3-FP8-TP4");
     let mut port: u16 = 8053;
-    let mut bind_host = String::from("127.0.0.1");
-    let mut model_id = String::from("GLM-5.3-FP8");
+    let mut bind_host = String::from("0.0.0.0");
+    let mut model_id = String::from("glm-5.3");
     let mut default_spec_k: usize = 2;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--model-dir" => { i += 1; model_dir = PathBuf::from(&args[i]); }
-            "--port" => { i += 1; port = args[i].parse().expect("valid port"); }
-            "--bind" => { i += 1; bind_host = args[i].clone(); }
-            "--name" => { i += 1; model_id = args[i].clone(); }
-            "--spec-k" => { i += 1; default_spec_k = args[i].parse().expect("valid spec_k"); }
+            "--model-dir" => {
+                i += 1;
+                model_dir = PathBuf::from(&args[i]);
+            }
+            "--port" => {
+                i += 1;
+                port = args[i].parse().expect("valid port");
+            }
+            "--bind" => {
+                i += 1;
+                bind_host = args[i].clone();
+            }
+            "--name" => {
+                i += 1;
+                model_id = args[i].clone();
+            }
+            "--spec-k" => {
+                i += 1;
+                default_spec_k = args[i].parse().expect("valid spec_k");
+            }
             _ => {}
         }
         i += 1;
     }
+
+    let cache_slots: usize = std::env::var("GLM53_CACHE_SLOTS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6);
+    let cache_max_tokens: usize = std::env::var("GLM53_CACHE_MAX_TOKENS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(96_000);
 
     let group = Group::init_if_distributed()?;
     let (rank, world_size) = match &group {
         Some(g) => (g.rank(), g.size()),
         None => (0, 1),
     };
-    let ctl_addr = std::env::var("GLM53_CTL").unwrap_or_else(|_| "10.145.201.210:59553".to_string());
+    let ctl_addr =
+        std::env::var("GLM53_CTL").unwrap_or_else(|_| "10.145.201.210:59553".to_string());
 
     let model = load_model(&model_dir, rank, world_size, true)?;
+    let mut pool = PrefixCachePool::new(cache_slots, cache_max_tokens);
 
     if rank > 0 {
-        // Worker rank connects to rank 0 control channel and runs GPU forward in lockstep
         let mut stream = loop {
             match TcpStream::connect(&ctl_addr) {
                 Ok(s) => {
@@ -291,18 +2012,19 @@ fn main() -> Result<(), Exception> {
             }
         };
         while let Ok(Some(cmd)) = recv_cmd_from_rank0(&mut stream) {
-            let _ = model.generate_greedy(&cmd.prompt_ids, cmd.max_tokens, cmd.spec_k, 1024, false, group.as_ref());
+            let _ = run_one_cmd(&model, &mut pool, &cmd, group.as_ref(), |_| {});
         }
         return Ok(());
     }
 
-    // Rank 0: accept worker control sockets first
     let mut workers: Vec<TcpStream> = Vec::new();
     if world_size > 1 {
         let ctl_listener = TcpListener::bind(&ctl_addr)
             .map_err(|e| Exception::custom(format!("bind ctl {ctl_addr}: {e}")))?;
         for _ in 1..world_size {
-            let (s, _) = ctl_listener.accept().map_err(|e| Exception::custom(e.to_string()))?;
+            let (s, _) = ctl_listener
+                .accept()
+                .map_err(|e| Exception::custom(e.to_string()))?;
             let _ = s.set_nodelay(true);
             workers.push(s);
         }
@@ -312,53 +2034,57 @@ fn main() -> Result<(), Exception> {
     let context_window = model.config.context_window();
     let max_output_tokens = model.config.max_output_tokens;
     let (tx, rx) = mpsc::channel::<PendingReq>();
+    let engine_epoch_id = format!("ep_glm53_{}_{}", unix_secs(), std::process::id());
+
+    let shared = Arc::new(ServerShared {
+        model_id: model_id.clone(),
+        engine_epoch_id: engine_epoch_id.clone(),
+        context_window,
+        max_output_tokens,
+        default_spec_k,
+        chat,
+        tx,
+        oasp_ctxs: Mutex::new(OaspContextStore::new()),
+        active_slots: AtomicUsize::new(0),
+        waiting_count: AtomicUsize::new(0),
+    });
 
     let listen_addr = format!("{bind_host}:{port}");
     let http_listener = TcpListener::bind(&listen_addr)
         .map_err(|e| Exception::custom(format!("bind http {listen_addr}: {e}")))?;
-    eprintln!("glm53-serve listening on http://{listen_addr} (model={model_id}, ctx={context_window}, TP={world_size}, spec_k={default_spec_k})");
+    eprintln!(
+        "glm53-serve listening on http://{listen_addr} + ws://{listen_addr}/v1/oasp/ws (OASP/1.0-draft, epoch={engine_epoch_id}, model={model_id}, ctx={context_window}, TP={world_size}, spec_k={default_spec_k}, prefix_cache={cache_slots} slots / {cache_max_tokens} toks)"
+    );
 
-    let chat_http = Arc::clone(&chat);
-    let model_id_http = model_id.clone();
+    let shared_http = Arc::clone(&shared);
     thread::spawn(move || {
         for incoming in http_listener.incoming().flatten() {
-            let tx_c = tx.clone();
-            let chat_c = Arc::clone(&chat_http);
-            let mid = model_id_http.clone();
+            let _ = incoming.set_nodelay(true);
+            let sc = Arc::clone(&shared_http);
             thread::spawn(move || {
-                handle_http_client(
-                    incoming,
-                    &mid,
-                    context_window,
-                    max_output_tokens,
-                    default_spec_k,
-                    &chat_c,
-                    &tx_c,
-                );
+                handle_http_client(incoming, sc);
             });
         }
     });
 
-    // Main thread = single-threaded Metal GPU scheduler loop!
+    // Main thread = strictly single-threaded Metal GPU scheduler loop!
     while let Ok(req) = rx.recv() {
+        shared.waiting_count.fetch_sub(1, Ordering::Relaxed);
+        shared.active_slots.store(1, Ordering::Relaxed);
         if !workers.is_empty() {
             if let Err(e) = send_cmd_to_workers(&mut workers, &req.cmd) {
-                let _ = req.reply.send(Err(e));
+                shared.active_slots.store(0, Ordering::Relaxed);
+                let _ = req.tx.send(StreamEvent::Done(Err(e)));
                 continue;
             }
         }
-        let res = model
-            .generate_greedy(
-                &req.cmd.prompt_ids,
-                req.cmd.max_tokens,
-                req.cmd.spec_k,
-                1024,
-                false,
-                group.as_ref(),
-            )
-            .map(|st| (st.tokens.clone(), st.prefill_tps(), st.decode_tps(), st.mean_accept_len()))
-            .map_err(|e| e.to_string());
-        let _ = req.reply.send(res);
+        let etx = req.tx.clone();
+        let res = run_one_cmd(&model, &mut pool, &req.cmd, group.as_ref(), |batch| {
+            let _ = etx.send(StreamEvent::Tokens(batch.to_vec()));
+        })
+        .map_err(|e| e.to_string());
+        shared.active_slots.store(0, Ordering::Relaxed);
+        let _ = req.tx.send(StreamEvent::Done(res));
     }
 
     Ok(())

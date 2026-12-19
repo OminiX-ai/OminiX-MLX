@@ -153,13 +153,7 @@ fn main() -> Result<(), Exception> {
         }
         body.push_str(question);
         let rendered = chat
-            .render_prompt(
-                &[ChatMessage {
-                    role: "user".into(),
-                    content: body,
-                }],
-                false,
-            )
+            .render_prompt(&[ChatMessage::text("user", body)], false)
             .map_err(Exception::custom)?;
         chat.encode(&rendered, false).map_err(Exception::custom)?
     } else if let Some(n_tok) = prompt_tokens_override {
@@ -173,13 +167,7 @@ fn main() -> Result<(), Exception> {
         ids
     } else {
         let rendered = chat
-            .render_prompt(
-                &[ChatMessage {
-                    role: "user".into(),
-                    content: prompt_text.clone(),
-                }],
-                enable_thinking,
-            )
+            .render_prompt(&[ChatMessage::text("user", prompt_text.clone())], enable_thinking)
             .map_err(Exception::custom)?;
         chat.encode(&rendered, false).map_err(Exception::custom)?
     };
