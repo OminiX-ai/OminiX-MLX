@@ -9,12 +9,12 @@ use mlx_rs::{error::Exception, ops::indexing::IndexOp, Array, Dtype};
 use crate::cache::DsaCache;
 use crate::dist::{maybe_all_sum, Group};
 use crate::fastk::Launch;
-use crate::mxfp4::{fast_layer_norm, fast_sdpa, Mistral5Kernels};
+use crate::mxfp4::{fast_layer_norm, fast_sdpa, LinearWeight, Mistral5Kernels};
 
 pub struct DsaIndexer {
     pub q_input_norm_w: Array, // [D] BF16
     pub q_input_norm_b: Array, // [D] BF16
-    pub wq_b: Array,           // [1024, D] BF16 (8 * 128)
+    pub wq_b: LinearWeight,    // [1024, D] (8 * 128)
     pub k_norm_w: Array,       // [128] BF16
     pub k_norm_b: Array,       // [128] BF16
     pub n_heads: i32,          // 8
@@ -53,7 +53,9 @@ impl DsaIndexer {
             self.norm_eps,
         )?;
         let q = mlx_rs::ops::contiguous(
-            &mlx_rs::ops::matmul(&q_in, &self.wq_b.t())?
+            &self
+                .wq_b
+                .matmul(&q_in)?
                 .reshape(&[t, self.n_heads, self.head_dim])?,
         )?;
         let keys = mlx_rs::ops::contiguous(&cache.indexer_k_slice(n_keys)?)?;
@@ -85,9 +87,9 @@ impl DsaIndexer {
 
 pub struct DsaAttention {
     /// Fused `[wq_local, wk, wv]` (or `[wq_local, wk, wv, idx_wk, idx_weights]` when `indexer.is_some()`).
-    pub qkv_proj: Array,
-    /// `[D, local_q_heads * 256]` BF16
-    pub wo: Array,
+    pub qkv_proj: LinearWeight,
+    /// `[D, local_q_heads * 256]`
+    pub wo: LinearWeight,
     pub indexer: Option<DsaIndexer>,
     pub local_q_heads: i32, // 8
     pub head_dim: i32,      // 256
@@ -95,12 +97,14 @@ pub struct DsaAttention {
 }
 
 impl DsaAttention {
-    pub fn forward(
+    /// Per-slot stateful attention core on pre-projected `proj: [T, qkv_idx_dim]`,
+    /// returning `attn_out: [T, local_q_heads * head_dim]` BF16.
+    fn forward_core(
         &self,
         hidden_states: &Array,
+        proj: &Array,
         cache: &mut DsaCache,
         kernels: &Mistral5Kernels,
-        group: Option<&Group>,
     ) -> Result<Array, Exception> {
         let t = hidden_states.shape()[0];
         let q_dim = self.local_q_heads * self.head_dim;
@@ -108,8 +112,6 @@ impl DsaAttention {
         let qkv_end = q_dim + 2 * kv_dim;
         let p0 = cache.offset;
 
-        // 1. Single fused QKV (+ Indexer K & weights) projection (NoPE)
-        let proj = mlx_rs::ops::matmul(hidden_states, &self.qkv_proj.t())?;
         let q = proj
             .index((.., ..q_dim))
             .reshape(&[t, self.local_q_heads, self.head_dim])?;
@@ -119,7 +121,8 @@ impl DsaAttention {
         // 2. Indexer (updates indexer K cache and returns top-k indices if seq_len > 2048)
         let topk_opt = if let Some(idx) = &self.indexer {
             let k_idx_raw = proj.index((.., qkv_end..qkv_end + idx.head_dim));
-            let w_idx_raw = proj.index((.., qkv_end + idx.head_dim..qkv_end + idx.head_dim + idx.n_heads));
+            let w_idx_raw =
+                proj.index((.., qkv_end + idx.head_dim..qkv_end + idx.head_dim + idx.n_heads));
             idx.forward_with_kw(hidden_states, &k_idx_raw, &w_idx_raw, cache, kernels)?
         } else {
             None
@@ -130,7 +133,7 @@ impl DsaAttention {
         let n_keys = cache.offset;
 
         // 4. Attention
-        let attn_out = if let Some(topk_idx) = topk_opt {
+        if let Some(topk_idx) = topk_opt {
             // Sparse MQA over top-k selected keys!
             let topk_val = topk_idx.shape()[1];
             const Q_CHUNK: i32 = 64;
@@ -151,23 +154,24 @@ impl DsaAttention {
 
                 let p0_chunk = p0 + start;
                 let out_c = if p0_chunk >= topk_val {
-                    // Every query in this chunk has >= topk_val finite causal keys, so the causal
-                    // indexer guarantees all top-k indices satisfy k_pos <= q_pos -> use fused FlashAttention!
                     let q4 = q_c.reshape(&[chunk_t, self.local_q_heads, 1, self.head_dim])?;
                     let k4 = k_sel.reshape(&[chunk_t, 1, topk_val, self.head_dim])?;
                     let v4 = v_sel.reshape(&[chunk_t, 1, topk_val, self.head_dim])?;
                     fast_sdpa(&q4, &k4, &v4, self.scale, false)?
                         .reshape(&[chunk_t, self.local_q_heads, self.head_dim])?
                 } else {
-                    // Boundary chunk crossing topk: enforce exact causal mask on gathered indices
                     let q_pos = mlx_rs::ops::arange::<_, i32>(p0_chunk, p0_chunk + chunk_t, 1)?
                         .reshape(&[chunk_t, 1, 1])?;
-                    let k_pos = idx_c.as_dtype(Dtype::Int32)?.reshape(&[chunk_t, 1, topk_val])?;
+                    let k_pos = idx_c
+                        .as_dtype(Dtype::Int32)?
+                        .reshape(&[chunk_t, 1, topk_val])?;
                     let valid = k_pos.le(&q_pos)?;
 
                     let scores = mlx_rs::ops::matmul(
                         &q_c.as_dtype(Dtype::Float32)?,
-                        &k_sel.transpose_axes(&[0, 2, 1])?.as_dtype(Dtype::Float32)?,
+                        &k_sel
+                            .transpose_axes(&[0, 2, 1])?
+                            .as_dtype(Dtype::Float32)?,
                     )?
                     .multiply(Array::from_f32(self.scale))?;
                     let neg_inf = Array::from_f32(f32::NEG_INFINITY);
@@ -180,13 +184,12 @@ impl DsaAttention {
                 start = end;
             }
             if parts.len() == 1 {
-                parts.pop().unwrap().reshape(&[t, q_dim])?
+                parts.pop().unwrap().reshape(&[t, q_dim])
             } else {
                 let refs: Vec<&Array> = parts.iter().collect();
-                mlx_rs::ops::concatenate_axis(&refs, 0)?.reshape(&[t, q_dim])?
+                mlx_rs::ops::concatenate_axis(&refs, 0)?.reshape(&[t, q_dim])
             }
         } else {
-            // Exact full causal MQA via MLX Metal FlashAttention!
             let q4 = q
                 .transpose_axes(&[1, 0, 2])?
                 .reshape(&[1, self.local_q_heads, t, self.head_dim])?;
@@ -195,11 +198,49 @@ impl DsaAttention {
             let out4 = fast_sdpa(&q4, &k4, &v4, self.scale, t > 1)?; // [1, H, T, 256]
             out4.reshape(&[self.local_q_heads, t, self.head_dim])?
                 .transpose_axes(&[1, 0, 2])?
-                .reshape(&[t, q_dim])?
-        };
+                .reshape(&[t, q_dim])
+        }
+    }
 
-        // 5. Output projection + TP all-sum
-        let out = mlx_rs::ops::matmul(&attn_out, &self.wo.t())?;
+    pub fn forward(
+        &self,
+        hidden_states: &Array,
+        cache: &mut DsaCache,
+        kernels: &Mistral5Kernels,
+        group: Option<&Group>,
+    ) -> Result<Array, Exception> {
+        let proj = self.qkv_proj.matmul(hidden_states)?;
+        let attn_out = self.forward_core(hidden_states, &proj, cache, kernels)?;
+        let out = self.wo.matmul(&attn_out)?;
+        maybe_all_sum(group, out)
+    }
+
+    /// Continuous-batching forward for `B` concurrent slots packed along axis 0 (`x_packed: [sum(t_i), D]`).
+    /// Streams `qkv_proj` and `wo` weights ONCE for all `B` slots and shares ONE TP all-sum!
+    pub fn forward_batch(
+        &self,
+        x_packed: &Array,
+        caches: &mut [&mut DsaCache],
+        token_counts: &[i32],
+        kernels: &Mistral5Kernels,
+        group: Option<&Group>,
+    ) -> Result<Array, Exception> {
+        if caches.len() == 1 {
+            return self.forward(x_packed, caches[0], kernels, group);
+        }
+        let proj_all = self.qkv_proj.matmul(x_packed)?;
+        let mut outs = Vec::with_capacity(caches.len());
+        let mut off = 0i32;
+        for (i, c) in caches.iter_mut().enumerate() {
+            let ti = token_counts[i];
+            let h_sub = x_packed.index((off..off + ti, ..));
+            let p_sub = proj_all.index((off..off + ti, ..));
+            outs.push(self.forward_core(&h_sub, &p_sub, c, kernels)?);
+            off += ti;
+        }
+        let refs: Vec<&Array> = outs.iter().collect();
+        let attn_all = mlx_rs::ops::concatenate_axis(&refs, 0)?;
+        let out = self.wo.matmul(&attn_all)?;
         maybe_all_sum(group, out)
     }
 }

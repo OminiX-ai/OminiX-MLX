@@ -5,7 +5,7 @@ use std::time::Instant;
 use mlx_rs::{error::Exception, Array, Dtype};
 
 use mistral5_mlx::fastk::Launch;
-use mistral5_mlx::mxfp4::{gather_qmm_mxfp4, Mistral5Kernels};
+use mistral5_mlx::mxfp4::{gather_qmm_mxfp4, LinearWeight, Mistral5Kernels};
 
 fn main() -> Result<(), Exception> {
     let kernels = Mistral5Kernels::new()?;
@@ -163,39 +163,79 @@ fn main() -> Result<(), Exception> {
         }
     }
 
-    // 6. Pipelined multi-layer DRAM-resident BF16 linear: custom bf16_gemv_bf16 vs MLX Steel matmul!
+    // 6. Pipelined multi-layer DRAM-resident linear: BF16 vs MXFP8(g32) vs AffineQ8(g64) vs Q4(g64)!
     for (name, n, d, reps) in [
-        ("gdp_wqkv_gate_db [7720x5632] x40", 7720i32, 5632i32, 40usize),
+        ("gdp_wqkv_7720    [7720x5632] x40", 7720i32, 5632i32, 40usize),
+        ("gdp_wqkv_7744pad [7744x5632] x40", 7744i32, 5632i32, 40usize),
+        ("dsa_qkv_2696     [2696x5632] x12", 2696i32, 5632i32, 12usize),
+        ("dsa_qkv_2752pad  [2752x5632] x12", 2752i32, 5632i32, 12usize),
         ("moe_shared_w1    [1792x5632] x36", 1792i32, 5632i32, 36usize),
         ("moe_up_proj      [5632x1536] x36", 5632i32, 1536i32, 36usize),
         ("gdp_wo           [5632x640]  x40", 5632i32, 640i32, 40usize),
+        ("mtp_linear       [5632x11264] x3", 5632i32, 11264i32, 3usize),
     ] {
-        // Allocate 8 distinct weights (>256 MB total so every op streams from DRAM, not SLC!)
-        let mut ws = Vec::new();
-        let mut wts = Vec::new();
-        for k in 0..8 {
-            let w = Array::full::<f32>(&[n, d], Array::from_f32(0.001 * (k + 1) as f32))?.as_dtype(Dtype::Bfloat16)?;
+        // Allocate distinct weights so ops genuinely stream from DRAM rather than SLC
+        let n_uniq = if (n as usize) * (d as usize) * 2 >= 40_000_000 { 6usize } else { 12usize };
+        let mut w_bf16 = Vec::with_capacity(n_uniq);
+        let mut w_fp8 = Vec::with_capacity(n_uniq);
+        let mut w_aq8 = Vec::with_capacity(n_uniq);
+        let mut w_q4 = Vec::with_capacity(n_uniq);
+        for k in 0..n_uniq {
+            let w = Array::full::<f32>(&[n, d], Array::from_f32(0.001 * (k + 1) as f32))?
+                .as_dtype(Dtype::Bfloat16)?;
             w.eval()?;
-            wts.push(w.t());
-            ws.push(w);
+            w_fp8.push(LinearWeight::quantize_mxfp8(&w)?);
+            let (qw8, qs8, qb8) = mlx_rs::ops::quantize(&w, Some(64), Some(8), Some("affine"))?;
+            mlx_rs::transforms::eval([&qw8, &qs8, &qb8])?;
+            w_aq8.push((qw8, qs8, qb8));
+            w_q4.push(LinearWeight::quantize_affine_q4(&w)?);
+            w_bf16.push(LinearWeight::from_bf16(w));
         }
-        let mb = (n as f64) * (d as f64) * 2.0 * (reps as f64) / 1e6;
-        for t in [1i32, 4i32, 6i32] {
+        let mb_bf16 = (n as f64) * (d as f64) * 2.0 * (reps as f64) / 1e6;
+        for t in [1i32, 4i32, 8i32, 16i32] {
             let x = Array::ones::<f32>(&[t, d])?.as_dtype(Dtype::Bfloat16)?;
             x.eval()?;
-            let _ = mlx_rs::ops::matmul(&x, &wts[0])?.eval()?;
+            let _ = w_bf16[0].matmul(&x)?.eval()?;
+            let _ = w_fp8[0].matmul(&x)?.eval()?;
+            let _ = mlx_rs::ops::quantized_matmul(
+                &x, &w_aq8[0].0, &w_aq8[0].1, &w_aq8[0].2,
+                Some(true), Some(64), Some(8), Some("affine"),
+            )?.eval()?;
+            let _ = w_q4[0].matmul(&x)?.eval()?;
 
-            let t0 = Instant::now();
-            let mut ys = Vec::with_capacity(reps);
-            for r in 0..reps {
-                ys.push(mlx_rs::ops::matmul(&x, &wts[r % 8])?);
-            }
-            for y in &ys {
-                y.eval()?;
-            }
-            let ms_mlx = t0.elapsed().as_secs_f64() * 1e3;
+            let run_set = |ws: &[LinearWeight]| -> Result<f64, Exception> {
+                let t0 = Instant::now();
+                let mut ys = Vec::with_capacity(reps);
+                for r in 0..reps {
+                    ys.push(ws[r % n_uniq].matmul(&x)?);
+                }
+                mlx_rs::transforms::eval(ys.iter())?;
+                Ok(t0.elapsed().as_secs_f64() * 1e3)
+            };
+            let run_aq8 = || -> Result<f64, Exception> {
+                let t0 = Instant::now();
+                let mut ys = Vec::with_capacity(reps);
+                for r in 0..reps {
+                    let (qw, qs, qb) = &w_aq8[r % n_uniq];
+                    ys.push(mlx_rs::ops::quantized_matmul(
+                        &x, qw, qs, qb, Some(true), Some(64), Some(8), Some("affine"),
+                    )?);
+                }
+                mlx_rs::transforms::eval(ys.iter())?;
+                Ok(t0.elapsed().as_secs_f64() * 1e3)
+            };
 
-            println!("{name} T={t}: MLX={ms_mlx:5.2}ms ({:4.0} GB/s)", mb / ms_mlx);
+            let ms_bf16 = run_set(&w_bf16)?;
+            let ms_fp8 = run_set(&w_fp8)?;
+            let ms_aq8 = run_aq8()?;
+            let ms_q4 = run_set(&w_q4)?;
+            println!(
+                "{name} T={t:2}: BF16={ms_bf16:5.2}ms ({:4.0} GB/s) | MXFP8={ms_fp8:5.2}ms ({:.2}x) | AQ8={ms_aq8:5.2}ms ({:.2}x) | Q4={ms_q4:5.2}ms ({:.2}x)",
+                mb_bf16 / ms_bf16,
+                ms_bf16 / ms_fp8,
+                ms_bf16 / ms_aq8,
+                ms_bf16 / ms_q4
+            );
         }
     }
 

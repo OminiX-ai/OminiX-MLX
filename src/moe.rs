@@ -3,11 +3,11 @@
 use mlx_rs::{error::Exception, ops::indexing::IndexOp, Array, Dtype};
 
 use crate::dist::{maybe_all_sum, Group};
-use crate::mxfp4::{fast_rms_norm, gather_qmm_mxfp4, Mistral5Kernels};
+use crate::mxfp4::{fast_rms_norm, gather_qmm_mxfp4, LinearWeight, Mistral5Kernels};
 
 pub struct DenseFfn {
-    pub w1: Array, // [intermediate_local, D] BF16
-    pub w2: Array, // [D, intermediate_local] BF16
+    pub w1: LinearWeight, // [intermediate_local, D]
+    pub w2: LinearWeight, // [D, intermediate_local]
     pub clamp_scale: f32,
 }
 
@@ -18,9 +18,9 @@ impl DenseFfn {
         kernels: &Mistral5Kernels,
         group: Option<&Group>,
     ) -> Result<Array, Exception> {
-        let h = mlx_rs::ops::matmul(x, &self.w1.t())?;
+        let h = self.w1.matmul(x)?;
         let act = kernels.apply_clamped_relu2(&h, self.clamp_scale)?;
-        let out = mlx_rs::ops::matmul(&act, &self.w2.t())?;
+        let out = self.w2.matmul(&act)?;
         maybe_all_sum(group, out)
     }
 }
@@ -29,13 +29,13 @@ pub struct LatentMoe {
     /// Optional shortcut pre-norm & wide-residual read logit (present on main MoE blocks, None on MTP).
     pub shortcut_norm: Option<Array>,       // [D] BF16
     pub shortcut_read_logit: Option<Array>, // [3] BF16
-    pub gate: Array,                        // [512, D] BF16 (used via exact BF16->FP32 Metal kernel for T<=8, 2x less BW!)
+    pub gate: Array,                        // [512, D] BF16 (used via exact BF16->FP32 Metal kernel for T<=32!)
     pub router_biases: Array,               // [512] F32
-    pub down_proj: Array,                   // [1536, D] BF16 (replicated)
+    pub down_proj: LinearWeight,            // [1536, D] (replicated)
     pub latent_norm: Array,                 // [1536] BF16 (replicated)
-    pub up_proj: Array,                     // [D, 1536] BF16 (replicated)
-    pub shared_w1: Array,                   // [1792, D] BF16 (row-sharded)
-    pub shared_w2: Array,                   // [D, 1792] BF16 (col-sharded)
+    pub up_proj: LinearWeight,              // [D, 1536] (replicated)
+    pub shared_w1: LinearWeight,            // [1792, D] (row-sharded)
+    pub shared_w2: LinearWeight,            // [D, 1792] (col-sharded)
     /// Stacked TP=4 native MXFP4 routed experts:
     ///   w1: [512, 1792, 192] U32, w1_scales: [512, 1792, 48] U8
     ///   w2: [512, 1536, 224] U32, w2_scales: [512, 1536, 56] U8
@@ -64,7 +64,7 @@ impl LatentMoe {
     ) -> Result<(Array, Array), Exception> {
         let t = shortcut_input.shape()[0];
         let k = self.top_k;
-        let latent_dim = self.down_proj.shape()[0];
+        let latent_dim = self.down_proj.out_dim();
 
         // 1. Router in exact FP32 + fused single-kernel Top-10 selection (-324 kernels/step!)
         let router_logits = kernels.apply_lm_head_fp32(shortcut_input, &self.gate)?; // [T, 512] F32
@@ -96,7 +96,7 @@ impl LatentMoe {
         };
 
         // 2. Down-project to latent dim [T, 1536]
-        let routed_in = mlx_rs::ops::matmul(shortcut_input, &self.down_proj.t())?; // [T, 1536] BF16
+        let routed_in = self.down_proj.matmul(shortcut_input)?; // [T, 1536] BF16
 
         // 3. Routed MXFP4 experts (native Metal gather_qmm)
         let routed_latent_partial = if t >= 32 {
@@ -156,9 +156,9 @@ impl LatentMoe {
         };
 
         // 4. Shared expert local projection BEFORE all-reduce so routed + shared fuse into ONE RDMA barrier!
-        let sh_h = mlx_rs::ops::matmul(ffn_input, &self.shared_w1.t())?;
+        let sh_h = self.shared_w1.matmul(ffn_input)?;
         let sh_act = kernels.apply_clamped_relu2(&sh_h, self.clamp_scale)?;
-        let sh_partial = mlx_rs::ops::matmul(&sh_act, &self.shared_w2.t())?;
+        let sh_partial = self.shared_w2.matmul(&sh_act)?;
 
         // 5. Fused single TP all-reduce for BOTH routed_latent ([T, 1536]) and shared_out ([T, 5632])!
         // Cuts JACCL TB5 RDMA barriers by 37 per forward pass (128 -> 91)!
@@ -174,7 +174,7 @@ impl LatentMoe {
         };
 
         let routed_normed = fast_rms_norm(&routed_latent, &self.latent_norm, self.norm_eps)?;
-        let routed_out = mlx_rs::ops::matmul(&routed_normed, &self.up_proj.t())?; // [T, 5632] BF16
+        let routed_out = self.up_proj.matmul(&routed_normed)?; // [T, 5632] BF16
 
         Ok((routed_out, shared_out))
     }

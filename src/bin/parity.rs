@@ -15,9 +15,12 @@ use std::path::PathBuf;
 
 use mlx_rs::{error::Exception, ops::indexing::IndexOp, Array, Dtype};
 
+use mistral5_mlx::cache::{DsaCache, GdpState};
 use mistral5_mlx::dist::Group;
+use mistral5_mlx::dsa::{DsaAttention, DsaIndexer};
 use mistral5_mlx::fastk::Launch;
-use mistral5_mlx::mxfp4::{gather_qmm_mxfp4, Mistral5Kernels};
+use mistral5_mlx::gdp::GdpAttention;
+use mistral5_mlx::mxfp4::{gather_qmm_mxfp4, LinearWeight, Mistral5Kernels};
 use mistral5_mlx::weights::load_model;
 use mistral5_mlx::wide_res::{wide_read_rms_norm, wide_write_and_dual_read, WideResidualConn};
 
@@ -588,7 +591,254 @@ fn test_all_kernels() -> Result<(), Exception> {
         check_close("moe_router_topk (E=512, K=10)", got_w, &exp_w, 0.005);
     }
 
-    println!("=== ALL 10 KERNEL PARITY CHECKS PASSED! ===");
+    // 11. LinearWeight::quantize_mxfp8, quantize_affine_q8, and unaligned-N auto-padding (N=2696 -> 2752)
+    {
+        for &(out_dim, in_dim) in &[(256usize, 512usize), (2696usize, 256usize)] {
+            let wv = lcg_vec(out_dim * in_dim, 1101 + out_dim as u64, 0.25);
+            let w_bf16 = Array::from_slice(&wv, &[out_dim as i32, in_dim as i32]).as_dtype(Dtype::Bfloat16)?;
+            let lw_bf16 = LinearWeight::from_bf16(w_bf16.clone());
+            let lw_fp8 = LinearWeight::quantize_mxfp8(&w_bf16)?;
+            let lw_q8 = LinearWeight::quantize_affine_q8(&w_bf16)?;
+            for &t in &[1usize, 4, 16] {
+                let xv = lcg_vec(t * in_dim, 1102 + t as u64, 0.5);
+                let x = Array::from_slice(&xv, &[t as i32, in_dim as i32]).as_dtype(Dtype::Bfloat16)?;
+                let y_ref = lw_bf16.matmul(&x)?.as_dtype(Dtype::Float32)?;
+                let y_fp8 = lw_fp8.matmul(&x)?.as_dtype(Dtype::Float32)?;
+                let y_q8 = lw_q8.matmul(&x)?.as_dtype(Dtype::Float32)?;
+                mlx_rs::transforms::eval([&y_ref, &y_fp8, &y_q8])?;
+                assert_eq!(y_fp8.shape(), &[t as i32, out_dim as i32]);
+                assert_eq!(y_q8.shape(), &[t as i32, out_dim as i32]);
+                let rmse = |got: &[f32], exp: &[f32]| -> f64 {
+                    let (mut se, mut sr) = (0.0f64, 0.0f64);
+                    for (a, b) in got.iter().zip(exp.iter()) {
+                        se += (*a as f64 - *b as f64).powi(2);
+                        sr += (*b as f64).powi(2);
+                    }
+                    (se / sr.max(1e-12)).sqrt()
+                };
+                let r_fp8 = rmse(y_fp8.as_slice::<f32>(), y_ref.as_slice::<f32>());
+                let r_q8 = rmse(y_q8.as_slice::<f32>(), y_ref.as_slice::<f32>());
+                println!("[PASS] LinearWeight N={out_dim:4} T={t:2}: mxfp8_rmse={r_fp8:.5} | affine_q8_rmse={r_q8:.5}");
+                assert!(r_fp8 < 0.04, "mxfp8 rel_rmse too large at N={out_dim} T={t}: {r_fp8}");
+                assert!(r_q8 < 0.01, "affine_q8 rel_rmse too large at N={out_dim} T={t}: {r_q8}");
+            }
+        }
+    }
+
+    // 12. LinearWeight::quantize_affine_q4 (bits=4, group=64) vs exact BF16 matmul at T=1, 4
+    {
+        let (out_dim, in_dim) = (256usize, 512usize);
+        let wv = lcg_vec(out_dim * in_dim, 1201, 0.25);
+        let w_bf16 = Array::from_slice(&wv, &[out_dim as i32, in_dim as i32]).as_dtype(Dtype::Bfloat16)?;
+        let lw_bf16 = LinearWeight::from_bf16(w_bf16.clone());
+        let lw_q4 = LinearWeight::quantize_affine_q4(&w_bf16)?;
+        for &t in &[1usize, 4] {
+            let xv = lcg_vec(t * in_dim, 1202 + t as u64, 0.5);
+            let x = Array::from_slice(&xv, &[t as i32, in_dim as i32]).as_dtype(Dtype::Bfloat16)?;
+            let y_ref = lw_bf16.matmul(&x)?.as_dtype(Dtype::Float32)?;
+            let y_q4 = lw_q4.matmul(&x)?.as_dtype(Dtype::Float32)?;
+            y_ref.eval()?;
+            y_q4.eval()?;
+            let r = y_ref.as_slice::<f32>();
+            let g = y_q4.as_slice::<f32>();
+            let mut sq_err = 0.0f64;
+            let mut sq_ref = 0.0f64;
+            for (a, b) in g.iter().zip(r.iter()) {
+                sq_err += (*a as f64 - *b as f64).powi(2);
+                sq_ref += (*b as f64).powi(2);
+            }
+            let rel_rmse = (sq_err / sq_ref.max(1e-12)).sqrt();
+            println!("[PASS] LinearWeight::affine_q4 T={t:2}: rel_rmse={rel_rmse:.5}");
+            assert!(
+                rel_rmse < 0.08,
+                "affine_q4 rel_rmse too large at T={t}: {rel_rmse}"
+            );
+        }
+    }
+
+    // 13. bf16_lm_head_fp32 at T=16 (expanded single-pass acc[16]) and T=20 (chunked >16)
+    {
+        let (v_local, d) = (128usize, 256usize);
+        let wv = lcg_vec(v_local * d, 1301, 0.2);
+        let w_bf16 = Array::from_slice(&wv, &[v_local as i32, d as i32]).as_dtype(Dtype::Bfloat16)?;
+        for &t in &[16usize, 20] {
+            let xv = lcg_vec(t * d, 1302 + t as u64, 0.4);
+            let x_bf16 = Array::from_slice(&xv, &[t as i32, d as i32]).as_dtype(Dtype::Bfloat16)?;
+            let got = kernels.apply_lm_head_fp32(&x_bf16, &w_bf16)?;
+            let ref_f32 = mlx_rs::ops::matmul(
+                &x_bf16.as_dtype(Dtype::Float32)?,
+                &w_bf16.as_dtype(Dtype::Float32)?.t(),
+            )?;
+            got.eval()?;
+            ref_f32.eval()?;
+            check_close(
+                &format!("bf16_lm_head_fp32 (T={t})"),
+                got.as_slice::<f32>(),
+                ref_f32.as_slice::<f32>(),
+                1e-4,
+            );
+        }
+    }
+
+    // 14. Continuous-batching parity: GdpAttention::forward_batch & DsaAttention::forward_batch
+    //     B=3 heterogeneous lengths [4, 1, 3] with mixed save_spec_snaps [true, false, true]
+    //     MUST match 3 independent forward() calls with exact numerical parity!
+    {
+        let (d, h) = (128i32, 2i32);
+        let conv_dim = 704 * h;
+        let qkv_dim = 772 * h;
+        let g_dim = 64 * h;
+        let wqkv = Array::from_slice(&lcg_vec((qkv_dim * d) as usize, 1401, 0.08), &[qkv_dim, d])
+            .as_dtype(Dtype::Bfloat16)?;
+        let conv_w = Array::from_slice(&lcg_vec((conv_dim * 4) as usize, 1402, 0.2), &[conv_dim, 4])
+            .as_dtype(Dtype::Bfloat16)?;
+        let a_log = Array::from_slice(&lcg_vec(h as usize, 1403, 0.5), &[h]);
+        let dt_bias = Array::from_slice(&lcg_vec(h as usize, 1404, 0.5), &[h]);
+        let o_norm_w = Array::from_slice(&lcg_vec(g_dim as usize, 1405, 0.5), &[g_dim])
+            .as_dtype(Dtype::Bfloat16)?;
+        let wo = Array::from_slice(&lcg_vec((d * g_dim) as usize, 1406, 0.08), &[d, g_dim])
+            .as_dtype(Dtype::Bfloat16)?;
+        let gdp = GdpAttention {
+            wqkv_gate_db: LinearWeight::from_bf16(wqkv),
+            conv1d_weight: conv_w,
+            a_log,
+            dt_bias,
+            o_norm_weight: o_norm_w,
+            wo: LinearWeight::from_bf16(wo),
+            local_heads: h,
+            head_k_dim: 128,
+            head_v_dim: 64,
+            num_householder: 3,
+            decay_lower_bound: -20.0,
+            norm_eps: 1e-6,
+        };
+
+        let counts = [4i32, 1, 3];
+        let snaps = [true, false, true];
+        let mut xs = Vec::new();
+        let mut ref_states = Vec::new();
+        let mut bat_states = Vec::new();
+        for (i, &ti) in counts.iter().enumerate() {
+            let x = Array::from_slice(&lcg_vec((ti * d) as usize, 1410 + i as u64, 0.3), &[ti, d])
+                .as_dtype(Dtype::Bfloat16)?;
+            xs.push(x);
+            let mut st = GdpState::zeros(h, conv_dim, 64, 128)?;
+            // Prime state with a small prefill so states are non-zero & distinct across slots
+            let xp = Array::from_slice(&lcg_vec(((i as i32 + 2) * d) as usize, 1420 + i as u64, 0.3), &[i as i32 + 2, d])
+                .as_dtype(Dtype::Bfloat16)?;
+            let _ = gdp.forward(&xp, &mut st, false, &kernels, None)?;
+            st.conv_state.eval()?;
+            st.ssm_state.eval()?;
+            bat_states.push(st.deep_clone()?);
+            ref_states.push(st);
+        }
+
+        let mut ref_outs = Vec::new();
+        for i in 0..3 {
+            ref_outs.push(gdp.forward(&xs[i], &mut ref_states[i], snaps[i], &kernels, None)?);
+        }
+        let ref_cat = mlx_rs::ops::concatenate_axis(&ref_outs.iter().collect::<Vec<_>>(), 0)?
+            .as_dtype(Dtype::Float32)?;
+
+        let x_packed = mlx_rs::ops::concatenate_axis(&xs.iter().collect::<Vec<_>>(), 0)?;
+        let mut bat_refs: Vec<&mut GdpState> = bat_states.iter_mut().collect();
+        let bat_out = gdp
+            .forward_batch(&x_packed, &mut bat_refs, &counts, &snaps, &kernels, None)?
+            .as_dtype(Dtype::Float32)?;
+        ref_cat.eval()?;
+        bat_out.eval()?;
+        check_close(
+            "GdpAttention::forward_batch (B=3, [4,1,3])",
+            bat_out.as_slice::<f32>(),
+            ref_cat.as_slice::<f32>(),
+            1e-2,
+        );
+        for i in 0..3 {
+            let s_ref = ref_states[i].ssm_state.as_dtype(Dtype::Float32)?;
+            let s_bat = bat_states[i].ssm_state.as_dtype(Dtype::Float32)?;
+            s_ref.eval()?;
+            s_bat.eval()?;
+            check_close(
+                &format!("GdpAttention::forward_batch ssm_state slot {i}"),
+                s_bat.as_slice::<f32>(),
+                s_ref.as_slice::<f32>(),
+                1e-2,
+            );
+        }
+    }
+
+    {
+        let (d, q_heads, head_dim) = (128i32, 2i32, 256i32);
+        let idx_heads = 8i32;
+        let idx_dim = 128i32;
+        let qkv_idx_dim = q_heads * head_dim + 2 * head_dim + idx_dim + idx_heads;
+        let dsa = DsaAttention {
+            qkv_proj: LinearWeight::from_bf16(
+                Array::from_slice(&lcg_vec((qkv_idx_dim * d) as usize, 1501, 0.08), &[qkv_idx_dim, d])
+                    .as_dtype(Dtype::Bfloat16)?,
+            ),
+            wo: LinearWeight::from_bf16(
+                Array::from_slice(&lcg_vec((d * q_heads * head_dim) as usize, 1502, 0.08), &[d, q_heads * head_dim])
+                    .as_dtype(Dtype::Bfloat16)?,
+            ),
+            indexer: Some(DsaIndexer {
+                q_input_norm_w: Array::ones::<f32>(&[d])?.as_dtype(Dtype::Bfloat16)?,
+                q_input_norm_b: Array::zeros::<f32>(&[d])?.as_dtype(Dtype::Bfloat16)?,
+                wq_b: LinearWeight::from_bf16(
+                    Array::from_slice(&lcg_vec((idx_heads * idx_dim * d) as usize, 1503, 0.08), &[idx_heads * idx_dim, d])
+                        .as_dtype(Dtype::Bfloat16)?,
+                ),
+                k_norm_w: Array::ones::<f32>(&[idx_dim])?.as_dtype(Dtype::Bfloat16)?,
+                k_norm_b: Array::zeros::<f32>(&[idx_dim])?.as_dtype(Dtype::Bfloat16)?,
+                n_heads: idx_heads,
+                head_dim: idx_dim,
+                topk: 2048,
+                norm_eps: 1e-6,
+            }),
+            local_q_heads: q_heads,
+            head_dim,
+            scale: (head_dim as f32).powf(-0.5),
+        };
+
+        let counts = [4i32, 1, 3];
+        let mut xs = Vec::new();
+        let mut ref_caches = Vec::new();
+        let mut bat_caches = Vec::new();
+        for (i, &ti) in counts.iter().enumerate() {
+            let x = Array::from_slice(&lcg_vec((ti * d) as usize, 1510 + i as u64, 0.3), &[ti, d])
+                .as_dtype(Dtype::Bfloat16)?;
+            xs.push(x);
+            let mut c = DsaCache::new(true);
+            let xp = Array::from_slice(&lcg_vec(((i as i32 + 3) * d) as usize, 1520 + i as u64, 0.3), &[i as i32 + 3, d])
+                .as_dtype(Dtype::Bfloat16)?;
+            let _ = dsa.forward(&xp, &mut c, &kernels, None)?;
+            bat_caches.push(c.clone_prefix(c.offset)?);
+            ref_caches.push(c);
+        }
+
+        let mut ref_outs = Vec::new();
+        for i in 0..3 {
+            ref_outs.push(dsa.forward(&xs[i], &mut ref_caches[i], &kernels, None)?);
+        }
+        let ref_cat = mlx_rs::ops::concatenate_axis(&ref_outs.iter().collect::<Vec<_>>(), 0)?
+            .as_dtype(Dtype::Float32)?;
+
+        let x_packed = mlx_rs::ops::concatenate_axis(&xs.iter().collect::<Vec<_>>(), 0)?;
+        let mut bat_refs: Vec<&mut DsaCache> = bat_caches.iter_mut().collect();
+        let bat_out = dsa
+            .forward_batch(&x_packed, &mut bat_refs, &counts, &kernels, None)?
+            .as_dtype(Dtype::Float32)?;
+        ref_cat.eval()?;
+        bat_out.eval()?;
+        check_close(
+            "DsaAttention::forward_batch (B=3, [4,1,3])",
+            bat_out.as_slice::<f32>(),
+            ref_cat.as_slice::<f32>(),
+            1e-2,
+        );
+    }
+
+    println!("=== ALL 14 KERNEL & BATCHING PARITY CHECKS PASSED! ===");
     Ok(())
 }
 

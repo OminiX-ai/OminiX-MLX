@@ -88,7 +88,8 @@ if (T == 1u) {
         logits[3u * V + v] = a3; logits[4u * V + v] = a4; logits[5u * V + v] = a5;
     }
 } else {
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[16] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (uint d = lane * 4u; d < D; d += 128u) {
         float4 wv = float4(float(w[w_base + d]), float(w[w_base + d + 1u]), float(w[w_base + d + 2u]), float(w[w_base + d + 3u]));
         for (uint t = 0u; t < T; ++t) {

@@ -11,8 +11,25 @@ use crate::dsa::{DsaAttention, DsaIndexer};
 use crate::gdp::GdpAttention;
 use crate::model::{DecoderBlock, FfnLayer, Mistral5Model, MixerLayer, MtpLayer};
 use crate::moe::{DenseFfn, LatentMoe};
-use crate::mxfp4::Mistral5Kernels;
+use crate::mxfp4::{DenseQuantMode, LinearWeight, Mistral5Kernels};
 use crate::wide_res::{WideResidualConn, WideResidualReadout};
+
+#[derive(Clone, Copy)]
+enum WeightQuant {
+    Bf16,
+    Mxfp8,
+    AffineQ8,
+    AffineQ4,
+}
+
+fn wrap_linear(arr: Array, q: WeightQuant) -> Result<LinearWeight, Exception> {
+    match q {
+        WeightQuant::Bf16 => Ok(LinearWeight::from_bf16(arr)),
+        WeightQuant::Mxfp8 => LinearWeight::quantize_mxfp8(&arr),
+        WeightQuant::AffineQ8 => LinearWeight::quantize_affine_q8(&arr),
+        WeightQuant::AffineQ4 => LinearWeight::quantize_affine_q4(&arr),
+    }
+}
 
 fn load_st_map(path: &Path) -> Result<HashMap<String, Array>, Exception> {
     Array::load_safetensors(path).map_err(|e| {
@@ -31,6 +48,7 @@ fn load_dsa(
     cfg: &Mistral5Config,
     world_size: i32,
     has_indexer: bool,
+    q: WeightQuant,
 ) -> Result<DsaAttention, Exception> {
     let mut qkv_proj = take(map, &format!("{prefix}.qkv_proj.weight"))?;
     let wo = take(map, &format!("{prefix}.wo.weight"))?;
@@ -40,7 +58,7 @@ fn load_dsa(
         Some(DsaIndexer {
             q_input_norm_w: take(map, &format!("{prefix}.indexer.q_input_norm.weight"))?,
             q_input_norm_b: take(map, &format!("{prefix}.indexer.q_input_norm.bias"))?,
-            wq_b: take(map, &format!("{prefix}.indexer.wq_b.weight"))?,
+            wq_b: wrap_linear(take(map, &format!("{prefix}.indexer.wq_b.weight"))?, q)?,
             k_norm_w: take(map, &format!("{prefix}.indexer.k_norm.weight"))?,
             k_norm_b: take(map, &format!("{prefix}.indexer.k_norm.bias"))?,
             n_heads: cfg.params.dsa.n_heads,
@@ -53,8 +71,8 @@ fn load_dsa(
     };
     let head_dim = cfg.params.head_dim;
     Ok(DsaAttention {
-        qkv_proj,
-        wo,
+        qkv_proj: wrap_linear(qkv_proj, q)?,
+        wo: wrap_linear(wo, q)?,
         indexer,
         local_q_heads: cfg.params.n_heads / world_size,
         head_dim,
@@ -67,6 +85,7 @@ fn load_moe(
     prefix: &str,
     has_shortcut: bool,
     cfg: &Mistral5Config,
+    q: WeightQuant,
 ) -> Result<LatentMoe, Exception> {
     let (shortcut_norm, shortcut_read_logit) = if has_shortcut {
         (
@@ -82,11 +101,11 @@ fn load_moe(
         shortcut_read_logit,
         gate,
         router_biases: take(map, &format!("{prefix}.router_biases"))?,
-        down_proj: take(map, &format!("{prefix}.down_proj.weight"))?,
+        down_proj: wrap_linear(take(map, &format!("{prefix}.down_proj.weight"))?, q)?,
         latent_norm: take(map, &format!("{prefix}.latent_norm.weight"))?,
-        up_proj: take(map, &format!("{prefix}.up_proj.weight"))?,
-        shared_w1: take(map, &format!("{prefix}.shared.w1.weight"))?,
-        shared_w2: take(map, &format!("{prefix}.shared.w2.weight"))?,
+        up_proj: wrap_linear(take(map, &format!("{prefix}.up_proj.weight"))?, q)?,
+        shared_w1: wrap_linear(take(map, &format!("{prefix}.shared.w1.weight"))?, q)?,
+        shared_w2: wrap_linear(take(map, &format!("{prefix}.shared.w2.weight"))?, q)?,
         experts_w1: take(map, &format!("{prefix}.experts.w1.weight"))?,
         experts_w1_scales: take(map, &format!("{prefix}.experts.w1.scales"))?,
         experts_w2: take(map, &format!("{prefix}.experts.w2.weight"))?,
@@ -111,6 +130,29 @@ pub fn load_model(
     let cfg = Mistral5Config::from_file(&rank_dir.join("params.json"))
         .map_err(|e| Exception::custom(e))?;
     let kernels = Mistral5Kernels::new()?;
+    let dense_mode = DenseQuantMode::from_env();
+    let mlp_q = match dense_mode {
+        DenseQuantMode::Off => WeightQuant::Bf16,
+        DenseQuantMode::Mxfp8Mlp | DenseQuantMode::Mxfp8All => WeightQuant::Mxfp8,
+        DenseQuantMode::AffineQ8Mlp | DenseQuantMode::AffineQ8All => WeightQuant::AffineQ8,
+    };
+    let mixer_q = match dense_mode {
+        DenseQuantMode::Mxfp8All => WeightQuant::Mxfp8,
+        DenseQuantMode::AffineQ8All => WeightQuant::AffineQ8,
+        DenseQuantMode::Off | DenseQuantMode::Mxfp8Mlp | DenseQuantMode::AffineQ8Mlp => {
+            WeightQuant::Bf16
+        }
+    };
+    // Draft-only Q4 affine quantization of `mtp.safetensors` projections (100% mathematically lossless
+    // because target verify ALWAYS runs the main trunk + exact BF16->FP32 `lm_head`!).
+    let use_q4_mtp = std::env::var("MISTRAL5_DRAFT_Q4_MTP")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    let mtp_q = if use_q4_mtp {
+        WeightQuant::AffineQ4
+    } else {
+        WeightQuant::Bf16
+    };
 
     // 1. Global tensors
     let mut gmap = load_st_map(&rank_dir.join("global.safetensors"))?;
@@ -143,12 +185,14 @@ pub fn load_model(
                 let w_decay_beta = take(&mut bmap, "gdp.w_decay_beta.weight")?;
                 let wqkv_gate_db = mlx_rs::ops::concatenate_axis(&[&wqkv_gate, &w_decay_beta], 0)?;
                 MixerLayer::Gdp(GdpAttention {
-                    wqkv_gate_db,
+                    wqkv_gate_db: wrap_linear(wqkv_gate_db, mixer_q)?,
                     conv1d_weight: take(&mut bmap, "gdp.conv1d.weight")?,
                     a_log: take(&mut bmap, "gdp.a_log")?,
                     dt_bias: take(&mut bmap, "gdp.dt_bias")?,
                     o_norm_weight: take(&mut bmap, "gdp.o_norm.weight")?,
-                    wo: take(&mut bmap, "gdp.wo.weight")?,
+                    // Keep `gdp.wo` ([5632, 640], only 7.2 MB/layer) in exact BF16: faster than quantized
+                    // at T=4..16 on M5 Ultra AND preserves exact BF16 output precision!
+                    wo: LinearWeight::from_bf16(take(&mut bmap, "gdp.wo.weight")?),
                     local_heads: local_gdp_heads,
                     head_k_dim: cfg.params.gdp.qk_head_dim,
                     head_v_dim: cfg.params.gdp.v_head_dim,
@@ -163,6 +207,7 @@ pub fn load_model(
                 &cfg,
                 world_size,
                 spec.has_indexer,
+                mixer_q,
             )?),
         };
 
@@ -176,8 +221,8 @@ pub fn load_model(
                     retention_logit: take(&mut bmap, "ffn_conn.retention_logit")?,
                 };
                 let dense = DenseFfn {
-                    w1: take(&mut bmap, "ffn.w1.weight")?,
-                    w2: take(&mut bmap, "ffn.w2.weight")?,
+                    w1: wrap_linear(take(&mut bmap, "ffn.w1.weight")?, mlp_q)?,
+                    w2: wrap_linear(take(&mut bmap, "ffn.w2.weight")?, mlp_q)?,
                     clamp_scale: cfg.params.squared_relu_tanh_clamp_scale,
                 };
                 (Some(fn_w), Some(fc), FfnLayer::Dense(dense))
@@ -189,7 +234,7 @@ pub fn load_model(
                     write_logit: take(&mut bmap, "ffn_conn.write_logit")?,
                     retention_logit: take(&mut bmap, "ffn_conn.retention_logit")?,
                 };
-                let moe = load_moe(&mut bmap, "moe", true, &cfg)?;
+                let moe = load_moe(&mut bmap, "moe", true, &cfg, mlp_q)?;
                 (Some(fn_w), Some(fc), FfnLayer::Moe(moe))
             }
         };
@@ -209,12 +254,12 @@ pub fn load_model(
     let mtp = if load_mtp && rank_dir.join("mtp.safetensors").exists() {
         let mut mmap = load_st_map(&rank_dir.join("mtp.safetensors"))?;
         let depth = cfg.params.mtp.as_ref().map_or(3, |m| m.depth as usize);
-        let dsa = load_dsa(&mut mmap, "mtp.dsa", &cfg, world_size, true)?;
-        let moe = load_moe(&mut mmap, "mtp.moe", false, &cfg)?;
+        let dsa = load_dsa(&mut mmap, "mtp.dsa", &cfg, world_size, true, mtp_q)?;
+        let moe = load_moe(&mut mmap, "mtp.moe", false, &cfg, mtp_q)?;
         Some(MtpLayer {
             norm_e: take(&mut mmap, "mtp.norm_e.weight")?,
             norm_h: take(&mut mmap, "mtp.norm_h.weight")?,
-            linear: take(&mut mmap, "mtp.linear.weight")?,
+            linear: wrap_linear(take(&mut mmap, "mtp.linear.weight")?, mtp_q)?,
             norm: take(&mut mmap, "mtp.norm.weight")?,
             attn_norm: take(&mut mmap, "mtp.attn_norm.weight")?,
             ffn_norm: take(&mut mmap, "mtp.ffn_norm.weight")?,
@@ -242,12 +287,21 @@ pub fn load_model(
         None
     };
 
+    // Clear temporary BF16 quantization staging buffers immediately
+    if dense_mode != DenseQuantMode::Off || (mtp.is_some() && use_q4_mtp) {
+        unsafe {
+            mlx_sys::mlx_clear_cache();
+        }
+    }
+
     if rank == 0 {
         eprintln!(
-            "[mistral5] rank {rank}/{world_size} loaded {} blocks (mtp={}, draft_q4_head={}) from {} in {:.2}s",
+            "[mistral5] rank {rank}/{world_size} loaded {} blocks (mtp={}, draft_q4_mtp={}, draft_q4_head={}, dense_mxfp8={}) from {} in {:.2}s",
             blocks.len(),
             mtp.is_some(),
+            mtp.is_some() && use_q4_mtp,
             lm_head_draft_q4.is_some(),
+            dense_mode.as_str(),
             rank_dir.display(),
             t0.elapsed().as_secs_f64()
         );

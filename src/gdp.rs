@@ -10,17 +10,17 @@ use mlx_rs::{error::Exception, ops::indexing::IndexOp, Array, Dtype};
 use crate::cache::GdpState;
 use crate::dist::{maybe_all_sum, Group};
 use crate::fastk::Launch;
-use crate::mxfp4::Mistral5Kernels;
+use crate::mxfp4::{LinearWeight, Mistral5Kernels};
 
 pub struct GdpAttention {
-    /// Super-fused `[wq, wk, wv, wo_gate, w_decay, w_beta]` -> `[772 * local_heads, D]` BF16
-    pub wqkv_gate_db: Array,
+    /// Super-fused `[wq, wk, wv, wo_gate, w_decay, w_beta]` -> `[772 * local_heads, D]`
+    pub wqkv_gate_db: LinearWeight,
     /// Fused `[q_conv1d, k_conv1d, v_conv1d]` -> `[704 * local_heads, 4]` BF16
     pub conv1d_weight: Array,
     pub a_log: Array,         // [local_heads] F32
     pub dt_bias: Array,       // [local_heads] F32
     pub o_norm_weight: Array, // [local_heads * 64] BF16
-    pub wo: Array,            // [D, local_heads * 64] BF16
+    pub wo: LinearWeight,     // [D, local_heads * 64]
     pub local_heads: i32,
     pub head_k_dim: i32,      // 128
     pub head_v_dim: i32,      // 64
@@ -30,25 +30,19 @@ pub struct GdpAttention {
 }
 
 impl GdpAttention {
-    /// Forward GDP linear attention on `x: [T, D]` BF16.
-    /// If `save_spec_snaps == true` (MTP verify mode for `T <= 4`), records pre-step conv buffer
-    /// and per-token recurrent snapshots `[T, H, 64, 128]` into `state` so rollback to any
-    /// `n_accept in 1..=T` is exact and O(1)!
-    pub fn forward(
+    /// Stateful core (`conv1d + gdp_step_packed + gated_rms_norm`) on a single slot's pre-projected
+    /// `qkv_gate_db: [T, 772 * H]` BF16, returning `flat: [T, 64 * H]` BF16.
+    fn forward_core(
         &self,
-        x: &Array,
+        qkv_gate_db: &Array,
         state: &mut GdpState,
         save_spec_snaps: bool,
         kernels: &Mistral5Kernels,
-        group: Option<&Group>,
     ) -> Result<Array, Exception> {
-        let t = x.shape()[0];
+        let t = qkv_gate_db.shape()[0];
         let h = self.local_heads;
         let conv_dim = 704 * h; // 128*H + 384*H + 192*H = 7040
         let g_dim = 64 * h; // 640
-
-        // 1. Single super-fused QKV + Gate + Decay + Beta projection ([T, 772*H] BF16)
-        let qkv_gate_db = mlx_rs::ops::matmul(x, &self.wqkv_gate_db.t())?;
 
         // Save pre-step conv inputs for exact MTP rollback when verifying speculative window
         if save_spec_snaps {
@@ -64,7 +58,7 @@ impl GdpAttention {
         // 2. Zero-copy fused causal depthwise conv1d (K=4) + SiLU + conv_state update
         let conv_grid = ((conv_dim + 255) / 256) * 256;
         let mut conv_outs = kernels.causal_conv1d_silu.apply(
-            &[&state.conv_state, &qkv_gate_db, &self.conv1d_weight],
+            &[&state.conv_state, qkv_gate_db, &self.conv1d_weight],
             &Launch {
                 outputs: &[
                     (&[t, conv_dim], Dtype::Bfloat16),
@@ -99,7 +93,7 @@ impl GdpAttention {
         let mut gdp_outs = kernels.gdp_step_packed.apply(
             &[
                 &conv_qkv,
-                &qkv_gate_db,
+                qkv_gate_db,
                 &self.a_log,
                 &self.dt_bias,
                 &state.ssm_state,
@@ -137,7 +131,7 @@ impl GdpAttention {
             &eps_owned
         };
         let normed = kernels.gated_rms_norm.apply(
-            &[&core_out, &qkv_gate_db, &self.o_norm_weight, eps_buf],
+            &[&core_out, qkv_gate_db, &self.o_norm_weight, eps_buf],
             &Launch {
                 outputs: &[(&[t, h, self.head_v_dim], Dtype::Bfloat16)],
                 grid: [32 * h, t, 1],
@@ -147,10 +141,52 @@ impl GdpAttention {
                 bools: &[("GATE_PACKED", true)],
             },
         )?;
-        let flat = normed[0].reshape(&[t, g_dim])?;
+        normed[0].reshape(&[t, g_dim])
+    }
 
+    /// Forward GDP linear attention on `x: [T, D]` BF16.
+    pub fn forward(
+        &self,
+        x: &Array,
+        state: &mut GdpState,
+        save_spec_snaps: bool,
+        kernels: &Mistral5Kernels,
+        group: Option<&Group>,
+    ) -> Result<Array, Exception> {
+        // 1. Single super-fused QKV + Gate + Decay + Beta projection ([T, 772*H] BF16)
+        let qkv_gate_db = self.wqkv_gate_db.matmul(x)?;
+        let flat = self.forward_core(&qkv_gate_db, state, save_spec_snaps, kernels)?;
         // 5. Output projection + TP all-sum
-        let out = mlx_rs::ops::matmul(&flat, &self.wo.t())?;
+        let out = self.wo.matmul(&flat)?;
+        maybe_all_sum(group, out)
+    }
+
+    /// Continuous-batching forward for `B` concurrent slots packed along axis 0 (`x_packed: [sum(t_i), D]`).
+    /// Streams `wqkv_gate_db` and `wo` weights ONCE for all `B` slots and shares ONE TP all-sum!
+    pub fn forward_batch(
+        &self,
+        x_packed: &Array,
+        states: &mut [&mut GdpState],
+        token_counts: &[i32],
+        save_spec_snaps: &[bool],
+        kernels: &Mistral5Kernels,
+        group: Option<&Group>,
+    ) -> Result<Array, Exception> {
+        if states.len() == 1 {
+            return self.forward(x_packed, states[0], save_spec_snaps[0], kernels, group);
+        }
+        let qkv_all = self.wqkv_gate_db.matmul(x_packed)?;
+        let mut flats = Vec::with_capacity(states.len());
+        let mut off = 0i32;
+        for (i, st) in states.iter_mut().enumerate() {
+            let ti = token_counts[i];
+            let sub = mlx_rs::ops::contiguous(&qkv_all.index((off..off + ti, ..)))?;
+            flats.push(self.forward_core(&sub, st, save_spec_snaps[i], kernels)?);
+            off += ti;
+        }
+        let refs: Vec<&Array> = flats.iter().collect();
+        let flat_all = mlx_rs::ops::concatenate_axis(&refs, 0)?;
+        let out = self.wo.matmul(&flat_all)?;
         maybe_all_sum(group, out)
     }
 }

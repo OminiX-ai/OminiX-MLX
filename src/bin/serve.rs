@@ -21,7 +21,9 @@ use serde_json::{json, Value};
 
 use mistral5_mlx::cache::ModelCache;
 use mistral5_mlx::dist::Group;
-use mistral5_mlx::model::{DecodeSession, GenStats, Mistral5Model, SamplingParams};
+use mistral5_mlx::model::{
+    step_continuous_batch, DecodeSession, GenStats, Mistral5Model, SamplingParams,
+};
 use mistral5_mlx::oasp_ws::{
     read_ws_message, write_ws_close, write_ws_pong, write_ws_text, ws_accept_key, WsFrame,
 };
@@ -66,6 +68,10 @@ enum CtrlMsg {
     },
     Step {
         slot_id: u64,
+        quantum_steps: usize,
+    },
+    StepBatch {
+        slot_ids: Vec<u64>,
         quantum_steps: usize,
     },
     Cancel {
@@ -2457,7 +2463,7 @@ fn exec_ctrl_msg(
     group: Option<&Group>,
     rank0_tx: Option<mpsc::Sender<StreamEvent>>,
     rank0_cancel: Option<Arc<AtomicBool>>,
-) -> Option<u64> {
+) -> Vec<u64> {
     match msg {
         CtrlMsg::Start {
             slot_id,
@@ -2491,7 +2497,7 @@ fn exec_ctrl_msg(
                     if let Some(tx) = rank0_tx {
                         let _ = tx.send(StreamEvent::Done(Err(e.to_string())));
                     }
-                    return None;
+                    return Vec::new();
                 }
             };
             let custom_embeds = match build_multimodal_embeds(model, vision, &prompt_ids, &images) {
@@ -2500,7 +2506,7 @@ fn exec_ctrl_msg(
                     if let Some(tx) = rank0_tx {
                         let _ = tx.send(StreamEvent::Done(Err(e.to_string())));
                     }
-                    return None;
+                    return Vec::new();
                 }
             };
             let sampling = SamplingParams {
@@ -2531,7 +2537,7 @@ fn exec_ctrl_msg(
                     unsafe {
                         mlx_sys::mlx_clear_cache();
                     }
-                    return None;
+                    return Vec::new();
                 }
             };
             match sess.step_prefill_chunk(model, group) {
@@ -2567,7 +2573,7 @@ fn exec_ctrl_msg(
                             if let Some(tx) = rank0_tx {
                                 let _ = tx.send(StreamEvent::Done(Ok(stats)));
                             }
-                            None
+                            Vec::new()
                         } else {
                             active.insert(
                                 slot_id,
@@ -2580,7 +2586,7 @@ fn exec_ctrl_msg(
                                     cancelled: rank0_cancel,
                                 },
                             );
-                            Some(slot_id)
+                            vec![slot_id]
                         }
                     } else {
                         if let Some(ref tx) = rank0_tx {
@@ -2600,7 +2606,7 @@ fn exec_ctrl_msg(
                                 cancelled: rank0_cancel,
                             },
                         );
-                        Some(slot_id)
+                        vec![slot_id]
                     }
                 }
                 Err(e) => {
@@ -2613,7 +2619,7 @@ fn exec_ctrl_msg(
                     unsafe {
                         mlx_sys::mlx_clear_cache();
                     }
-                    None
+                    Vec::new()
                 }
             }
         }
@@ -2622,7 +2628,7 @@ fn exec_ctrl_msg(
             quantum_steps,
         } => {
             let Some(mut slot) = active.remove(&slot_id) else {
-                return None;
+                return Vec::new();
             };
             if !slot.session.prefill_done {
                 match slot.session.step_prefill_chunk(model, group) {
@@ -2659,10 +2665,10 @@ fn exec_ctrl_msg(
                                 if let Some(tx) = slot.tx {
                                     let _ = tx.send(StreamEvent::Done(Ok(stats)));
                                 }
-                                None
+                                Vec::new()
                             } else {
                                 active.insert(slot_id, slot);
-                                Some(slot_id)
+                                vec![slot_id]
                             }
                         } else {
                             if let Some(ref tx) = slot.tx {
@@ -2672,7 +2678,7 @@ fn exec_ctrl_msg(
                                 });
                             }
                             active.insert(slot_id, slot);
-                            Some(slot_id)
+                            vec![slot_id]
                         }
                     }
                     Err(e) => {
@@ -2685,7 +2691,7 @@ fn exec_ctrl_msg(
                         if let Some(tx) = slot.tx {
                             let _ = tx.send(StreamEvent::Done(Err(e.to_string())));
                         }
-                        None
+                        Vec::new()
                     }
                 }
             } else {
@@ -2722,10 +2728,10 @@ fn exec_ctrl_msg(
                             if let Some(tx) = slot.tx {
                                 let _ = tx.send(StreamEvent::Done(Ok(stats)));
                             }
-                            None
+                            Vec::new()
                         } else {
                             active.insert(slot_id, slot);
-                            Some(slot_id)
+                            vec![slot_id]
                         }
                     }
                     Err(e) => {
@@ -2738,8 +2744,85 @@ fn exec_ctrl_msg(
                         if let Some(tx) = slot.tx {
                             let _ = tx.send(StreamEvent::Done(Err(e.to_string())));
                         }
-                        None
+                        Vec::new()
                     }
+                }
+            }
+        }
+        CtrlMsg::StepBatch {
+            slot_ids,
+            quantum_steps,
+        } => {
+            let mut batch_slots: Vec<(u64, ActiveSlot)> = Vec::with_capacity(slot_ids.len());
+            for sid in slot_ids {
+                if let Some(slot) = active.remove(&sid) {
+                    batch_slots.push((sid, slot));
+                }
+            }
+            if batch_slots.is_empty() {
+                return Vec::new();
+            }
+            let res = {
+                let mut sess_refs: Vec<&mut DecodeSession> =
+                    batch_slots.iter_mut().map(|(_, s)| &mut s.session).collect();
+                step_continuous_batch(model, &mut sess_refs, quantum_steps, group)
+            };
+            match res {
+                Ok(emitted_all) => {
+                    let mut still_active = Vec::with_capacity(batch_slots.len());
+                    for ((sid, slot), tokens) in batch_slots.into_iter().zip(emitted_all) {
+                        if !tokens.is_empty() {
+                            if let Some(ref tx) = slot.tx {
+                                let _ = tx.send(StreamEvent::Tokens(tokens));
+                            }
+                        }
+                        if slot.session.finished {
+                            let (stats, mut ret_cache) = slot.session.into_stats_and_cache();
+                            if !slot.has_images {
+                                let mut full = Vec::with_capacity(
+                                    slot.prompt_ids.len() + stats.tokens.len(),
+                                );
+                                full.extend_from_slice(&slot.prompt_ids);
+                                full.extend_from_slice(&stats.tokens);
+                                let act_after = active_token_sum(active);
+                                pool.checkin(
+                                    ret_cache,
+                                    slot.out_ctx_id,
+                                    full,
+                                    stats.mtp_valid_len,
+                                    act_after,
+                                );
+                            } else {
+                                ret_cache.reset();
+                                drop(ret_cache);
+                                unsafe {
+                                    mlx_sys::mlx_clear_cache();
+                                }
+                            }
+                            if let Some(tx) = slot.tx {
+                                let _ = tx.send(StreamEvent::Done(Ok(stats)));
+                            }
+                        } else {
+                            active.insert(sid, slot);
+                            still_active.push(sid);
+                        }
+                    }
+                    still_active
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    for (_, slot) in batch_slots {
+                        let (_, mut ret_cache) = slot.session.into_stats_and_cache();
+                        ret_cache.reset();
+                        drop(ret_cache);
+                        if let Some(tx) = slot.tx {
+                            let _ = tx.send(StreamEvent::Done(Err(msg.clone())));
+                        }
+                    }
+                    unsafe {
+                        mlx_sys::mlx_clear_cache();
+                    }
+                    Vec::new()
                 }
             }
         }
@@ -2755,7 +2838,7 @@ fn exec_ctrl_msg(
                     let _ = tx.send(StreamEvent::Cancelled);
                 }
             }
-            None
+            Vec::new()
         }
     }
 }
@@ -2807,11 +2890,11 @@ fn main() -> Result<(), Exception> {
     let max_active_slots: usize = std::env::var("MISTRAL5_MAX_ACTIVE_SLOTS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(4);
+        .unwrap_or(8);
     let quantum_steps: usize = std::env::var("MISTRAL5_QUANTUM_STEPS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(24);
+        .unwrap_or(4);
     let prefill_chunk: usize = std::env::var("MISTRAL5_PREFILL_CHUNK")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -2988,7 +3071,7 @@ fn main() -> Result<(), Exception> {
                     continue;
                 }
             }
-            if let Some(active_id) = exec_ctrl_msg(
+            let still = exec_ctrl_msg(
                 ctrl,
                 &model,
                 vision.as_ref(),
@@ -2998,24 +3081,27 @@ fn main() -> Result<(), Exception> {
                 group.as_ref(),
                 Some(req.tx),
                 Some(req.cancelled),
-            ) {
+            );
+            for active_id in still {
                 rr_queue.push_back(active_id);
             }
             shared.active_slots.store(rr_queue.len(), Ordering::Relaxed);
         }
 
-        if let Some(slot_id) = rr_queue.pop_front() {
+        // First cancel any disconnected/aborted slots immediately
+        let mut live_ids: VecDeque<u64> = VecDeque::with_capacity(rr_queue.len());
+        while let Some(sid) = rr_queue.pop_front() {
             let is_cancelled = active
-                .get(&slot_id)
+                .get(&sid)
                 .and_then(|s| s.cancelled.as_ref())
                 .map(|f| f.load(Ordering::Relaxed))
                 .unwrap_or(false);
             if is_cancelled {
-                let ctrl = CtrlMsg::Cancel { slot_id };
+                let ctrl = CtrlMsg::Cancel { slot_id: sid };
                 if !workers.is_empty() {
                     let _ = send_ctrl_to_workers(&mut workers, &ctrl);
                 }
-                exec_ctrl_msg(
+                let _ = exec_ctrl_msg(
                     ctrl,
                     &model,
                     vision.as_ref(),
@@ -3027,13 +3113,26 @@ fn main() -> Result<(), Exception> {
                     None,
                 );
             } else {
+                live_ids.push_back(sid);
+            }
+        }
+        rr_queue = live_ids;
+        shared.active_slots.store(rr_queue.len(), Ordering::Relaxed);
+
+        if let Some(front_id) = rr_queue.pop_front() {
+            let front_is_prefill = active
+                .get(&front_id)
+                .map(|s| !s.session.prefill_done)
+                .unwrap_or(false);
+            if front_is_prefill {
+                // Step ONE prefill chunk (~0.9s) and rotate behind decoding slots
                 let ctrl = CtrlMsg::Step {
-                    slot_id,
+                    slot_id: front_id,
                     quantum_steps,
                 };
                 if !workers.is_empty() {
                     if let Err(e) = send_ctrl_to_workers(&mut workers, &ctrl) {
-                        if let Some(slot) = active.remove(&slot_id) {
+                        if let Some(slot) = active.remove(&front_id) {
                             if let Some(tx) = slot.tx {
                                 let _ = tx.send(StreamEvent::Done(Err(e)));
                             }
@@ -3042,7 +3141,7 @@ fn main() -> Result<(), Exception> {
                         continue;
                     }
                 }
-                if let Some(still_active) = exec_ctrl_msg(
+                for sid in exec_ctrl_msg(
                     ctrl,
                     &model,
                     vision.as_ref(),
@@ -3053,7 +3152,62 @@ fn main() -> Result<(), Exception> {
                     None,
                     None,
                 ) {
-                    rr_queue.push_back(still_active);
+                    rr_queue.push_back(sid);
+                }
+            } else {
+                // True Continuous Batching: gather ALL ready decoding slots (up to max_active_slots)
+                // into ONE shared 52-block forward pass while leaving prefilling slots in `rr_queue`!
+                let mut decode_batch: Vec<u64> = vec![front_id];
+                let mut remaining_q: VecDeque<u64> = VecDeque::with_capacity(rr_queue.len());
+                while let Some(sid) = rr_queue.pop_front() {
+                    let is_decoding = active
+                        .get(&sid)
+                        .map(|s| s.session.prefill_done)
+                        .unwrap_or(false);
+                    if is_decoding && decode_batch.len() < max_active_slots {
+                        decode_batch.push(sid);
+                    } else {
+                        remaining_q.push_back(sid);
+                    }
+                }
+                rr_queue = remaining_q;
+
+                let ctrl = if decode_batch.len() == 1 {
+                    CtrlMsg::Step {
+                        slot_id: decode_batch[0],
+                        quantum_steps,
+                    }
+                } else {
+                    CtrlMsg::StepBatch {
+                        slot_ids: decode_batch.clone(),
+                        quantum_steps,
+                    }
+                };
+                if !workers.is_empty() {
+                    if let Err(e) = send_ctrl_to_workers(&mut workers, &ctrl) {
+                        for sid in decode_batch {
+                            if let Some(slot) = active.remove(&sid) {
+                                if let Some(tx) = slot.tx {
+                                    let _ = tx.send(StreamEvent::Done(Err(e.clone())));
+                                }
+                            }
+                        }
+                        shared.active_slots.store(rr_queue.len(), Ordering::Relaxed);
+                        continue;
+                    }
+                }
+                for sid in exec_ctrl_msg(
+                    ctrl,
+                    &model,
+                    vision.as_ref(),
+                    &eos_ids,
+                    &mut pool,
+                    &mut active,
+                    group.as_ref(),
+                    None,
+                    None,
+                ) {
+                    rr_queue.push_back(sid);
                 }
             }
             shared.active_slots.store(rr_queue.len(), Ordering::Relaxed);
