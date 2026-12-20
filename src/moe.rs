@@ -1,6 +1,18 @@
 //! Mistral 5 Clamped Squared-ReLU Dense FFN & Latent Shortcut MXFP4 MoE (`512` experts, `top_k=10`).
 
+use std::sync::OnceLock;
+
 use mlx_rs::{error::Exception, ops::indexing::IndexOp, Array, Dtype};
+
+fn moe_sort_min_t() -> i32 {
+    static MIN_T: OnceLock<i32> = OnceLock::new();
+    *MIN_T.get_or_init(|| {
+        std::env::var("MISTRAL5_MOE_SORT_MIN_T")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8)
+    })
+}
 
 use crate::dist::{maybe_all_sum, Group};
 use crate::mxfp4::{fast_rms_norm, gather_qmm_mxfp4, LinearWeight, Mistral5Kernels};
@@ -99,8 +111,8 @@ impl LatentMoe {
         let routed_in = self.down_proj.matmul(shortcut_input)?; // [T, 1536] BF16
 
         // 3. Routed MXFP4 experts (native Metal gather_qmm)
-        let routed_latent_partial = if t >= 32 {
-            // Prefill optimization: sort (T * k) assignments by expert ID so gather_qmm uses sorted GEMM!
+        let routed_latent_partial = if t >= moe_sort_min_t() {
+            // Sort (T * k) assignments by expert ID so gather_qmm coalesces duplicate expert reads across the batch!
             let total = t * k;
             let flat_ids = topk_ids.reshape(&[total])?;
             let order = mlx_rs::ops::argsort(&flat_ids)?; // [total] U32

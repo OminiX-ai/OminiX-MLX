@@ -608,22 +608,19 @@ impl Mistral5Model {
         self.kernels.apply_lm_head_fp32(h, &self.lm_head)
     }
 
-    /// Exact distributed greedy argmax across vocab-sharded logits (`[T, V_local]` -> `Vec<i32>` of len `T`).
-    fn greedy_from_local_logits(&self, logits: &Array, group: Option<&Group>) -> Result<Vec<i32>, Exception> {
-        let t = logits.shape()[0];
-        let v_local = logits.shape()[1];
-        let local_idx = mlx_rs::ops::indexing::argmax_axis(logits, -1, false)?; // [T] U32
-        let local_val = logits
-            .take_along_axis(&local_idx.reshape(&[t, 1])?, -1)?
-            .reshape(&[t])?
-            .as_dtype(Dtype::Float32)?; // [T] F32
-
+    /// Exact distributed greedy argmax staying 100% on GPU (`[T]` F32 val, `[T]` U32 idx -> `[T]` I32 GPU Array).
+    /// Zero CPU-GPU sync so Depth-k MTP drafting + 52-block verify chain in ONE Metal command queue!
+    fn greedy_from_local_val_idx_gpu(
+        &self,
+        local_val: &Array,
+        local_idx: &Array,
+        v_local: i32,
+        group: Option<&Group>,
+    ) -> Result<Array, Exception> {
+        let t = local_val.shape()[0];
         if self.world_size <= 1 || group.is_none() {
-            let idx_i32 = local_idx.as_dtype(Dtype::Int32)?;
-            idx_i32.eval()?;
-            return Ok(idx_i32.as_slice::<i32>().to_vec());
+            return local_idx.as_dtype(Dtype::Int32);
         }
-
         let g = group.unwrap();
         // Pack [local_val (F32), local_idx (exact F32 since v_local=65536 << 2^24)] into ONE single all_gather!
         let pair = mlx_rs::ops::concatenate_axis(
@@ -634,36 +631,36 @@ impl Mistral5Model {
             -1,
         )?; // [1, 2*T] F32
         let gathered = g.all_gather(&pair)?; // [W, 2*T] F32
-        gathered.eval()?;
-        let data = gathered.as_slice::<f32>();
-        let w = self.world_size as usize;
-        let tu = t as usize;
-        let mut out = Vec::with_capacity(tu);
-        for ti in 0..tu {
-            let mut best_r = 0usize;
-            let mut best_v = f32::NEG_INFINITY;
-            for r in 0..w {
-                let v = data[r * (2 * tu) + ti];
-                if v > best_v {
-                    best_v = v;
-                    best_r = r;
-                }
-            }
-            let local = data[best_r * (2 * tu) + tu + ti] as i32;
-            out.push((best_r as i32) * v_local + local);
-        }
-        Ok(out)
+        let vals = gathered.index((.., ..t)); // [W, T] F32
+        let idxs = gathered.index((.., t..)); // [W, T] F32
+        let best_rank = mlx_rs::ops::indexing::argmax_axis(&vals, 0, false)?; // [T] U32
+        let best_local = idxs
+            .take_along_axis(&best_rank.reshape(&[1, t])?, 0)?
+            .reshape(&[t])?
+            .as_dtype(Dtype::Int32)?; // [T] I32
+        best_rank
+            .as_dtype(Dtype::Int32)?
+            .multiply(Array::from_int(v_local))?
+            .add(&best_local)
+    }
+
+    /// Exact distributed greedy argmax on GPU using fused `bf16_lm_head_argmax` (`[T, D] -> [T]` I32).
+    pub fn greedy_tokens_gpu(&self, h: &Array, group: Option<&Group>) -> Result<Array, Exception> {
+        let (local_val, local_idx) = self.kernels.apply_lm_head_local_argmax(h, &self.lm_head)?;
+        self.greedy_from_local_val_idx_gpu(&local_val, &local_idx, self.lm_head.shape()[0], group)
     }
 
     /// Exact distributed greedy argmax across vocab-sharded FP32 logits (`[T, V_local]` -> `Vec<i32>`).
     pub fn greedy_tokens(&self, h: &Array, group: Option<&Group>) -> Result<Vec<i32>, Exception> {
-        let logits = self.lm_head_local_fp32(h)?; // [T, V_local] F32
-        self.greedy_from_local_logits(&logits, group)
+        let arr = self.greedy_tokens_gpu(h, group)?;
+        arr.eval()?;
+        Ok(arr.as_slice::<i32>().to_vec())
     }
 
-    /// Ultra-fast draft-only greedy proposal (uses Q4 shadow `lm_head` when available -> 4x faster MTP drafting,
-    /// while target verification ALWAYS uses exact BF16->FP32 `lm_head` so output is 100% lossless!).
-    pub fn greedy_draft_tokens(&self, h: &Array, group: Option<&Group>) -> Result<Vec<i32>, Exception> {
+    /// Ultra-fast draft-only greedy proposal staying 100% on GPU (`[T, D] -> [T]` I32, zero `.eval()`!).
+    /// Uses Q4 shadow `lm_head` when available -> 4x faster MTP drafting, while target verification
+    /// ALWAYS uses exact BF16->FP32 `lm_head` so output is 100% lossless!
+    pub fn greedy_draft_tokens_gpu(&self, h: &Array, group: Option<&Group>) -> Result<Array, Exception> {
         if let Some((qw, qs, qb)) = &self.lm_head_draft_q4 {
             let logits = mlx_rs::ops::quantized_matmul(
                 h,
@@ -675,9 +672,26 @@ impl Mistral5Model {
                 Some(4),
                 Some("affine"),
             )?;
-            return self.greedy_from_local_logits(&logits, group);
+            let t = logits.shape()[0];
+            let local_idx = mlx_rs::ops::indexing::argmax_axis(&logits, -1, false)?;
+            let local_val = logits
+                .take_along_axis(&local_idx.reshape(&[t, 1])?, -1)?
+                .reshape(&[t])?
+                .as_dtype(Dtype::Float32)?;
+            return self.greedy_from_local_val_idx_gpu(
+                &local_val,
+                &local_idx,
+                self.lm_head.shape()[0],
+                group,
+            );
         }
-        self.greedy_tokens(h, group)
+        self.greedy_tokens_gpu(h, group)
+    }
+
+    pub fn greedy_draft_tokens(&self, h: &Array, group: Option<&Group>) -> Result<Vec<i32>, Exception> {
+        let arr = self.greedy_draft_tokens_gpu(h, group)?;
+        arr.eval()?;
+        Ok(arr.as_slice::<i32>().to_vec())
     }
 
     /// Gather full FP32 logits `[T, V_total]` for temperature/min_p/top_p sampling or parity checks.
@@ -1379,17 +1393,26 @@ pub fn step_continuous_batch(
             }
         }
 
-        // Batched Q4 MTP drafting across all slots needing MTP proposals
+        // Zero-sync GPU-resident batched Q4 MTP drafting: chains all `max_mtp_k` draft steps +
+        // 52-block target verify into ONE pipelined Metal graph with ZERO intermediate `.eval()` stalls!
         let max_mtp_k = mtp_k_need.iter().copied().max().unwrap_or(0);
+        let mut mtp_draft_arrs: Vec<Vec<Array>> = (0..b).map(|_| Vec::new()).collect();
         if max_mtp_k > 0 {
             let mtp = model.mtp.as_ref().unwrap();
-            let mut d_toks: Vec<i32> = sessions.iter().map(|s| s.last_tok).collect();
+            let mut d_tok_arrs: Vec<Array> = sessions
+                .iter()
+                .map(|s| Array::from_slice(&[s.last_tok], &[1]))
+                .collect();
             let mut d_hs: Vec<Array> = prev_last_h.clone();
 
             for step in 0..max_mtp_k {
                 let active_idxs: Vec<usize> = (0..b).filter(|&i| step < mtp_k_need[i]).collect();
-                let step_toks: Vec<i32> = active_idxs.iter().map(|&i| d_toks[i]).collect();
-                let inp_arr = Array::from_slice(&step_toks, &[step_toks.len() as i32]);
+                let tok_refs: Vec<&Array> = active_idxs.iter().map(|&i| &d_tok_arrs[i]).collect();
+                let inp_arr = if tok_refs.len() == 1 {
+                    tok_refs[0].clone()
+                } else {
+                    mlx_rs::ops::concatenate_axis(&tok_refs, 0)?
+                };
                 let h_refs: Vec<&Array> = active_idxs.iter().map(|&i| &d_hs[i]).collect();
                 let h_packed = if h_refs.len() == 1 {
                     h_refs[0].clone()
@@ -1416,12 +1439,16 @@ pub fn step_continuous_batch(
                     )?
                 };
 
-                let proposed = model.greedy_draft_tokens(&next_h_packed, group)?;
+                let proposed_arr = model.greedy_draft_tokens_gpu(&next_h_packed, group)?; // [n_act] I32 on GPU!
                 let dim = model.config.params.dim;
                 for (pos_in_batch, &slot_idx) in active_idxs.iter().enumerate() {
-                    let tok = proposed[pos_in_batch];
-                    drafts[slot_idx].push(tok);
-                    d_toks[slot_idx] = tok;
+                    let tok_1 = if active_idxs.len() == 1 {
+                        proposed_arr.clone()
+                    } else {
+                        proposed_arr.index(pos_in_batch as i32..pos_in_batch as i32 + 1)
+                    };
+                    mtp_draft_arrs[slot_idx].push(tok_1.clone());
+                    d_tok_arrs[slot_idx] = tok_1;
                     d_hs[slot_idx] = if active_idxs.len() == 1 {
                         next_h_packed.clone()
                     } else {
@@ -1437,37 +1464,53 @@ pub fn step_continuous_batch(
             }
         }
 
-        // Pack all B slots' verify windows `[last_tok, d_0..d_{k-1}]` into ONE 52-block pass!
-        let mut verify_seqs: Vec<Vec<i32>> = Vec::with_capacity(b);
-        let mut verify_packed: Vec<i32> = Vec::new();
+        // Pack all B slots' verify windows `[last_tok, d_0..d_{k-1}]` PURELY ON GPU into ONE 52-block pass!
+        let mut v_parts: Vec<Array> = Vec::new();
         let mut token_counts: Vec<i32> = Vec::with_capacity(b);
         let mut save_snaps: Vec<bool> = Vec::with_capacity(b);
+        let mut total_verify_toks: usize = 0;
         for i in 0..b {
-            let mut seq = Vec::with_capacity(1 + drafts[i].len());
-            seq.push(sessions[i].last_tok);
-            seq.extend_from_slice(&drafts[i]);
-            token_counts.push(seq.len() as i32);
-            save_snaps.push(!drafts[i].is_empty());
-            verify_packed.extend_from_slice(&seq);
-            verify_seqs.push(seq);
+            let k_len = if used_mtp_draft[i] {
+                mtp_draft_arrs[i].len()
+            } else {
+                drafts[i].len()
+            };
+            token_counts.push(1 + k_len as i32);
+            save_snaps.push(k_len > 0);
+            total_verify_toks += 1 + k_len;
+            v_parts.push(Array::from_slice(&[sessions[i].last_tok], &[1]));
+            if used_mtp_draft[i] {
+                for a in &mtp_draft_arrs[i] {
+                    v_parts.push(a.clone());
+                }
+            } else if !drafts[i].is_empty() {
+                v_parts.push(Array::from_slice(&drafts[i], &[drafts[i].len() as i32]));
+            }
         }
-        let v_arr = Array::from_slice(&verify_packed, &[verify_packed.len() as i32]);
+        let v_arr = if v_parts.len() == 1 {
+            v_parts[0].clone()
+        } else {
+            let v_refs: Vec<&Array> = v_parts.iter().collect();
+            mlx_rs::ops::concatenate_axis(&v_refs, 0)?
+        };
         let h_all = {
             let mut cache_refs: Vec<&mut ModelCache> =
                 sessions.iter_mut().map(|s| &mut s.cache).collect();
             model.forward_hidden_batch(&v_arr, &mut cache_refs, &token_counts, &save_snaps, group)?
         };
 
-        // Target proposals: ALWAYS a single `lm_head` pass across all B slots!
+        // Target proposals + SINGLE GPU->CPU `.eval()` reading BOTH drafts (`v_arr`) and targets!
         let all_greedy = sessions.iter().all(|s| s.sampling.temperature <= 0.0);
         let all_target_toks: Vec<i32> = if all_greedy {
-            model.greedy_tokens(&h_all, group)?
+            let target_arr = model.greedy_tokens_gpu(&h_all, group)?;
+            mlx_rs::transforms::eval([&v_arr, &target_arr])?;
+            target_arr.as_slice::<i32>().to_vec()
         } else {
             let logits = model.full_logits_fp32(&h_all, group)?; // [T_tot, V] F32 (ONE lm_head read!)
-            logits.eval()?;
+            mlx_rs::transforms::eval([&v_arr, &logits])?;
             let v = logits.shape()[1] as usize;
             let data = logits.as_slice::<f32>();
-            let mut out = Vec::with_capacity(verify_packed.len());
+            let mut out = Vec::with_capacity(total_verify_toks);
             let mut row = 0usize;
             for i in 0..b {
                 let ti = token_counts[i] as usize;
@@ -1484,6 +1527,7 @@ pub fn step_continuous_batch(
             }
             out
         };
+        let verify_packed = v_arr.as_slice::<i32>();
 
         // Per-slot acceptance, O(1) GDP+DSA rollback, and prepare batched MTP sync
         let dim = model.config.params.dim;
@@ -1495,12 +1539,14 @@ pub fn step_continuous_batch(
         let mut off = 0usize;
         for i in 0..b {
             let ti = token_counts[i] as usize;
-            let k = drafts[i].len();
+            let verify_seq = &verify_packed[off..off + ti];
+            let slot_drafts = &verify_seq[1..];
+            let k = slot_drafts.len();
             let target_slice = &all_target_toks[off..off + ti];
 
             let mut n_accepted_drafts = 0usize;
             for j in 0..k {
-                if target_slice[j] == drafts[i][j] {
+                if target_slice[j] == slot_drafts[j] {
                     n_accepted_drafts += 1;
                 } else {
                     break;
@@ -1534,7 +1580,7 @@ pub fn step_continuous_batch(
                 if used_mtp_draft[i] {
                     if n_commit > 1 {
                         sync_slot_flags[i] = true;
-                        sync_toks_packed.extend_from_slice(&verify_seqs[i][1..n_commit as usize]);
+                        sync_toks_packed.extend_from_slice(&verify_seq[1..n_commit as usize]);
                         let h_slice = mlx_rs::ops::contiguous(
                             &h_all.index((off as i32..(off as i32 + n_commit - 1), ..)),
                         )?;
@@ -1543,7 +1589,7 @@ pub fn step_continuous_batch(
                     }
                 } else {
                     sync_slot_flags[i] = true;
-                    sync_toks_packed.extend_from_slice(&verify_seqs[i][0..n_commit as usize]);
+                    sync_toks_packed.extend_from_slice(&verify_seq[0..n_commit as usize]);
                     sync_h_parts.push(prev_last_h[i].clone());
                     if n_commit > 1 {
                         let h_slice = mlx_rs::ops::contiguous(

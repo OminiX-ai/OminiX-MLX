@@ -135,10 +135,12 @@ pub fn load_model(
         DenseQuantMode::Off => WeightQuant::Bf16,
         DenseQuantMode::Mxfp8Mlp | DenseQuantMode::Mxfp8All => WeightQuant::Mxfp8,
         DenseQuantMode::AffineQ8Mlp | DenseQuantMode::AffineQ8All => WeightQuant::AffineQ8,
+        DenseQuantMode::Q4Hybrid | DenseQuantMode::AffineQ4All => WeightQuant::AffineQ4,
     };
     let mixer_q = match dense_mode {
         DenseQuantMode::Mxfp8All => WeightQuant::Mxfp8,
-        DenseQuantMode::AffineQ8All => WeightQuant::AffineQ8,
+        DenseQuantMode::AffineQ8All | DenseQuantMode::Q4Hybrid => WeightQuant::AffineQ8,
+        DenseQuantMode::AffineQ4All => WeightQuant::AffineQ4,
         DenseQuantMode::Off | DenseQuantMode::Mxfp8Mlp | DenseQuantMode::AffineQ8Mlp => {
             WeightQuant::Bf16
         }

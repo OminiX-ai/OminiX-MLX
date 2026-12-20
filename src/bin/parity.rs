@@ -656,26 +656,41 @@ fn test_all_kernels() -> Result<(), Exception> {
         }
     }
 
-    // 13. bf16_lm_head_fp32 at T=16 (expanded single-pass acc[16]) and T=20 (chunked >16)
+    // 13. bf16_lm_head_fp32 & fused bf16_lm_head_argmax at T=1, 4, 12, 16, 20
     {
-        let (v_local, d) = (128usize, 256usize);
+        let (v_local, d) = (1037usize, 256usize); // non-multiple of 32 to test tail guard too!
         let wv = lcg_vec(v_local * d, 1301, 0.2);
         let w_bf16 = Array::from_slice(&wv, &[v_local as i32, d as i32]).as_dtype(Dtype::Bfloat16)?;
-        for &t in &[16usize, 20] {
+        for &t in &[1usize, 4, 12, 16, 20] {
             let xv = lcg_vec(t * d, 1302 + t as u64, 0.4);
             let x_bf16 = Array::from_slice(&xv, &[t as i32, d as i32]).as_dtype(Dtype::Bfloat16)?;
             let got = kernels.apply_lm_head_fp32(&x_bf16, &w_bf16)?;
+            let (got_v, got_i) = kernels.apply_lm_head_local_argmax(&x_bf16, &w_bf16)?;
             let ref_f32 = mlx_rs::ops::matmul(
                 &x_bf16.as_dtype(Dtype::Float32)?,
                 &w_bf16.as_dtype(Dtype::Float32)?.t(),
             )?;
-            got.eval()?;
-            ref_f32.eval()?;
+            let ref_i = mlx_rs::ops::indexing::argmax_axis(&ref_f32, -1, false)?;
+            let ref_v = ref_f32
+                .take_along_axis(&ref_i.reshape(&[t as i32, 1])?, -1)?
+                .reshape(&[t as i32])?;
+            mlx_rs::transforms::eval([&got, &got_v, &got_i, &ref_f32, &ref_v, &ref_i])?;
             check_close(
                 &format!("bf16_lm_head_fp32 (T={t})"),
                 got.as_slice::<f32>(),
                 ref_f32.as_slice::<f32>(),
                 1e-4,
+            );
+            check_close(
+                &format!("bf16_lm_head_argmax val (T={t})"),
+                got_v.as_slice::<f32>(),
+                ref_v.as_slice::<f32>(),
+                1e-4,
+            );
+            assert_eq!(
+                got_i.as_slice::<u32>(),
+                ref_i.as_slice::<u32>(),
+                "bf16_lm_head_argmax idx mismatch at T={t}"
             );
         }
     }

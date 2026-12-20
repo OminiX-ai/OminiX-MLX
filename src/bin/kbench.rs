@@ -79,8 +79,9 @@ fn main() -> Result<(), Exception> {
     let s2 = Array::full::<u8>(&[512, 1536, 56], &u127)?;
     w1.eval()?;
     w2.eval()?;
-    for t in [1i32, 4i32] {
+    for t in [1i32, 4i32, 8i32, 12i32, 16i32] {
         let x = Array::ones::<f32>(&[t, 1, 1, 1536])?.as_dtype(Dtype::Bfloat16)?;
+        let x3 = x.reshape(&[t, 1, 1536])?;
         let ids: Vec<u32> = (0..(t * 10) as u32).map(|i| (i * 37) % 512).collect();
         let topk = Array::from_slice(&ids, &[t, 10]);
         let y0 = gather_qmm_mxfp4(&x, &w1, &s1, None, &topk, false)?;
@@ -94,10 +95,28 @@ fn main() -> Result<(), Exception> {
             h2.eval()?;
         }
         let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let total = t * 10;
+            let flat = topk.reshape(&[total])?;
+            let order = mlx_rs::ops::argsort(&flat)?;
+            let inv = mlx_rs::ops::argsort(&order)?;
+            let s_exp = flat.take_axis(&order, 0)?;
+            let s_tok = order.floor_divide(Array::from_int(10))?.as_dtype(Dtype::Uint32)?;
+            let h1 = gather_qmm_mxfp4(&x3, &w1, &s1, Some(&s_tok), &s_exp, true)?;
+            let a1 = kernels.apply_clamped_relu2(&h1, 16.0)?;
+            let h2 = gather_qmm_mxfp4(&a1, &w2, &s2, None, &s_exp, true)?;
+            let out = h2.reshape(&[total, 1536])?.take_axis(&inv, 0)?;
+            out.eval()?;
+        }
+        let us_s = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
         println!(
-            "{:42}: {us:8.1} us (36 layers = {:.2} ms)",
-            format!("mxfp4_moe T={t} (w1+act+w2)"),
-            us * 36.0 / 1000.0
+            "{:42}: unsorted={us:6.1}us ({:.2}ms) | sorted={us_s:6.1}us ({:.2}ms, {:.2}x)",
+            format!("mxfp4_moe T={t:2} (w1+act+w2 x36)"),
+            us * 36.0 / 1000.0,
+            us_s * 36.0 / 1000.0,
+            us / us_s
         );
     }
 
@@ -138,28 +157,35 @@ fn main() -> Result<(), Exception> {
     // 5. LM head FP32 custom kernel vs MLX native BF16 matmul (V_local=65536, D=5632)
     {
         let w = Array::zeros::<f32>(&[65536, 5632])?.as_dtype(Dtype::Bfloat16)?;
-        let wt = w.t();
         w.eval()?;
-        for t in [1i32, 4i32] {
+        for t in [1i32, 4i32, 8i32, 12i32, 16i32] {
             let x = Array::ones::<f32>(&[t, 5632])?.as_dtype(Dtype::Bfloat16)?;
             x.eval()?;
             let _ = kernels.apply_lm_head_fp32(&x, &w)?.eval()?;
             let t0 = Instant::now();
             for _ in 0..20 {
                 let y = kernels.apply_lm_head_fp32(&x, &w)?;
-                y.eval()?;
+                let idx = mlx_rs::ops::indexing::argmax_axis(&y, -1, false)?;
+                let val = y.take_along_axis(&idx.reshape(&[t, 1])?, -1)?;
+                mlx_rs::transforms::eval([&idx, &val])?;
             }
             let us = t0.elapsed().as_secs_f64() * 1e6 / 20.0;
-            println!("{:42}: {us:8.1} us (BW={:.0} GB/s)", format!("lm_head_fp32_custom T={t}"), 738.2e3 / us);
+            println!("{:42}: {us:8.1} us (BW={:.0} GB/s)", format!("lm_head_fp32+argmax T={t:2}"), 738.2e3 / us);
 
-            let _ = mlx_rs::ops::matmul(&x, &wt)?.eval()?;
-            let t0 = Instant::now();
+            let (v0, i0) = kernels.apply_lm_head_local_argmax(&x, &w)?;
+            mlx_rs::transforms::eval([&v0, &i0])?;
+            let t1 = Instant::now();
             for _ in 0..20 {
-                let y = mlx_rs::ops::matmul(&x, &wt)?;
-                y.eval()?;
+                let (v, i) = kernels.apply_lm_head_local_argmax(&x, &w)?;
+                mlx_rs::transforms::eval([&v, &i])?;
             }
-            let us2 = t0.elapsed().as_secs_f64() * 1e6 / 20.0;
-            println!("{:42}: {us2:8.1} us (BW={:.0} GB/s)", format!("lm_head_mlx_bf16_matmul T={t}"), 738.2e3 / us2);
+            let us_f = t1.elapsed().as_secs_f64() * 1e6 / 20.0;
+            println!(
+                "{:42}: {us_f:8.1} us (BW={:.0} GB/s, {:.2}x vs unfused)",
+                format!("lm_head_fused_argmax T={t:2}"),
+                738.2e3 / us_f,
+                us / us_f
+            );
         }
     }
 

@@ -22,6 +22,13 @@ pub enum DenseQuantMode {
     /// on dense MLPs + MoE shared/latent + GDP `wqkv_gate_db` + DSA projections
     /// (keeps `gdp.wo`, GDP conv/decay/SSM, DSA norms, routers, norms, and target `lm_head` exact BF16/FP32).
     AffineQ8All,
+    /// Hybrid Q4/Q8 tier: 4-bit `affine` (`group=64`) on dense MLPs + MoE shared/latent ONLY,
+    /// while keeping sensitive GDP `wqkv_gate_db` & DSA projections in near-lossless 8-bit `affine` (`group=64`).
+    Q4Hybrid,
+    /// Maximum-speed 4-bit `affine` (`group=64`, auto-padded to `N % 64 == 0`) on dense MLPs +
+    /// MoE shared/latent + GDP `wqkv_gate_db` + DSA projections
+    /// (keeps `gdp.wo`, GDP conv/decay/SSM, DSA norms, routers, norms, embeddings, and target `lm_head` exact BF16/FP32).
+    AffineQ4All,
 }
 
 impl DenseQuantMode {
@@ -33,6 +40,8 @@ impl DenseQuantMode {
             .unwrap_or_default()
             .to_ascii_lowercase();
         match raw.as_str() {
+            "q4-all" | "q4_all" | "aq4-all" => Self::AffineQ4All,
+            "q4-hybrid" | "q4_hybrid" | "q4-mlp" | "q4_mlp" | "q4-mlp-q8-attn" => Self::Q4Hybrid,
             "q8-all" | "q8_all" | "aq8-all" => Self::AffineQ8All,
             "q8" | "q8-mlp" | "q8_mlp" | "aq8" => Self::AffineQ8Mlp,
             "all" | "full" | "mxfp8-all" | "mxfp8_all" => Self::Mxfp8All,
@@ -48,6 +57,8 @@ impl DenseQuantMode {
             Self::Mxfp8All => "mxfp8-all",
             Self::AffineQ8Mlp => "q8-mlp",
             Self::AffineQ8All => "q8-all",
+            Self::Q4Hybrid => "q4-hybrid",
+            Self::AffineQ4All => "q4-all",
         }
     }
 }
@@ -429,6 +440,7 @@ pub struct Mistral5Kernels {
     pub gdp_step_packed: MetalKernel,
     pub dsa_indexer: MetalKernel,
     pub lm_head_fp32: MetalKernel,
+    pub lm_head_argmax: MetalKernel,
     pub moe_router_topk: MetalKernel,
     // Pre-allocated tiny GPU constant buffers (avoids ~450 small allocations per forward step!)
     pub dummy_bf16: Array,
@@ -542,6 +554,13 @@ impl Mistral5Kernels {
                 include_str!("kernels/bf16_lm_head_fp32.metal"),
                 "",
             )?,
+            lm_head_argmax: MetalKernel::new(
+                "m5_lm_head_argmax",
+                &["x", "w"],
+                &["out_val", "out_idx"],
+                include_str!("kernels/bf16_lm_head_argmax.metal"),
+                "",
+            )?,
             moe_router_topk: MetalKernel::new(
                 "m5_moe_router_topk",
                 &["logits", "biases", "params"],
@@ -617,12 +636,63 @@ impl Mistral5Kernels {
                 outputs: &[(&[t, v], Dtype::Float32)],
                 grid: [32, v_grid, 1],
                 threadgroup: [32, 4, 1],
-                ints: &[],
+                ints: &[("TT", t)],
                 dtypes: &[],
                 bools: &[],
             },
         )?;
         Ok(outs.into_iter().next().unwrap())
+    }
+
+    /// Fused exact BF16->FP32 `lm_head` + local `(max_val [T] F32, argmax_idx [T] U32)` without
+    /// materializing `[T, V_local]` F32 logits in DRAM (32x smaller write, exact tie-breaking!).
+    pub fn apply_lm_head_local_argmax(
+        &self,
+        x: &Array,
+        w: &Array,
+    ) -> Result<(Array, Array), Exception> {
+        let xs = x.shape();
+        let ws = w.shape();
+        let t = xs[0];
+        let v = ws[0];
+        let d = ws[1];
+        if d % 128 != 0 || t <= 0 || t > 32 {
+            let logits = self.apply_lm_head_fp32(x, w)?;
+            let idx = mlx_rs::ops::indexing::argmax_axis(&logits, -1, false)?;
+            let val = logits
+                .take_along_axis(&idx.reshape(&[t, 1])?, -1)?
+                .reshape(&[t])?
+                .as_dtype(Dtype::Float32)?;
+            return Ok((val, idx));
+        }
+        if t > 16 {
+            let (v0, i0) = self.apply_lm_head_local_argmax(&x.index((..16, ..)), w)?;
+            let (v1, i1) = self.apply_lm_head_local_argmax(&x.index((16.., ..)), w)?;
+            return Ok((
+                mlx_rs::ops::concatenate_axis(&[&v0, &v1], 0)?,
+                mlx_rs::ops::concatenate_axis(&[&i0, &i1], 0)?,
+            ));
+        }
+        let xc = mlx_rs::ops::contiguous(x)?;
+        let g = (v + 15) / 16;
+        let mut outs = self.lm_head_argmax.apply(
+            &[&xc, w],
+            &Launch {
+                outputs: &[(&[t, g], Dtype::Float32), (&[t, g], Dtype::Uint32)],
+                grid: [32, 4 * g, 1],
+                threadgroup: [32, 4, 1],
+                ints: &[("TT", t)],
+                dtypes: &[],
+                bools: &[],
+            },
+        )?;
+        let block_idx = outs.pop().unwrap(); // [T, G] U32
+        let block_val = outs.pop().unwrap(); // [T, G] F32
+        let best_g = mlx_rs::ops::indexing::argmax_axis(&block_val, -1, false)?; // [T] U32
+        let best_g_2d = best_g.reshape(&[t, 1])?;
+        let local_val = block_val.take_along_axis(&best_g_2d, -1)?.reshape(&[t])?; // [T] F32
+        let local_idx = block_idx.take_along_axis(&best_g_2d, -1)?.reshape(&[t])?; // [T] U32
+        Ok((local_val, local_idx))
     }
 
     /// Fused Mistral 5 LatentMoE Router Top-10 selection (E=512, K=10) -> `(topk_ids [T, 10] U32, topk_weights [T, 10, 1] BF16)`.
