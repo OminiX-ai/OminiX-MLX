@@ -286,10 +286,19 @@ fn main() -> Result<(), Exception> {
     };
 
     let t_boot = Instant::now();
+    // Cap parked MLX activation cache to 4 GiB per rank so co-resident LLM+H3 workloads never starve macOS watchdogd.
+    let cache_limit_gb: usize = std::env::var("H3_MLX_CACHE_LIMIT_GB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    unsafe {
+        let mut prev = 0usize;
+        mlx_sys::mlx_set_cache_limit(&mut prev, cache_limit_gb << 30);
+    }
     if rank == 0 {
         println!(
-            "[h3-daemon] Loading resident 4-Mac Track-1 stack (world={}, mode={:?}, nax_group={:?})...",
-            dist.world(), mode, nax_group
+            "[h3-daemon] Loading resident 4-Mac Track-1 stack (world={}, mode={:?}, nax_group={:?}, cache_limit={}GB)...",
+            dist.world(), mode, nax_group, cache_limit_gb
         );
     }
 
