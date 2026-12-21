@@ -1,0 +1,19 @@
+[package]
+name = "pp-ocrv6"
+version = "0.1.0"
+category = "ocr"
+description = "PP-OCRv6 Medium (34.5M) LCNetV4 + RepLKFPN + LightSVTR multilingual OCR pipeline"
+
+[capabilities]
+document = true
+grounding = true
+
+[models.det]
+repo = "PaddlePaddle/PP-OCRv6_medium_det_safetensors"
+size_gb = 0.084
+required = true
+
+[models.rec]
+repo = "PaddlePaddle/PP-OCRv6_medium_rec_safetensors"
+size_gb = 0.073
+required = true

@@ -53,6 +53,7 @@ members = [
     "qwen4-mlx",
     "deepseek-ocr2-mlx",
     "paddleocr-vl-mlx",
+    "pp-ocrv6-mlx",
     "qwen3-vl-mlx",
     "qwen4-vision",
     "gemma4-mlx",

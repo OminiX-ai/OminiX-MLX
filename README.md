@@ -229,6 +229,7 @@ OminiX-MLX/
 |-------|-------|----------|-------------|
 | DeepSeek-OCR-2 | `deepseek-ocr2-mlx` | Vision-language OCR, PDF support | — |
 | PaddleOCR-VL-1.6 | `paddleocr-vl-mlx` | Native BF16 text spotting with per-line quadrilaterals | — |
+| PP-OCRv6 Medium | `pp-ocrv6-mlx` | Native LCNetV4 + RepLKFPN + LightSVTR 48-language OCR (34.5M, zero OpenCV) | ~102ms det / ~5.5ms/line rec (M5 Ultra) |
 
 With the official PaddleOCR-VL-1.6 BF16 checkpoint downloaded to a local directory:
 
@@ -237,6 +238,12 @@ cargo run --release -p paddleocr-vl-mlx -- --model-dir /path/to/PaddleOCR-VL-1.6
 ```
 
 The CLI loads the model once and writes one JSON record per image. Each record includes the transcription, four corners per text region in original-image pixels, and a `finished` flag indicating whether generation reached the end token. The Rust library exposes the same operation through `PaddleOcr::spot`.
+
+With the official `PaddlePaddle/PP-OCRv6_medium_det_safetensors` and `PaddlePaddle/PP-OCRv6_medium_rec_safetensors` checkpoints placed in `det/` and `rec/`:
+
+```sh
+cargo run --release -p pp-ocrv6-mlx -- --model-dir /path/to/PP-OCRv6-medium --image page-01.png --json
+```
 
 ### Image Generation (Supported Models)
 
