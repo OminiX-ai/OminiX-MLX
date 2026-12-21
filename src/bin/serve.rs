@@ -105,6 +105,8 @@ struct PendingReq {
 struct ActiveSlot {
     prompt_ids: Vec<i32>,
     has_images: bool,
+    parent_ctx_id: Option<String>,
+    parent_keep: usize,
     out_ctx_id: Option<String>,
     session: DecodeSession,
     tx: Option<mpsc::Sender<StreamEvent>>,
@@ -2483,7 +2485,7 @@ fn exec_ctrl_msg(
             let has_images = !images.is_empty();
             let use_mtp = spec_k > 0 && model.mtp.is_some();
             let act_toks = active_token_sum(active);
-            let (cache, keep) = match pool.checkout(
+            let (mut cache, keep) = match pool.checkout(
                 model,
                 &prompt_ids,
                 has_images,
@@ -2500,6 +2502,11 @@ fn exec_ctrl_msg(
                     return Vec::new();
                 }
             };
+            // Guarantee a GDP+DSA checkpoint at `keep` so `CtrlMsg::Cancel` can always
+            // rewind and restore `parent_ctx_id` into `PrefixCachePool` without losing KV!
+            if !has_images && keep >= 16 {
+                let _ = cache.save_checkpoint(8, None);
+            }
             let custom_embeds = match build_multimodal_embeds(model, vision, &prompt_ids, &images) {
                 Ok(e) => e,
                 Err(e) => {
@@ -2580,6 +2587,8 @@ fn exec_ctrl_msg(
                                 ActiveSlot {
                                     prompt_ids,
                                     has_images,
+                                    parent_ctx_id,
+                                    parent_keep: keep,
                                     out_ctx_id,
                                     session: sess,
                                     tx: rank0_tx,
@@ -2600,6 +2609,8 @@ fn exec_ctrl_msg(
                             ActiveSlot {
                                 prompt_ids,
                                 has_images,
+                                parent_ctx_id,
+                                parent_keep: keep,
                                 out_ctx_id,
                                 session: sess,
                                 tx: rank0_tx,
@@ -2829,10 +2840,33 @@ fn exec_ctrl_msg(
         CtrlMsg::Cancel { slot_id } => {
             if let Some(slot) = active.remove(&slot_id) {
                 let (_, mut ret_cache) = slot.session.into_stats_and_cache();
-                ret_cache.reset();
-                drop(ret_cache);
-                unsafe {
-                    mlx_sys::mlx_clear_cache();
+                // Restore the checked-out `parent_ctx_id` KV+GDP snapshot on cancellation
+                // so subsequent continuations of the parent context keep ~99% cache hit
+                // instead of falling back to 0-1% full re-prefill.
+                let already_has_parent = slot.parent_ctx_id.as_deref().map_or(false, |pid| {
+                    pool.slots.iter().any(|s| s.ctx_id.as_deref() == Some(pid))
+                });
+                let keep = slot.parent_keep.min(slot.prompt_ids.len());
+                if !slot.has_images
+                    && !already_has_parent
+                    && keep >= 16
+                    && matches!(ret_cache.restore_to_pos(keep as i32), Ok(true))
+                {
+                    let act_after = active_token_sum(active);
+                    let mtp_v = ret_cache.mtp_offset().max(0) as usize;
+                    pool.checkin(
+                        ret_cache,
+                        slot.parent_ctx_id,
+                        slot.prompt_ids[..keep].to_vec(),
+                        mtp_v,
+                        act_after,
+                    );
+                } else {
+                    ret_cache.reset();
+                    drop(ret_cache);
+                    unsafe {
+                        mlx_sys::mlx_clear_cache();
+                    }
                 }
                 if let Some(tx) = slot.tx {
                     let _ = tx.send(StreamEvent::Cancelled);
