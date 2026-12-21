@@ -5,6 +5,14 @@ edition = "2021"
 description = "Native PP-OCRv6 (Medium/Small) text detection and 48-language CTC recognition on Apple Silicon MLX"
 license = "Apache-2.0"
 
+[[bin]]
+name = "pp-ocrv6-mlx"
+path = "src/main.rs"
+
+[[bin]]
+name = "pp-ocrv6-serve"
+path = "src/bin/serve.rs"
+
 [dependencies]
 mlx-rs = { path = "../mlx-rs", features = ["metal", "accelerate"] }
 anyhow = "1"
