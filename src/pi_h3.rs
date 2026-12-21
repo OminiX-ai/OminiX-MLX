@@ -695,7 +695,7 @@ impl SolH3DWDHead {
 
                 let w_len = geom.w_q_rows.shape()[1];
                 let wk_len = geom.w_k_rows.shape()[1];
-                let win_chunk = 64i32;
+                let win_chunk = 16i32;
                 let mut o_wins: Vec<Array> = Vec::with_capacity(((geom.n_win + win_chunk - 1) / win_chunk) as usize);
                 let mut w0 = 0;
                 while w0 < geom.n_win {
@@ -712,6 +712,7 @@ impl SolH3DWDHead {
                     )?
                     .transpose_axes(&[0, 2, 1, 3])?
                     .reshape(&[wc * w_len, lh * SOL_HEAD_DIM])?;
+                    ow.eval()?;
                     o_wins.push(ow);
                     w0 = w1;
                 }
@@ -723,15 +724,18 @@ impl SolH3DWDHead {
                 let (o_q, o_s) = fused_cat2_pad_q8(&ox, &og, n_pad)?;
                 let o_partial = blk.to_out.forward_prescaled_i8(&o_q, &o_s)?;
                 let attn_local = dist.sum_scatter(&o_partial)?;
+                attn_local.eval()?;
 
                 let (xg_mid_local, q2_local) = fused_vit_scale_res_rmsnorm_q8_packed_f32(
                     &xg_local, &attn_local, &blk.scale1, &blk.norm2_w, SOL_NORM_EPS,
                 )?;
                 let q2_full = dist.all_gather(&q2_local)?;
+                q2_full.eval()?;
                 let fc1_out = blk.w1.forward_prescaled_i8_packed(&q2_full)?;
                 let (swi_q, swi_s) = fused_swiglu_packed_q8(&fc1_out)?;
                 let mlp_partial = blk.w2.forward_prescaled_i8(&swi_q, &swi_s)?;
                 let mlp_local = dist.sum_scatter(&mlp_partial)?;
+                mlp_local.eval()?;
 
                 if i + 1 < n_blks {
                     let (xg_next, q1_next) = fused_vit_scale_res_rmsnorm_q8_packed_f32(
@@ -739,9 +743,10 @@ impl SolH3DWDHead {
                     )?;
                     xg_local = xg_next;
                     q1_full = dist.all_gather(&q1_next)?;
-                    mlx_rs::transforms::async_eval([&xg_local, &q1_full])?;
+                    mlx_rs::transforms::eval([&xg_local, &q1_full])?;
                 } else {
                     xg_local = fused_vit_scale_res(&xg_mid_local, &mlp_local, &blk.scale2)?;
+                    xg_local.eval()?;
                 }
             }
             let xg_full = dist.all_gather(&xg_local)?;

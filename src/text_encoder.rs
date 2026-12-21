@@ -10,9 +10,21 @@ use mlx_rs::{
     error::Exception,
     fast::{rms_norm, rope, scaled_dot_product_attention, ScaledDotProductAttentionMask},
     nn::silu,
-    ops::indexing::IndexOp,
-    Array,
+    ops::{concatenate_axis, indexing::IndexOp},
+    Array, Dtype,
 };
+
+fn apply_mrope_qk(x: &Array, cos: &Array, sin: &Array) -> Result<Array, Exception> {
+    let orig_dtype = x.dtype();
+    let xf = x.as_dtype(Dtype::Float32)?;
+    let half = xf.shape()[3] / 2;
+    let x1 = xf.index((.., .., .., ..half));
+    let x2 = xf.index((.., .., .., half..));
+    let neg_x2 = x2.multiply(Array::from_f32(-1.0))?;
+    let rot = concatenate_axis(&[&neg_x2, &x1], -1)?;
+    let out = xf.multiply(cos)?.add(&rot.multiply(sin)?)?;
+    out.as_dtype(orig_dtype)
+}
 
 use crate::{
     dist::Dist,
@@ -41,6 +53,15 @@ struct Qwen3Layer {
 
 impl Qwen3Layer {
     fn forward(&self, x: &Array, dist: &Dist) -> Result<Array, Exception> {
+        self.forward_opt_mrope(x, None, dist)
+    }
+
+    fn forward_opt_mrope(
+        &self,
+        x: &Array,
+        mrope: Option<(&Array, &Array)>,
+        dist: &Dist,
+    ) -> Result<Array, Exception> {
         let sh = x.shape();
         let [b, seq, _] = [sh[0], sh[1], sh[2]];
 
@@ -62,8 +83,14 @@ impl Qwen3Layer {
         let q = rms_norm(&q, &self.q_norm, self.rms_eps)?.transpose_axes(&[0, 2, 1, 3])?;
         let k = rms_norm(&k, &self.k_norm, self.rms_eps)?.transpose_axes(&[0, 2, 1, 3])?;
 
-        let q = rope(&q, self.head_dim, false, Some(self.rope_theta), 1.0, 0, None)?;
-        let k = rope(&k, self.head_dim, false, Some(self.rope_theta), 1.0, 0, None)?;
+        let (q, k) = if let Some((cos, sin)) = mrope {
+            (apply_mrope_qk(&q, cos, sin)?, apply_mrope_qk(&k, cos, sin)?)
+        } else {
+            (
+                rope(&q, self.head_dim, false, Some(self.rope_theta), 1.0, 0, None)?,
+                rope(&k, self.head_dim, false, Some(self.rope_theta), 1.0, 0, None)?,
+            )
+        };
 
         let mask = if seq > 1 {
             Some(ScaledDotProductAttentionMask::Causal)
@@ -228,5 +255,44 @@ impl Qwen3VLTextEncoder {
         out.eval()?;
         let tags = vec![crate::packing::TAG_TEXT; len];
         Ok((out, tags))
+    }
+
+    /// Encode a multimodal FL2VA request (text + pre-encoded Qwen3-VL vision embeddings +
+    /// 3-layer DeepStack residuals + exact interleaved 3D M-RoPE) across all TP ranks -> `[L, 5120]` BF16.
+    pub fn encode_multimodal(
+        &self,
+        input_ids: &Array,
+        visual_mask: &Array,
+        vision_scattered: &Array,
+        deepstack: &[Array],
+        mrope_cos: &Array,
+        mrope_sin: &Array,
+        dist: &Dist,
+    ) -> Result<Array, Exception> {
+        let seq = input_ids.shape()[0];
+        let base_emb = self.embed_tokens.take_axis(input_ids, 0)?; // [seq, 5120] bf16
+        let vis_f = visual_mask.as_dtype(Dtype::Float32)?.reshape(&[seq, 1])?;
+        let keep_text = Array::from_f32(1.0)
+            .subtract(&vis_f)?
+            .as_dtype(base_emb.dtype())?;
+        let mut h = base_emb
+            .multiply(&keep_text)?
+            .add(&vision_scattered.as_dtype(base_emb.dtype())?)?
+            .reshape(&[1, seq, -1])?;
+        for (idx, layer) in self.layers.iter().enumerate() {
+            h = layer.forward_opt_mrope(&h, Some((mrope_cos, mrope_sin)), dist)?;
+            if idx < deepstack.len() {
+                let ds = deepstack[idx]
+                    .as_dtype(h.dtype())?
+                    .reshape(&[1, seq, -1])?;
+                h = h.add(&ds)?;
+            }
+            if (idx + 1) % 5 == 0 {
+                h.eval()?;
+            }
+        }
+        let out = h.reshape(&[seq, -1])?;
+        out.eval()?;
+        Ok(out)
     }
 }

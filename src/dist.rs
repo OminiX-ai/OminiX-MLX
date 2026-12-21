@@ -279,4 +279,33 @@ impl Dist {
         }
         Ok(())
     }
+
+    /// Broadcast a contiguous array of known `shape` and `dtype` from rank 0 to all other ranks over JACCL RDMA.
+    pub fn broadcast_from_rank0(
+        &self,
+        x_opt: Option<&Array>,
+        shape: &[i32],
+        dtype: Dtype,
+    ) -> Result<Array, Exception> {
+        let Some(g) = &self.group else {
+            return Ok(x_opt.expect("rank 0 array required").clone());
+        };
+        let w = g.size();
+        if w <= 1 {
+            return Ok(x_opt.expect("rank 0 array required").clone());
+        }
+        if g.rank() == 0 {
+            let x = x_opt.expect("rank 0 array required").as_dtype(dtype)?.contiguous()?;
+            x.eval()?;
+            for dst in 1..w {
+                let tok = g.send(&x, dst)?;
+                tok.eval()?;
+            }
+            Ok(x)
+        } else {
+            let rx = g.recv(shape, dtype, 0)?;
+            rx.eval()?;
+            Ok(rx)
+        }
+    }
 }

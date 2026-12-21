@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
-use mlx_rs::{error::Exception, ops::indexing::IndexOp, Array, Dtype};
+use mlx_rs::{error::Exception, ops::{concatenate_axis, indexing::IndexOp}, Array, Dtype};
 use serde::{Deserialize, Serialize};
 
 use minimax_h3_mlx::{
@@ -26,7 +26,7 @@ use minimax_h3_mlx::{
     dit::{MiniMaxH3DiT, ParallelMode},
     packing::{
         align_num_frames, audio_latent_num_frames, patchify_video_latents, unpack_audio_tokens,
-        unpatchify_video_tokens, video_latent_num_frames, PackedSequence,
+        unpatchify_video_tokens, video_latent_num_frames, PackedSequence, KEYFRAME_NOISE_AUG,
     },
     pi_h3::PiH3Adapter,
     scheduler::{MiniMaxH3Scheduler, ScheduleKind},
@@ -42,6 +42,8 @@ const STEP0_CACHE_MAX: usize = 8;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Step0Key {
     prompt: String,
+    cond_path: Option<String>,
+    keyframe_anchors: Vec<String>,
     width: usize,
     height: usize,
     frames: usize,
@@ -92,6 +94,10 @@ struct GenRequest {
     preview_steps: Option<usize>,
     #[serde(default)]
     preview_frames: Option<usize>,
+    #[serde(default)]
+    cond_path: Option<String>,
+    #[serde(default)]
+    keyframe_anchors: Vec<String>,
     #[serde(default)]
     shutdown: bool,
 }
@@ -334,9 +340,9 @@ fn main() -> Result<(), Exception> {
         None
     };
 
-    // Keep last prompt embedding cached so repeated/tweak runs skip TE completely!
-    let mut last_prompt: Option<String> = None;
-    let mut last_text: Option<(Array, Vec<i32>)> = None;
+    // Keep last prompt/conditioning embedding cached so repeated/tweak/tournament runs skip TE completely!
+    let mut last_cond_key: Option<(String, Option<String>)> = None;
+    let mut last_text: Option<(Array, Vec<i32>, Option<Array>)> = None;
     // Deterministic FIFO cache of post-Step-0 Euler states across all ranks so tournament winners resume at Step 1 with zero wasted Step-0 compute!
     let mut step0_cache: Vec<(Step0Key, Array, Array)> = Vec::new();
 
@@ -414,38 +420,127 @@ fn main() -> Result<(), Exception> {
         let lw = width / 16;
         let la = audio_latent_num_frames(frames);
 
-        // Phase 1: Text Encode (cached if identical prompt)
+        // Phase 1: Text / Multimodal FL2VA Conditioning Encode (cached if identical prompt + cond_path)
         let t_te0 = Instant::now();
-        let (text_embeds, text_tags) = if last_prompt.as_deref() == Some(req.prompt.as_str()) {
+        let cur_cond_key = (req.prompt.clone(), req.cond_path.clone());
+        let (text_embeds, text_tags, cond_video_rows_opt) = if last_cond_key.as_ref() == Some(&cur_cond_key) {
             last_text.as_ref().unwrap().clone()
+        } else if let Some(ref cpath) = req.cond_path {
+            let loaded_r0 = if rank == 0 {
+                let m = Array::load_safetensors(PathBuf::from(cpath))
+                    .map_err(|e| Exception::custom(format!("load cond_path {cpath}: {e:?}")))?;
+                Some(m)
+            } else {
+                None
+            };
+            let meta_arr = if rank == 0 {
+                let m = loaded_r0.as_ref().unwrap();
+                let seq = m["input_ids"].shape()[0];
+                let n_cond = m["cond_video_rows"].shape()[0];
+                let hdim = m["vision_scattered"].shape()[1];
+                let rdim = m["mrope_cos"].shape()[3];
+                Some(Array::from_slice(&[seq, n_cond, hdim, rdim], &[4]))
+            } else {
+                None
+            };
+            let meta = dist.broadcast_from_rank0(meta_arr.as_ref(), &[4], Dtype::Int32)?;
+            meta.eval()?;
+            let ms = meta.as_slice::<i32>();
+            let (seq, n_cond, hdim, rdim) = (ms[0], ms[1], ms[2], ms[3]);
+
+            let bcast = |name: &str, shape: &[i32], dt: Dtype| -> Result<Array, Exception> {
+                let arr_ref = loaded_r0.as_ref().and_then(|m| m.get(name));
+                dist.broadcast_from_rank0(arr_ref, shape, dt)
+            };
+            let cond_rows = bcast("cond_video_rows", &[n_cond, 96], Dtype::Float32)?;
+            let input_ids = bcast("input_ids", &[seq], Dtype::Int32)?;
+            let tags_arr = bcast("token_tags", &[seq], Dtype::Int32)?;
+            let visual_mask = bcast("visual_mask", &[seq], Dtype::Int32)?;
+            let vis_scat = bcast("vision_scattered", &[seq, hdim], Dtype::Bfloat16)?;
+            let ds0 = bcast("deepstack_0", &[seq, hdim], Dtype::Bfloat16)?;
+            let ds1 = bcast("deepstack_1", &[seq, hdim], Dtype::Bfloat16)?;
+            let ds2 = bcast("deepstack_2", &[seq, hdim], Dtype::Bfloat16)?;
+            let mrope_cos = bcast("mrope_cos", &[1, 1, seq, rdim], Dtype::Float32)?;
+            let mrope_sin = bcast("mrope_sin", &[1, 1, seq, rdim], Dtype::Float32)?;
+
+            let te_emb = te.encode_multimodal(
+                &input_ids,
+                &visual_mask,
+                &vis_scat,
+                &[ds0, ds1, ds2],
+                &mrope_cos,
+                &mrope_sin,
+                &dist,
+            )?;
+            tags_arr.eval()?;
+            let tags_vec = tags_arr.as_slice::<i32>().to_vec();
+            let res = (te_emb, tags_vec, Some(cond_rows));
+            last_cond_key = Some(cur_cond_key);
+            last_text = Some(res.clone());
+            step0_cache.clear();
+            res
         } else {
-            let res = te.encode_prompt(&req.prompt, &dist)?;
-            last_prompt = Some(req.prompt.clone());
+            let (te_emb, tags_vec) = te.encode_prompt(&req.prompt, &dist)?;
+            let res = (te_emb, tags_vec, None);
+            last_cond_key = Some(cur_cond_key);
             last_text = Some(res.clone());
             step0_cache.clear();
             res
         };
         let te_s = t_te0.elapsed().as_secs_f64();
-
-        // Schedule & Modulation Cache (recomputed in <15ms only if any timestep is missing!)
-        let v_sched = MiniMaxH3Scheduler::new(12.0, req.steps, ScheduleKind::PiFlowEuler);
-        let a_sched = MiniMaxH3Scheduler::new(3.0, req.steps, ScheduleKind::PiFlowEuler);
-        let all_ts_cached = v_sched
-            .timesteps
-            .iter()
-            .chain(a_sched.timesteps.iter())
-            .all(|t| cached_ts.contains(t));
-        if !all_ts_cached {
-            let mut ts = Vec::new();
-            for &t in v_sched.timesteps.iter().chain(a_sched.timesteps.iter()) {
-                if !ts.contains(&t) { ts.push(t); }
-            }
-            ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            cached_mod = MiniMaxH3DiT::build_pi_h3_modulation_cache(&pi, &ts, dit.cfg.num_layers, dit.cfg.hidden_size)?;
-            cached_ts = ts;
+        if rank == 0 {
+            eprintln!(
+                "[h3-daemon] req i2v={} {}x{} {}f steps={} | te={:.2}s",
+                cond_video_rows_opt.is_some(),
+                width,
+                height,
+                frames,
+                req.steps,
+                te_s
+            );
         }
 
-        let layout = PackedSequence::build(&text_tags, lf, lh, lw, la, [1, 2, 2], &[])?;
+        // Schedule & Modulation Cache (recomputed in <15ms only if any timestep is missing, incl. 0.999 for FL2VA!)
+        let v_sched = MiniMaxH3Scheduler::new(12.0, req.steps, ScheduleKind::PiFlowEuler);
+        let a_sched = MiniMaxH3Scheduler::new(3.0, req.steps, ScheduleKind::PiFlowEuler);
+        let mut needed_ts: Vec<f32> = Vec::new();
+        for &t in v_sched.timesteps.iter().chain(a_sched.timesteps.iter()) {
+            if !needed_ts.iter().any(|&x| (x - t).abs() < 1e-6) {
+                needed_ts.push(t);
+            }
+        }
+        if cond_video_rows_opt.is_some() {
+            for &vt in &v_sched.timesteps {
+                let ct = vt.max(KEYFRAME_NOISE_AUG);
+                if !needed_ts.iter().any(|&x| (x - ct).abs() < 1e-6) {
+                    needed_ts.push(ct);
+                }
+            }
+        }
+        let all_ts_cached = needed_ts
+            .iter()
+            .all(|&t| cached_ts.iter().any(|&x| (x - t).abs() < 1e-6));
+        if !all_ts_cached {
+            for &t in &needed_ts {
+                if !cached_ts.iter().any(|&x| (x - t).abs() < 1e-6) {
+                    cached_ts.push(t);
+                }
+            }
+            cached_ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            cached_mod = MiniMaxH3DiT::build_pi_h3_modulation_cache(&pi, &cached_ts, dit.cfg.num_layers, dit.cfg.hidden_size)?;
+        }
+
+        let anchor_strs: Vec<String> = if cond_video_rows_opt.is_some() {
+            if req.keyframe_anchors.is_empty() {
+                vec!["first".to_string()]
+            } else {
+                req.keyframe_anchors.clone()
+            }
+        } else {
+            Vec::new()
+        };
+        let anchor_refs: Vec<&str> = anchor_strs.iter().map(|s| s.as_str()).collect();
+        let layout = PackedSequence::build(&text_tags, lf, lh, lw, la, [1, 2, 2], &anchor_refs)?;
         let (cos, sin) = layout.build_rope(16, 10000.0)?;
         let sol_cfg = req.sol_keep.map(|keep_frac| SolAttnConfig {
             prefix: layout.video_start as i32,
@@ -464,6 +559,8 @@ fn main() -> Result<(), Exception> {
         let eff_sol0_bits = req.sol_keep_step0.or(req.sol_keep).map(f32::to_bits);
         let s0_key = Step0Key {
             prompt: req.prompt.clone(),
+            cond_path: req.cond_path.clone(),
+            keyframe_anchors: anchor_strs.clone(),
             width,
             height,
             frames,
@@ -471,6 +568,32 @@ fn main() -> Result<(), Exception> {
             seed: req.seed,
             sol_keep_step0_bits: eff_sol0_bits,
             sol_anchor: req.sol_anchor,
+        };
+
+        let init_latents = || -> Result<(Array, Array), Exception> {
+            mlx_rs::random::seed(req.seed)?;
+            // Exact upstream RNG draw order: conditioning noise FIRST, then target video, then audio!
+            let cond_noised_opt = if let Some(ref c_rows) = cond_video_rows_opt {
+                let c_noise = mlx_rs::random::normal::<f32>(c_rows.shape(), None, None, None)?;
+                let cn = c_rows
+                    .as_dtype(Dtype::Float32)?
+                    .multiply(Array::from_f32(KEYFRAME_NOISE_AUG))?
+                    .add(&c_noise.multiply(Array::from_f32(1.0 - KEYFRAME_NOISE_AUG))?)?;
+                Some(cn)
+            } else {
+                None
+            };
+            let v_noise = mlx_rs::random::normal::<f32>(&[1, 24, lf as i32, lh as i32, lw as i32], None, None, None)?;
+            let a_noise = mlx_rs::random::normal::<f32>(&[2, 32, la as i32], None, None, None)?;
+            let target_vr = patchify_video_latents(&v_noise, [1, 2, 2])?;
+            let vr = if let Some(ref cn) = cond_noised_opt {
+                concatenate_axis(&[cn, &target_vr], 0)?
+            } else {
+                target_vr
+            };
+            let ar = a_noise.transpose_axes(&[0, 2, 1])?.reshape(&[-1, 32])?;
+            mlx_rs::transforms::eval([&vr, &ar])?;
+            Ok((vr, ar))
         };
 
         let mut start_step = 0usize;
@@ -481,22 +604,10 @@ fn main() -> Result<(), Exception> {
                 resumed_step0 = true;
                 (step0_cache[pos].1.clone(), step0_cache[pos].2.clone())
             } else {
-                mlx_rs::random::seed(req.seed)?;
-                let v_noise = mlx_rs::random::normal::<f32>(&[1, 24, lf as i32, lh as i32, lw as i32], None, None, None)?;
-                let a_noise = mlx_rs::random::normal::<f32>(&[2, 32, la as i32], None, None, None)?;
-                let vr = patchify_video_latents(&v_noise, [1, 2, 2])?;
-                let ar = a_noise.transpose_axes(&[0, 2, 1])?.reshape(&[-1, 32])?;
-                mlx_rs::transforms::eval([&vr, &ar])?;
-                (vr, ar)
+                init_latents()?
             }
         } else {
-            mlx_rs::random::seed(req.seed)?;
-            let v_noise = mlx_rs::random::normal::<f32>(&[1, 24, lf as i32, lh as i32, lw as i32], None, None, None)?;
-            let a_noise = mlx_rs::random::normal::<f32>(&[2, 32, la as i32], None, None, None)?;
-            let vr = patchify_video_latents(&v_noise, [1, 2, 2])?;
-            let ar = a_noise.transpose_axes(&[0, 2, 1])?.reshape(&[-1, 32])?;
-            mlx_rs::transforms::eval([&vr, &ar])?;
-            (vr, ar)
+            init_latents()?
         };
 
         // Phase 2: DiT Denoising (0.00s load!)
@@ -506,13 +617,20 @@ fn main() -> Result<(), Exception> {
         let mut final_vid_hidden: Option<Array> = None;
         let mut final_vt_idx: i32 = 0;
         let mut preview_x0_video: Option<Array> = None;
+        let n_cond_v = layout.num_cond_video as i32;
 
         for s in start_step..run_steps {
             let vt = v_sched.timesteps[s];
             let at = a_sched.timesteps[s];
-            let vt_idx = cached_ts.iter().position(|&x| x == vt).unwrap() as i32;
-            let at_idx = cached_ts.iter().position(|&x| x == at).unwrap() as i32;
-            let (t_idx, adaln_idx) = layout.build_step_adaln_indices(vt_idx, at_idx, 0);
+            let vt_idx = cached_ts.iter().position(|&x| (x - vt).abs() < 1e-6).unwrap() as i32;
+            let at_idx = cached_ts.iter().position(|&x| (x - at).abs() < 1e-6).unwrap() as i32;
+            let cond_t = vt.max(KEYFRAME_NOISE_AUG);
+            let cond_v_idx = if n_cond_v > 0 {
+                cached_ts.iter().position(|&x| (x - cond_t).abs() < 1e-6).unwrap() as i32
+            } else {
+                0
+            };
+            let (t_idx, adaln_idx) = layout.build_step_adaln_indices(vt_idx, at_idx, cond_v_idx);
             let want_hidden = use_dwd && (s + 1 == req.steps);
             let step_sol_cfg = sol_cfg.map(|mut c| {
                 if s == 0 {
@@ -540,15 +658,26 @@ fn main() -> Result<(), Exception> {
                 final_vid_hidden = vid_hid;
                 final_vt_idx = vt_idx;
             }
+            let target_v = if n_cond_v > 0 {
+                video_rows.index(n_cond_v..)
+            } else {
+                video_rows.clone()
+            };
             if req.preview_only && run_steps < req.steps && s + 1 == run_steps {
                 let sigma_from_t = 1.0f32 - vt;
-                let x0 = video_rows
+                let x0 = target_v
                     .as_dtype(Dtype::Float32)?
                     .add(&v_vel.as_dtype(Dtype::Float32)?.multiply(Array::from_f32(sigma_from_t))?)?;
                 x0.eval()?;
                 preview_x0_video = Some(x0);
             }
-            video_rows = v_sched.step_euler(s, &v_vel, &video_rows)?;
+            let stepped_v = v_sched.step_euler(s, &v_vel, &target_v)?;
+            video_rows = if n_cond_v > 0 {
+                let cond_slice = video_rows.index(..n_cond_v);
+                concatenate_axis(&[&cond_slice, &stepped_v], 0)?
+            } else {
+                stepped_v
+            };
             audio_rows = a_sched.step_euler(s, &a_vel, &audio_rows)?;
             mlx_rs::transforms::eval([&video_rows, &audio_rows])?;
 
@@ -581,7 +710,12 @@ fn main() -> Result<(), Exception> {
                 &dist,
             )?
         } else {
-            let v_src = preview_x0_video.as_ref().unwrap_or(&video_rows);
+            let targ_fallback = if n_cond_v > 0 {
+                video_rows.index(n_cond_v..)
+            } else {
+                video_rows.clone()
+            };
+            let v_src = preview_x0_video.as_ref().unwrap_or(&targ_fallback);
             let vlat = unpatchify_video_tokens(v_src, lf, lh, lw, 24, [1, 2, 2])?;
             tiny_vae.decode_distributed(&vlat, frames, &dist)?
         };
