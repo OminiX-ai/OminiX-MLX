@@ -18,6 +18,13 @@ use crate::{
 };
 
 const UP_HEADER: &str = concat!(include_str!("kernels/dec_moe_up_header.metal"), "\n", include_str!("kernels/dec_moe_fp4_header.metal"));
+const UP_Q_HEADER: &str = concat!(
+    include_str!("kernels/dec_moe_up_header.metal"),
+    "\n",
+    include_str!("kernels/dec_moe_fp4_header.metal"),
+    "\n",
+    include_str!("kernels/fp8_header.metal"),
+);
 const UP_SOURCE: &str = include_str!("kernels/dec_moe_fp4_up.metal");
 const DOWN_SOURCE: &str = include_str!("kernels/dec_moe_fp4_down.metal");
 const GATE_SOURCE: &str = include_str!("kernels/gate.metal");
@@ -81,6 +88,25 @@ pub fn moe_dedup() -> bool {
     }
 }
 
+/// Fused routed MXFP4 gate+up + clamped SwiGLU + FP8 act_quant inside `shared_nax` (`moe_up_q` switch,
+/// `DSV41_MOE_UP_Q=0|1|2`, default 0 until ABBA-tuned):
+/// 0 = separate `dec_moe_fp4_up` + `dsv41_act_quant`,
+/// 1 = fused 16-SG 2-col/SG `dec_moe_fp4_up_q` (eliminates 39 `act_quant` launches/step + 2x `x` reuse),
+/// 2 = fused zero-spill specialized `cnt=1|2|3|4` expert-dedup `dec_moe_fp4_up_q_dedup` (compatible with `shared_nax`).
+pub static MOE_UP_Q: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+
+pub fn moe_up_q_mode() -> u8 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match MOE_UP_Q.load(Relaxed) {
+        v @ 0..=2 => v,
+        _ => {
+            let v = std::env::var("DSV41_MOE_UP_Q").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(2);
+            MOE_UP_Q.store(v, Relaxed);
+            v
+        }
+    }
+}
+
 /// Extract shared expert MXFP8 (`shared_gu` 6.08 MB + `s2` 3.04 MB) out of routed `dec_moe_fp4_{up,down}` into
 /// Split-K NAX launches (`shared_nax` switch, `DSV41_SHARED_NAX=0|1|2..16`, default 5, ABBA-verified e23):
 /// 0 = off, 1 = on for R >= 2, N (2..=16) = on for R >= N.
@@ -112,6 +138,8 @@ pub fn shared_nax() -> bool {
 pub struct FusedMoe {
     up: MetalKernel,
     up_dedup: MetalKernel,
+    up_q: MetalKernel,
+    up_q_dedup: MetalKernel,
     route_dedup: MetalKernel,
     shared_up_sk: MetalKernel,
     shared_swiglu: MetalKernel,
@@ -178,6 +206,20 @@ impl FusedMoe {
             include_str!("kernels/dec_moe_fp4_up_dedup.metal"),
             &header,
         )?;
+        let up_q = MetalKernel::new(
+            "dsv41_dec_moe_fp4_up_q",
+            &["x", "w", "scales", "inds", "wts", "lim"],
+            &["out"],
+            include_str!("kernels/dec_moe_fp4_up_q.metal"),
+            UP_Q_HEADER,
+        )?;
+        let up_q_dedup = MetalKernel::new(
+            "dsv41_dec_moe_fp4_up_q_dedup",
+            &["x", "w", "scales", "uniq_exp", "uniq_len", "uniq_slots", "uniq_cnt", "wts", "lim"],
+            &["out"],
+            include_str!("kernels/dec_moe_fp4_up_q_dedup.metal"),
+            UP_Q_HEADER,
+        )?;
         let route_dedup = MetalKernel::new(
             "dsv41_route_dedup",
             &["inds"],
@@ -227,6 +269,8 @@ impl FusedMoe {
         Ok(Self {
             up,
             up_dedup,
+            up_q,
+            up_q_dedup,
             route_dedup,
             shared_up_sk,
             shared_swiglu,
@@ -514,23 +558,78 @@ impl FusedMoe {
             let shared_y = s2.project_dec_nax_dtype(&s_actq, Dtype::Bfloat16)?;
 
             // 2. Routed-only up & down (DO_SHARED=false: zero acc[R][2] bloat, R=1 single PSO!)
-            let act = self.up.apply(
-                &[&xq, &self.gu.0, &self.gu.1, &self.shared_gu.0, &self.shared_gu.1, idx_up, wts, &self.lim],
-                &Launch {
-                    outputs: &[(&[rows, k, self.n], Dtype::Bfloat16)],
-                    grid: [32 * self.n * (k * rows), 1, 1],
-                    threadgroup: [64, 1, 1],
-                    ints: &[("R", 1), ("K", self.dim), ("N", self.n), ("TOPK", k)],
-                    dtypes: &[("T", Dtype::Bfloat16)],
-                    bools: &[("DO_SHARED", false)],
-                },
-            )?;
-            let actq = if self.skip_quant {
-                act[0].clone()
-            } else if self.stock_glue {
-                quantize_activation(&act[0])?
+            let up_q_mode = moe_up_q_mode();
+            let actq = if up_q_mode == 2 && self.n % 32 == 0 && (2..=16).contains(&rows) && k <= 16 {
+                let total = rows * k;
+                let dd = self.route_dedup.apply(
+                    &[idx_up],
+                    &Launch {
+                        outputs: &[
+                            (&[total], Dtype::Uint32),
+                            (&[total], Dtype::Uint32),
+                            (&[total, 4], Dtype::Uint32),
+                            (&[1], Dtype::Uint32),
+                        ],
+                        grid: [32, 1, 1],
+                        threadgroup: [32, 1, 1],
+                        ints: &[("R", rows), ("TOPK", k)],
+                        dtypes: &[],
+                        bools: &[],
+                    },
+                )?;
+                let fused_out = self.up_q_dedup.apply(
+                    &[&xq, &self.gu.0, &self.gu.1, &dd[0], &dd[1], &dd[2], &dd[3], wts, &self.lim],
+                    &Launch {
+                        outputs: &[(&[rows, k, self.n], Dtype::Bfloat16)],
+                        grid: [(self.n / 32) * total * 512, 1, 1],
+                        threadgroup: [512, 1, 1],
+                        ints: &[("K", self.dim), ("N", self.n), ("TOPK", k)],
+                        dtypes: &[("T", Dtype::Bfloat16)],
+                        bools: &[("DO_QUANT", do_quant)],
+                    },
+                )?;
+                if self.skip_quant || do_quant {
+                    fused_out[0].clone()
+                } else {
+                    quantize_activation(&fused_out[0])?
+                }
+            } else if up_q_mode >= 1 && self.n % 32 == 0 {
+                let total = rows * k;
+                let fused_out = self.up_q.apply(
+                    &[&xq, &self.gu.0, &self.gu.1, idx_up, wts, &self.lim],
+                    &Launch {
+                        outputs: &[(&[rows, k, self.n], Dtype::Bfloat16)],
+                        grid: [(self.n / 32) * total * 512, 1, 1],
+                        threadgroup: [512, 1, 1],
+                        ints: &[("K", self.dim), ("N", self.n), ("TOPK", k)],
+                        dtypes: &[("T", Dtype::Bfloat16)],
+                        bools: &[("DO_QUANT", do_quant)],
+                    },
+                )?;
+                if self.skip_quant || do_quant {
+                    fused_out[0].clone()
+                } else {
+                    quantize_activation(&fused_out[0])?
+                }
             } else {
-                self.act_quant(&act[0])?
+                let act = self.up.apply(
+                    &[&xq, &self.gu.0, &self.gu.1, &self.shared_gu.0, &self.shared_gu.1, idx_up, wts, &self.lim],
+                    &Launch {
+                        outputs: &[(&[rows, k, self.n], Dtype::Bfloat16)],
+                        grid: [32 * self.n * (k * rows), 1, 1],
+                        threadgroup: [64, 1, 1],
+                        ints: &[("R", 1), ("K", self.dim), ("N", self.n), ("TOPK", k)],
+                        dtypes: &[("T", Dtype::Bfloat16)],
+                        bools: &[("DO_SHARED", false)],
+                    },
+                )?;
+                if self.skip_quant {
+                    act[0].clone()
+                } else if self.stock_glue {
+                    quantize_activation(&act[0])?
+                } else {
+                    self.act_quant(&act[0])?
+                }
             };
             let units = self.n / 32;
             let nc = [1, 2, 4, 8].into_iter().find(|c| units % (32 / c) == 0).unwrap_or(8);
@@ -743,6 +842,7 @@ mod tests {
 
             // 3. Test shared_nax=1 (Split-K NAX shared_up_sk + swiglu + s2 project_dec_nax + routed-only up/down)
             SHARED_NAX.store(1, std::sync::atomic::Ordering::Relaxed);
+            MOE_UP_Q.store(0, std::sync::atomic::Ordering::Relaxed);
             let y_sh = fm.forward_routed(&layer, &x, &idx_a, &wts_a).unwrap();
             SHARED_NAX.store(0, std::sync::atomic::Ordering::Relaxed);
             y_sh.eval().unwrap();
@@ -752,6 +852,26 @@ mod tests {
             let max_err = a_ref.as_slice::<f32>().iter().zip(a_sh.as_slice::<f32>()).map(|(u, v)| (u - v).abs()).fold(0.0f32, f32::max);
             let max_mag = a_ref.as_slice::<f32>().iter().map(|v| v.abs()).fold(1.0f32, f32::max);
             assert!(max_err / max_mag < 3e-2, "shared_nax rows={rows}: rel err {:.3e} (max {max_err:.3e})", max_err / max_mag);
+
+            // 4. Test moe_up_q=1 (fused up+act_quant) and moe_up_q=2 (fused zero-spill dedup cnt=1|2|3|4 + act_quant)
+            // with REAL FP8 activation quantization (`skip_quant = false`): must be 100% BIT-EXACT to moe_up_q=0!
+            fm.skip_quant = false;
+            SHARED_NAX.store(1, std::sync::atomic::Ordering::Relaxed);
+            MOE_UP_Q.store(0, std::sync::atomic::Ordering::Relaxed);
+            let y_q0 = fm.forward_routed(&layer, &x, &idx_a, &wts_a).unwrap();
+            MOE_UP_Q.store(1, std::sync::atomic::Ordering::Relaxed);
+            let y_q1 = fm.forward_routed(&layer, &x, &idx_a, &wts_a).unwrap();
+            MOE_UP_Q.store(2, std::sync::atomic::Ordering::Relaxed);
+            let y_q2 = fm.forward_routed(&layer, &x, &idx_a, &wts_a).unwrap();
+            MOE_UP_Q.store(0, std::sync::atomic::Ordering::Relaxed);
+            SHARED_NAX.store(0, std::sync::atomic::Ordering::Relaxed);
+            fm.skip_quant = true;
+            mlx_rs::transforms::eval([&y_q0, &y_q1, &y_q2]).unwrap();
+            let d1 = y_q0.as_dtype(Dtype::Float32).unwrap().subtract(&y_q1.as_dtype(Dtype::Float32).unwrap()).unwrap().abs().unwrap().max(None).unwrap();
+            let d2 = y_q0.as_dtype(Dtype::Float32).unwrap().subtract(&y_q2.as_dtype(Dtype::Float32).unwrap()).unwrap().abs().unwrap().max(None).unwrap();
+            mlx_rs::transforms::eval([&d1, &d2]).unwrap();
+            assert_eq!(d1.item::<f32>(), 0.0, "moe_up_q=1 must be bit-exact with act_quant at R={rows}");
+            assert_eq!(d2.item::<f32>(), 0.0, "moe_up_q=2 (dedup) must be bit-exact with act_quant at R={rows}");
         }
     }
 }

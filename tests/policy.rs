@@ -181,3 +181,27 @@ fn lone_round_tie_keeps_paying_fifth_draft_without_group_calibration_drag() {
         slot[2].store(0, Relaxed);
     }
 }
+
+#[test]
+fn tree_row_policy_branches_on_uncertain_splits_and_stays_linear_when_confident() {
+    use deepseek_v41_mlx::policy::{choose_tree_rows, LONE_ROW_TIE_PM, TREE_MARGIN_PM};
+    use std::sync::atomic::Ordering::Relaxed;
+    let _guard = GLOBAL_POLICY_LOCK.lock().unwrap();
+    LONE_ROW_TIE_PM.store(5, Relaxed);
+    TREE_MARGIN_PM.store(15, Relaxed);
+    let draft_ms = 2.4f32;
+    let plain_ms = 9.4f32;
+    let row_ms = 1.75f32;
+    let lin_cost = |rows: usize| draft_ms + plain_ms + row_ms * (rows - 1) as f32;
+    let tr_cost = |ra: usize, rb: usize| draft_ms + plain_ms + row_ms * (ra + rb - 2) as f32 + 0.35 * row_ms;
+
+    // 1. Confident primary chain: must NOT branch (take_b == 0), keeps all 5 primary drafts.
+    let (ta_conf, tb_conf) = choose_tree_rows(&[0.92, 0.90, 0.88, 0.85, 0.82], 0.05, &[0.8, 0.8, 0.8, 0.8], lin_cost, tr_cost);
+    assert_eq!(tb_conf, 0, "confident round should stay linear");
+    assert_eq!(ta_conf, 5);
+
+    // 2. Genuine 50/50 split with high continuation confidence: MUST branch to rescue the runner-up!
+    let (ta_sp, tb_sp) = choose_tree_rows(&[0.46, 0.90, 0.88, 0.86, 0.84], 0.40, &[0.90, 0.88, 0.86, 0.84], lin_cost, tr_cost);
+    assert!(ta_sp >= 3 && tb_sp >= 3, "uncertain split should verify both branches, got ({ta_sp}, {tb_sp})");
+    assert!((1 + ta_sp) + (1 + tb_sp) <= MAX_GROUP_ROWS);
+}

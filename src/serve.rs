@@ -405,6 +405,8 @@ pub fn set_switch(name: &str, value: i64) -> bool {
         "group_never_skip" => crate::policy::NEVER_SKIP.store(value != 0, Relaxed),
         "group_row_tie" => crate::policy::ROW_TIE_PM.store(value.clamp(0, 500) as u32, Relaxed),
         "lone_row_tie" => crate::policy::LONE_ROW_TIE_PM.store(value.clamp(0, 500) as u32, Relaxed),
+        "tree_margin_pm" => crate::policy::TREE_MARGIN_PM.store(value.clamp(0, 500) as u32, Relaxed),
+        "tree_draft" => crate::model::TREE_DRAFT.store((value != 0) as u8, Relaxed),
         "group_row_cap" => crate::policy::ROW_CAP.store(value.clamp(1, crate::policy::MAX_GROUP_ROWS as i64) as usize, Relaxed),
         "group_policy_v2" => crate::policy::POLICY_V2.store(value != 0, Relaxed),
         "noise_fused" => crate::noise::set_fused(value != 0),
@@ -435,6 +437,7 @@ pub fn set_switch(name: &str, value: i64) -> bool {
         "wo_b_nax" => crate::moe::WO_B_NAX.store(value.clamp(0, 2) as u8, Relaxed),
         "moe_no_post" => crate::moe_fused::MOE_NO_POST.store((value != 0) as u8, Relaxed),
         "moe_dedup" => crate::moe_fused::MOE_DEDUP.store((value != 0) as u8, Relaxed),
+        "moe_up_q" => crate::moe_fused::MOE_UP_Q.store(value.clamp(0, 2) as u8, Relaxed),
         "topk_whole_bpt" => crate::dec_topk::TOPK_WHOLE_BPT.store(value.clamp(4, 16) as i32, Relaxed),
         "kv_disk_nocache_read" => crate::kv_disk::KV_DISK_NOCACHE_READ.store((value != 0) as u8, Relaxed),
         "dec_few_splits" => crate::attn::DEC_FEW_SPLITS.store((value != 0) as u8, Relaxed),
@@ -474,13 +477,13 @@ pub fn set_switch(name: &str, value: i64) -> bool {
     true
 }
 
-/// The most sessions a group round takes (`DSV41_GROUP_MAX`, default 6); more decode on plain batched steps. Window
-/// 90: group rounds 242 tok/s against 229 plain at 5 in flight, 279 against 287-290 at 8.
+/// The most sessions a group round takes (`DSV41_GROUP_MAX`, default 8 on NAX + dual-mesh TB5; ABBA-verified e36
+/// +22.9% at N=8 vs dropping to plain steps at 6).
 pub fn group_max() -> usize {
     use std::sync::atomic::Ordering::Relaxed;
     match GROUP_MAX.load(Relaxed) {
         0 => {
-            let n = std::env::var("DSV41_GROUP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(6usize).max(1);
+            let n = std::env::var("DSV41_GROUP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize).max(1);
             GROUP_MAX.store(n, Relaxed);
             n
         }
@@ -892,7 +895,12 @@ impl<'m> Engine<'m> {
                 if let Some(l) = self.live.get_mut(k).and_then(|l| l.take()) {
                     if timed() && l.rounds > 0 {
                         let p = &l.pol;
-                        eprintln!("[serve-time] slot {slot} done: {} drafter rounds committed {} tokens in {:.2} s ({:.1} tok/s alone); {} rounds drafted ({} skipped by the policy), {} drafts verified, {} accepted ({:.1} predicted); a draft {:.1} ms; a verify of 1 / 2 / 4 / 6 rows {:.1} / {:.1} / {:.1} / {:.1} ms",
+                        let tree_note = if p.tree_branched > 0 {
+                            format!("; tree {} branched, {} alt-hits (+{} tok)", p.tree_branched, p.tree_hits, p.tree_rescued)
+                        } else {
+                            String::new()
+                        };
+                        eprintln!("[serve-time] slot {slot} done: {} drafter rounds committed {} tokens in {:.2} s ({:.1} tok/s alone); {} rounds drafted ({} skipped by the policy), {} drafts verified, {} accepted ({:.1} predicted){tree_note}; a draft {:.1} ms; a verify of 1 / 2 / 4 / 6 rows {:.1} / {:.1} / {:.1} / {:.1} ms",
                             l.rounds, l.committed, l.since.elapsed().as_secs_f64(), l.committed as f64 / l.since.elapsed().as_secs_f64().max(1e-9),
                             p.drafted - l.drafted0, p.drafting.skipped, p.verified, p.accepted, p.predicted, p.draft_ms, p.cost.ms(1, 1), p.cost.ms(1, 2), p.cost.ms(1, 4), p.cost.ms(1, 6));
                     }
@@ -1386,6 +1394,8 @@ impl<'m> Engine<'m> {
         let tm = std::time::Instant::now();
         if slots.len() == 1 && self.model.dspark.is_some() {
             let k = slots[0];
+            let scratch = (0..self.sessions.len() as i32)
+                .find(|&idx| idx != k && self.sessions[idx as usize].is_none());
             let s = self.sessions[k as usize].as_mut().ok_or_else(missing)?;
             let l = self.live[k as usize].as_mut().ok_or_else(missing)?;
             // a request's first round absorbs the GPU work its prompt left queued (its draft measured 13-17 ms against
@@ -1393,7 +1403,7 @@ impl<'m> Engine<'m> {
             let before = if l.rounds == 0 { Some(l.pol.clone()) } else { None };
             let (toks, _) = match copy {
                 Some(drafts) => self.model.copy_round_with(&mut self.batch, k, s, l.last, &mut l.pol, &l.sampling, group, drafts)?,
-                None => self.model.dspark_round_with(&mut self.batch, k, s, l.last, &mut l.pol, &l.sampling, group)?,
+                None => self.model.dspark_round_with_scratch(&mut self.batch, k, scratch, s, l.last, &mut l.pol, &l.sampling, group)?,
             };
             if let Some(b) = before {
                 l.pol.cost = b.cost;

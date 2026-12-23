@@ -217,6 +217,21 @@ pub fn lone_row_tie_pm() -> u32 {
     LONE_ROW_TIE_PM.store(env_v, Relaxed);
     env_v
 }
+
+/// Minimum relative tokens/ms gain (in per mille, default 15 = 1.5%) required for a lone 2-branch speculative tree
+/// to beat the best linear plan (`tree_margin_pm` switch, `DSV41_TREE_MARGIN_PM`; sentinel `u32::MAX` = unread).
+pub static TREE_MARGIN_PM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+pub fn tree_margin_pm() -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let v = TREE_MARGIN_PM.load(Relaxed);
+    if v <= 500 {
+        return v;
+    }
+    let env_v = std::env::var("DSV41_TREE_MARGIN_PM").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(15).min(500);
+    TREE_MARGIN_PM.store(env_v, Relaxed);
+    env_v
+}
 /// The most rows a group verify buys (sessions + drafts): `MAX_GROUP_ROWS` (the arrays' size) or less, the server's
 /// `group_row_cap` switch (a reloadable policy parameter for the RSI loop, 2026-11-30).
 pub static ROW_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MAX_GROUP_ROWS);
@@ -289,6 +304,70 @@ pub fn choose_group_rows(p: &[&[f32]], cost: impl Fn(usize) -> f32) -> (Vec<u32>
         drafts[k] += 1;
     }
     (drafts, tokens[chosen])
+}
+
+/// Chooses `(take_a, take_b)` drafts for a lone 2-branch speculative tree (forking at depth 1 after committed root
+/// `t1`):
+/// - Branch A (primary): `p_a[0..]` chained probabilities for `a0, a1, ...` (`1 + take_a` verify rows).
+/// - Branch B (runner-up at depth 1, starting with `b0 != a0`): `p_b0` is the estimated `P(a0 rejected AND b0 accepted)`
+///   and `p_b_cont[0..]` are the chained continuation probabilities for `b1, b2, ...` given `b0` is accepted (`1 + take_b`
+///   verify rows in the 2-slot `step_block`).
+/// Returns `(take_a, 0)` unless a 2-branch tree beats the best linear tokens/ms rate by at least `tree_margin_pm()`.
+pub fn choose_tree_rows(
+    p_a: &[f32],
+    p_b0: f32,
+    p_b_cont: &[f32],
+    linear_cost: impl Fn(usize) -> f32,
+    tree_cost: impl Fn(usize, usize) -> f32,
+) -> (usize, usize) {
+    let cap = row_cap();
+    let max_a = p_a.len().min(cap.saturating_sub(1));
+    let mut exp_a = Vec::with_capacity(max_a + 1);
+    exp_a.push(1.0f32);
+    let mut chain = 1.0f32;
+    for &pk in p_a.iter().take(max_a) {
+        let q = if pk >= 0.0 { pk.min(1.0) } else { 0.0 };
+        chain *= q;
+        exp_a.push(exp_a[exp_a.len() - 1] + chain);
+    }
+    let lin_rate = |i: usize| exp_a[i] / linear_cost(1 + i).max(1e-3);
+    let best_lin_rate = (0..=max_a).map(lin_rate).fold(0.0f32, f32::max);
+    let tie = lone_row_tie_pm() as f32 / 1000.0;
+    let best_lin_a = (0..=max_a).find(|&i| lin_rate(i) >= best_lin_rate * (1.0 - tie)).unwrap_or(0);
+
+    if !p_b0.is_finite() || p_b0 <= 0.12 || cap < 4 || max_a == 0 {
+        return (best_lin_a, 0);
+    }
+    let max_b = (1 + p_b_cont.len()).min(cap.saturating_sub(3));
+    let mut exp_b = Vec::with_capacity(max_b + 1);
+    exp_b.push(0.0f32);
+    let mut b_chain = p_b0.clamp(0.0, 1.0);
+    exp_b.push(b_chain);
+    for &pk in p_b_cont.iter().take(max_b.saturating_sub(1)) {
+        let q = if pk >= 0.0 { pk.min(1.0) } else { 0.0 };
+        b_chain *= q;
+        exp_b.push(exp_b[exp_b.len() - 1] + b_chain);
+    }
+
+    let mut best_tree = (best_lin_a, 0usize, best_lin_rate);
+    for ta in 1..=max_a {
+        for tb in 1..=max_b {
+            let total_rows = (1 + ta) + (1 + tb);
+            if total_rows > cap {
+                continue;
+            }
+            let rate = (exp_a[ta] + exp_b[tb]) / tree_cost(1 + ta, 1 + tb).max(1e-3);
+            if rate > best_tree.2 {
+                best_tree = (ta, tb, rate);
+            }
+        }
+    }
+    let margin = tree_margin_pm() as f32 / 1000.0;
+    if best_tree.1 > 0 && best_tree.2 >= best_lin_rate * (1.0 + margin) {
+        (best_tree.0, best_tree.1)
+    } else {
+        (best_lin_a, 0)
+    }
 }
 
 /// Whether a group round drafts: one decision for the group, from what its drafted rounds bought (the plain steps

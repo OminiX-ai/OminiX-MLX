@@ -748,6 +748,19 @@ pub struct Dspark {
     pub noise: i32,
 }
 
+/// Runner-up speculative branch drafted alongside Branch A inside the Markov chain at zero extra DSpark stage cost.
+struct TreeAltDraft {
+    /// `[b0, b1, ..., b_{B-1}]` (length `B`, where `b0 != a0` is the highest-probability runner-up at stage pos 0).
+    tokens: Vec<i32>,
+    /// Calibrated confidence logits for `b1..b_{B-1}` conditioned on `b0` (length `B - 1`).
+    cont_confs: Vec<f32>,
+    /// Draft softmax probabilities of `a0` and `b0` at stage pos 0 (used to estimate conditional `p(b0 | a0 rejected)`).
+    q_a0: f32,
+    q_b0: f32,
+    /// Draft log-probabilities `[B - 1, local_cols]` for `b1..b_{B-1}` when `T > 0` ratio verification is enabled.
+    log_q_cont: Option<Array>,
+}
+
 /// A request's DSpark round policy (`policy.rs`, the server's measured-cost rules for one request): the verify's
 /// cost learned from the rounds, whether to draft at all, the draft's own cost, and counters for the report.
 #[derive(Default, Clone)]
@@ -760,6 +773,10 @@ pub struct RoundPolicy {
     pub verified: u64,
     pub accepted: u64,
     pub predicted: f64,
+    /// 2-branch lone speculative tree telemetry: rounds that verified an alt branch, alt-branch hits, rescued tokens.
+    pub tree_branched: u64,
+    pub tree_hits: u64,
+    pub tree_rescued: u64,
     /// `DSV41_DSPARK_FIXED=1`: verify every draft (the first form), no policy.
     pub fixed: bool,
 }
@@ -1254,6 +1271,24 @@ fn decode_engram_share(group: Option<&Group>) -> Option<crate::engram_store::Sha
 /// Provably lossless marginal distribution `p` with strictly higher or equal acceptance rate than Gumbel-Max.
 pub static SPEC_RATIO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
+/// Zero-extra-stage 2-branch Tree Markov drafting on lone rounds (`tree_draft` switch, `DSV41_TREE_DRAFT=0` disables,
+/// default on): reuses the already-computed 5-position DSpark logits to draft a runner-up branch `[b0, b1..]` and
+/// verifies it alongside Branch A in 1 batched `step_block` only when `policy::choose_tree_rows` beats linear.
+pub static TREE_DRAFT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn tree_draft() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match TREE_DRAFT.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_TREE_DRAFT").map(|v| v != "0").unwrap_or(false);
+            TREE_DRAFT.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
 pub fn spec_ratio() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     match SPEC_RATIO.load(Relaxed) {
@@ -1682,14 +1717,35 @@ impl Batch {
         Ok(())
     }
 
-    /// What a verify block may have to roll back for session `s` (in slot `slot`): its position, Engram history, the
-    /// compressed rows and index keys of each pooling layer and the carry arrays as they stand before the block.
+    /// A session's state before a verify block (`Batch::snapshot`), for `Batch::rollback`.
     pub fn snapshot(&self, s: &Session) -> VerifySnap {
         VerifySnap {
             position: s.position,
             history: s.history.clone(),
             carries: self.layers.iter().map(|l| l.carry.clone()).collect(),
         }
+    }
+
+    /// Copies slot `src`'s window ring and compressor carry into `dst` (used by lone 2-branch tree verification
+    /// with a guaranteed-empty scratch slot, and to commit a winning runner-up branch back into `slot`).
+    pub fn copy_slot_from(&mut self, src: i32, dst: i32) -> Result<(), Exception> {
+        use mlx_rs::ops::indexing::IndexOp;
+        if src == dst {
+            return Ok(());
+        }
+        for l in &mut self.layers {
+            let cap = l.cap;
+            let rows = l.ring.index((src * cap..(src + 1) * cap, ..));
+            let at: Vec<i32> = (dst * cap..(dst + 1) * cap).collect();
+            l.ring = crate::ffi::scatter_rows(&l.ring, &at, &rows)?;
+            if let Some(c) = l.carry.as_mut() {
+                let r = c.shape()[0] / self.slots;
+                let crows = c.index((src * r..(src + 1) * r, ..));
+                let cat: Vec<i32> = (dst * r..(dst + 1) * r).collect();
+                *c = crate::ffi::scatter_rows(c, &cat, &crows)?;
+            }
+        }
+        Ok(())
     }
 
     /// Keeps the first `keep` of the `tokens` session `s` just read as one block from `snap` on (`step_block`): the rest
@@ -2278,8 +2334,14 @@ impl RankModel {
     }
 
     fn draft_with_ex(&self, batch: &Batch, slot: i32, pos: i32, t1: i32, sampling: &Sampling, want_log_q: bool, group: Option<&Group>) -> Result<(Vec<i32>, Vec<f32>, Option<Array>), Exception> {
+        let (toks, confs, lq, _) = self.draft_with_tree_ex(batch, slot, pos, t1, sampling, want_log_q, false, group)?;
+        Ok((toks, confs, lq))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draft_with_tree_ex(&self, batch: &Batch, slot: i32, pos: i32, t1: i32, sampling: &Sampling, want_log_q: bool, want_tree: bool, group: Option<&Group>) -> Result<(Vec<i32>, Vec<f32>, Option<Array>, Option<TreeAltDraft>), Exception> {
         let t0 = std::time::Instant::now();
-        let out = self.draft_inner_ex(batch, slot, pos, t1, sampling, want_log_q, group);
+        let out = self.draft_inner_ex(batch, slot, pos, t1, sampling, want_log_q, want_tree, group);
         DRAFT_NS[0].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         DRAFT_NS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         out
@@ -2521,7 +2583,8 @@ impl RankModel {
         Ok(out)
     }
 
-    fn draft_inner_ex(&self, batch: &Batch, slot: i32, pos: i32, t1: i32, sampling: &Sampling, want_log_q: bool, group: Option<&Group>) -> Result<(Vec<i32>, Vec<f32>, Option<Array>), Exception> {
+    #[allow(clippy::too_many_arguments)]
+    fn draft_inner_ex(&self, batch: &Batch, slot: i32, pos: i32, t1: i32, sampling: &Sampling, want_log_q: bool, want_tree: bool, group: Option<&Group>) -> Result<(Vec<i32>, Vec<f32>, Option<Array>, Option<TreeAltDraft>), Exception> {
         use mlx_rs::{ops::indexing::IndexOp, Dtype};
         let ds = self.dspark.as_ref().ok_or_else(|| Exception::custom("DSpark is not loaded (DSV41_DSPARK=1)"))?;
         let b = ds.block;
@@ -2569,6 +2632,7 @@ impl RankModel {
         let keep_log_q = want_log_q && sampled;
         let dscale = if keep_log_q { draft_temp_scale() } else { 1.0 };
         let use_fused = markov_fused() && crate::noise::fused();
+        let do_tree = want_tree && split.is_none() && !use_fused && b >= 2;
         let noise = if !use_fused && sampled {
             let positions: Vec<i32> = (1..=b).map(|k| pos + k).collect();
             Some(self.keyed_noise(sampling, &positions, gathered)?)
@@ -2581,7 +2645,45 @@ impl RankModel {
         let mut cur = Array::from_slice(&[t1], &[1]);
         let (mut toks, mut confs) = (Vec::with_capacity(b as usize), Vec::with_capacity(b as usize));
         let mut log_qs: Vec<Array> = if keep_log_q { Vec::with_capacity(b as usize) } else { Vec::new() };
+        let mut alt_toks: Vec<Array> = Vec::new();
+        let mut alt_confs: Vec<Array> = Vec::new();
+        let mut alt_log_qs: Vec<Array> = Vec::new();
+        let mut root_q_ab: Option<(Array, Array)> = None;
+        let mut cur_tree: Option<Array> = None; // [2]: [cur_a, cur_b] for k >= 1
         for k in 0..b {
+            if let Some(ref cur2) = cur_tree {
+                // Zero-extra-stage 2-branch Markov step (batch=2 reuses the exact same 66 MB `markov_head` DRAM read).
+                let e = ds.markov_embed.take_axis(cur2, 0)?; // [2, rank]
+                let hk = mlx_rs::ops::broadcast_to(hout.index((k..k + 1, ..)).as_dtype(Dtype::Float32)?, &[2, hout.shape()[1]])?;
+                let c2 = mlx_rs::ops::concatenate_axis(&[hk, e.as_dtype(Dtype::Float32)?], -1)?.matmul(&ds.conf)?; // [2, 1]
+                let bias = e.matmul(head.t())?.as_dtype(Dtype::Float32)?; // [2, cols]
+                let raw = logits.index((k..k + 1, ..)).add(&bias)?; // [2, cols]
+                let (scaled, row) = if let Some(nz) = &noise {
+                    let sc = raw.multiply(&inv_t)?;
+                    let rw = sc.add(nz.index((k..k + 1, ..)))?;
+                    (Some(sc), rw)
+                } else {
+                    (None, raw)
+                };
+                let at2 = mlx_rs::ops::indexing::argmax_axis(&row, -1, false)?.as_dtype(Dtype::Int32)?; // [2]
+                if let (true, Some(sc)) = (keep_log_q, scaled.as_ref()) {
+                    let lse = sc.logsumexp_axis(-1, true)?; // [2, 1]
+                    let sc_local = if gathered && local_cols < cols {
+                        sc.index((.., self.ends.vocab_lo..self.ends.vocab_lo + local_cols))
+                    } else {
+                        sc.clone()
+                    };
+                    let lq2 = sc_local.subtract(&lse)?; // [2, local_cols]
+                    log_qs.push(lq2.index((0..1, ..)));
+                    alt_log_qs.push(lq2.index((1..2, ..)));
+                }
+                toks.push(at2.index(0..1));
+                confs.push(c2.index((0..1, ..)));
+                alt_toks.push(at2.index(1..2));
+                alt_confs.push(c2.index((1..2, ..)));
+                cur_tree = Some(at2);
+                continue;
+            }
             let e = ds.markov_embed.take_axis(&cur, 0)?; // [1, rank]
             let c = mlx_rs::ops::concatenate_axis(&[hout.index((k..k + 1, ..)).as_dtype(Dtype::Float32)?, e.as_dtype(Dtype::Float32)?], -1)?.matmul(&ds.conf)?;
             let mut lse_glob: Option<Array> = None;
@@ -2651,6 +2753,20 @@ impl RankModel {
                     };
                     log_qs.push(sc_local.subtract(&lse)?); // [1, local_cols]
                 }
+                if do_tree && k == 0 {
+                    // Find highest-probability runner-up `b0 != a0` on `raw0` (or `scaled` if sampled) and branch k=1..b.
+                    let score_ref = scaled.as_ref().unwrap_or(&row);
+                    let a0_idx = cur.reshape(&[1, 1])?;
+                    let masked = score_ref.put_along_axis(&a0_idx, &Array::from_slice(&[f32::NEG_INFINITY], &[1, 1]), -1)?;
+                    let b0_idx = mlx_rs::ops::indexing::argmax_axis(&masked, -1, true)?.as_dtype(Dtype::Int32)?; // [1, 1]
+                    let lse0 = score_ref.logsumexp_axis(-1, true)?;
+                    let q_a0 = score_ref.take_along_axis(&a0_idx, -1)?.subtract(&lse0)?.exp()?;
+                    let q_b0 = score_ref.take_along_axis(&b0_idx, -1)?.subtract(&lse0)?.exp()?;
+                    root_q_ab = Some((q_a0.reshape(&[1])?, q_b0.reshape(&[1])?));
+                    let b0 = b0_idx.reshape(&[1])?;
+                    alt_toks.push(b0.clone());
+                    cur_tree = Some(mlx_rs::ops::concatenate_axis(&[cur.clone(), b0], 0)?); // [2]
+                }
             }
             toks.push(cur.clone());
             confs.push(c);
@@ -2658,9 +2774,38 @@ impl RankModel {
         let toks = mlx_rs::ops::concatenate_axis(&toks, 0)?;
         let confs = mlx_rs::ops::concatenate_axis(&confs, 0)?.reshape(&[-1])?;
         let log_q = if keep_log_q { Some(mlx_rs::ops::concatenate_axis(&log_qs, 0)?) } else { None };
+        let alt_eval = if let Some((qa, qb)) = root_q_ab {
+            let atoks = mlx_rs::ops::concatenate_axis(&alt_toks, 0)?; // [b]
+            let aconfs = mlx_rs::ops::concatenate_axis(&alt_confs, 0)?.reshape(&[-1])?; // [b-1]
+            let alq = if keep_log_q && !alt_log_qs.is_empty() {
+                Some(mlx_rs::ops::concatenate_axis(&alt_log_qs, 0)?) // [b-1, local_cols]
+            } else {
+                None
+            };
+            Some((atoks, aconfs, qa, qb, alq))
+        } else {
+            None
+        };
         graph_count::count(&[&toks, &confs]);
         let tb = std::time::Instant::now();
-        if let Some(ref lq) = log_q {
+        if let Some((ref atoks, ref aconfs, ref qa, ref qb, ref alq)) = alt_eval {
+            if let Some(ref lq) = log_q {
+                if pend_trim() {
+                    eval([&toks, &confs, atoks, aconfs, qa, qb])?;
+                    if let Some(alq_arr) = alq {
+                        mlx_rs::transforms::async_eval([lq, alq_arr])?;
+                    } else {
+                        mlx_rs::transforms::async_eval([lq])?;
+                    }
+                } else if let Some(alq_arr) = alq {
+                    eval([&toks, &confs, atoks, aconfs, qa, qb, lq, alq_arr])?;
+                } else {
+                    eval([&toks, &confs, atoks, aconfs, qa, qb, lq])?;
+                }
+            } else {
+                eval([&toks, &confs, atoks, aconfs, qa, qb])?;
+            }
+        } else if let Some(ref lq) = log_q {
             if pend_trim() {
                 eval([&toks, &confs])?;
                 mlx_rs::transforms::async_eval([lq])?;
@@ -2671,7 +2816,14 @@ impl RankModel {
             eval([&toks, &confs])?;
         }
         DRAFT_NS[1].fetch_add(tb.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        Ok((toks.as_slice::<i32>().to_vec(), confs.as_slice::<f32>().to_vec(), log_q))
+        let alt = alt_eval.map(|(atoks, aconfs, qa, qb, alq)| TreeAltDraft {
+            tokens: atoks.as_slice::<i32>().to_vec(),
+            cont_confs: aconfs.as_slice::<f32>().to_vec(),
+            q_a0: qa.as_slice::<f32>()[0],
+            q_b0: qb.as_slice::<f32>()[0],
+            log_q_cont: alq,
+        });
+        Ok((toks.as_slice::<i32>().to_vec(), confs.as_slice::<f32>().to_vec(), log_q, alt))
     }
 
     /// Compiles what DSpark rounds launch before they are timed: a verify of every width from 1 to 6 rows on the session
@@ -3006,7 +3158,13 @@ impl RankModel {
     }
 
     pub fn dspark_round_with(&self, batch: &mut Batch, slot: i32, s: &mut Session, t1: i32, pol: &mut RoundPolicy, sampling: &Sampling, group: Option<&Group>) -> Result<(Vec<i32>, usize), Exception> {
-        self.lone_round(batch, slot, s, t1, pol, sampling, group, None)
+        self.lone_round(batch, slot, None, s, t1, pol, sampling, group, None)
+    }
+
+    /// Lone DSpark round with an optional guaranteed-empty `scratch_slot` for zero-extra-stage 2-branch tree verification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dspark_round_with_scratch(&self, batch: &mut Batch, slot: i32, scratch_slot: Option<i32>, s: &mut Session, t1: i32, pol: &mut RoundPolicy, sampling: &Sampling, group: Option<&Group>) -> Result<(Vec<i32>, usize), Exception> {
+        self.lone_round(batch, slot, scratch_slot, s, t1, pol, sampling, group, None)
     }
 
     /// Copy proposals use the same target sampler, rollback and DSpark ring commits as a normal round.
@@ -3014,10 +3172,11 @@ impl RankModel {
         if drafts.is_empty() || drafts.len() >= crate::policy::MAX_GROUP_ROWS {
             return Err(Exception::custom("copy round: invalid draft count"));
         }
-        self.lone_round(batch, slot, s, t1, pol, sampling, group, Some(drafts))
+        self.lone_round(batch, slot, None, s, t1, pol, sampling, group, Some(drafts))
     }
 
-    fn lone_round(&self, batch: &mut Batch, slot: i32, s: &mut Session, t1: i32, pol: &mut RoundPolicy, sampling: &Sampling, group: Option<&Group>, copy: Option<&[i32]>) -> Result<(Vec<i32>, usize), Exception> {
+    #[allow(clippy::too_many_arguments)]
+    fn lone_round(&self, batch: &mut Batch, slot: i32, scratch_slot: Option<i32>, s: &mut Session, t1: i32, pol: &mut RoundPolicy, sampling: &Sampling, group: Option<&Group>, copy: Option<&[i32]>) -> Result<(Vec<i32>, usize), Exception> {
         use mlx_rs::ops::indexing::IndexOp;
         let ds = self.dspark.as_ref().ok_or_else(|| Exception::custom("DSpark is not loaded (DSV41_DSPARK=1)"))?;
         let t0 = std::time::Instant::now();
@@ -3032,8 +3191,11 @@ impl RankModel {
         timeline::mark("dspark draft");
         let share = decode_engram_share(group);
         let want_ratio = spec_ratio() && copy.is_none() && sampling.temperature > 0.0;
+        // 2-branch speculative tree is opt-in and greedy-only (`T == 0`): under `T > 0` maximal-coupling residual
+        // sampling, `max(0, p(b0) - q(b0))` suppresses runner-up modes whenever `q(b0)` is large.
+        let want_tree = draft && !pol.fixed && !want_ratio && sampling.temperature == 0.0 && scratch_slot.is_some() && tree_draft();
         let pre_ids = if draft && engram_prefetch() { self.next_row_ids(&[&*s], &[t1]) } else { Vec::new() };
-        let (stage_drafts, conf, draft_log_q) = std::thread::scope(|sc| -> Result<_, Exception> {
+        let (stage_drafts, conf, draft_log_q, tree_alt) = std::thread::scope(|sc| -> Result<_, Exception> {
             let reads: Vec<_> = self.engrams.iter().zip(&pre_ids).map(|((_, _, e), r)| {
                 let src = e.source();
                 sc.spawn(move || match share {
@@ -3041,7 +3203,11 @@ impl RankModel {
                     None => src.read(r),
                 })
             }).collect();
-            let d = if draft { self.draft_with_ex(batch, slot, s.position, t1, sampling, want_ratio, group)? } else { (Vec::new(), Vec::new(), None) };
+            let d = if draft {
+                self.draft_with_tree_ex(batch, slot, s.position, t1, sampling, want_ratio, want_tree, group)?
+            } else {
+                (Vec::new(), Vec::new(), None, None)
+            };
             for h in reads {
                 h.join().map_err(|_| Exception::custom("an Engram prefetch thread panicked"))??;
             }
@@ -3058,12 +3224,30 @@ impl RankModel {
         // calibrated confidence logit, priced by the measured verify cost
         let p: Vec<f32> = conf.iter().map(|c| 1.0 / (1.0 + (-c).exp())).collect();
         let drafts = copy.unwrap_or(&stage_drafts);
-        let take = if copy.is_some() {
-            drafts.len()
+        let (take, take_b) = if copy.is_some() {
+            (drafts.len(), 0usize)
         } else if !draft {
-            0
+            (0usize, 0usize)
         } else if pol.fixed {
-            drafts.len()
+            (drafts.len(), 0usize)
+        } else if let (Some(alt), Some(_)) = (tree_alt.as_ref(), scratch_slot) {
+            let p_a0 = p.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            let p_b0 = (1.0 - p_a0) * (alt.q_b0 / (1.0 - alt.q_a0 + 1e-6)).clamp(0.0, 0.85);
+            let p_b_cont: Vec<f32> = alt.cont_confs.iter().map(|c| 1.0 / (1.0 + (-c).exp())).collect();
+            let v2 = crate::policy::policy_v2();
+            let row_ms = pol.cost.row_learned_ms();
+            let lin_cost = |rows: usize| pol.draft_ms + if v2 { pol.cost.ms_v2(1, rows) } else { pol.cost.ms(1, rows) };
+            // Branch B's duplicate root `t1` shares the exact same MoE experts with Branch A's `t1` via `moe_dedup`,
+            // so its marginal cost is ~0.35 of a distinct draft row while the `tb` unique branch rows cost full rows.
+            let tr_cost = |rows_a: usize, rows_b: usize| {
+                let eff_rows = (rows_a + rows_b.saturating_sub(1)).min(crate::policy::MAX_GROUP_ROWS);
+                pol.draft_ms + (if v2 { pol.cost.ms_v2(1, eff_rows) } else { pol.cost.ms(1, eff_rows) }) + 0.35 * row_ms
+            };
+            let (ta, tb) = crate::policy::choose_tree_rows(&p, p_b0, &p_b_cont, lin_cost, tr_cost);
+            let tr = std::time::Instant::now();
+            let agreed = rank0_says_all(group, &[ta as i32, tb as i32])?;
+            lone_tick(2, tr);
+            (agreed[0].max(0) as usize, agreed[1].max(0) as usize)
         } else {
             // a round's time is its draft and its verify: pricing the verify alone made one draft look best, and the
             // drafting check then found drafting did not pay (window 24). Under policy_v2, price verify rows from
@@ -3075,7 +3259,7 @@ impl RankModel {
             let tr = std::time::Instant::now();
             let v = rank0_says(group, picks[0] as i32)? as usize;
             lone_tick(2, tr);
-            v
+            (v, 0usize)
         };
         let drafts = &drafts[..take];
         let mut chain = 1.0f64;
@@ -3085,6 +3269,153 @@ impl RankModel {
         }
         let mut block = vec![t1];
         block.extend_from_slice(drafts);
+
+        // 2-branch speculative tree verification (uses a guaranteed-empty scratch slot for 100% bit-exact Window +
+        // Sparse CSA2 execution across all compressor ratios in ONE batched `step_block` call).
+        if let (Some(scratch), Some(alt), true) = (scratch_slot, tree_alt.as_ref(), take_b > 0 && take > 0) {
+            let mut block_b = vec![t1];
+            let alt_take = take_b.min(alt.tokens.len());
+            block_b.extend_from_slice(&alt.tokens[..alt_take]);
+            let b0 = alt.tokens[0];
+            let na = block.len();
+            let nb = block_b.len();
+            let pos0 = s.position;
+            let tb = std::time::Instant::now();
+            batch.copy_slot_from(slot, scratch)?;
+            let s_b = s.clone();
+            let snap_a = batch.snapshot(s);
+            let snap_b = batch.snapshot(&s_b);
+            let mut pair = [std::mem::replace(s, self.session()), s_b];
+            let (logits, mh) = self.step_block(batch, &[slot, scratch], &mut pair, &[block.clone(), block_b.clone()], &ds.targets, group)?;
+            let use_ratio = want_ratio && draft_log_q.is_some();
+            // For verification we only need Branch A's `na` rows (`0..na`) and Branch B's continuation rows (`na+1..na+nb`).
+            let verify_logits = if nb > 1 {
+                mlx_rs::ops::concatenate_axis(&[logits.index((0..na as i32, ..)), logits.index(((na + 1) as i32..(na + nb) as i32, ..))], 0)?
+            } else {
+                logits.index((0..na as i32, ..))
+            };
+            let block_b_tail = block_b[1..].to_vec(); // [b0, b1, ...]
+            let v_blocks = [block.clone(), block_b_tail];
+            let v_samplings = [*sampling, *sampling];
+            let v_pos = [pos0, pos0 + 1];
+            let v_qs = [draft_log_q.as_ref(), alt.log_q_cont.as_ref()];
+            let positions: Vec<i32> = if use_ratio {
+                Vec::new()
+            } else {
+                (1..=na as i32).map(|k| pos0 + k).chain((1..nb as i32).map(|k| pos0 + 1 + k)).collect()
+            };
+            let early_ratio = if use_ratio && sample_first() {
+                Some(self.verify_ratio_start(&verify_logits, &v_blocks, &v_samplings, &v_pos, &v_qs, group)?)
+            } else {
+                None
+            };
+            let early = if !use_ratio && sample_first() {
+                Some(self.sample_start(&verify_logits, sampling, &positions, group)?)
+            } else {
+                None
+            };
+            lone_tick(3, tb);
+            let tw = std::time::Instant::now();
+            let (emitted, a, b_won) = if use_ratio {
+                let p = match early_ratio {
+                    Some(p) => p,
+                    None => self.verify_ratio_start(&verify_logits, &v_blocks, &v_samplings, &v_pos, &v_qs, group)?,
+                };
+                let mut vs = self.verify_ratio_end(p, &v_blocks, &v_samplings, &v_pos, &v_qs, group)?;
+                let (em_b_tail, acc_b_tail) = vs.pop().expect("branch b");
+                let (em_a, acc_a) = vs.pop().expect("branch a");
+                if acc_a == 0 && em_a.first().copied() == Some(b0) {
+                    let mut em = Vec::with_capacity(1 + em_b_tail.len());
+                    em.push(b0);
+                    em.extend_from_slice(&em_b_tail);
+                    (em, 1 + acc_b_tail, true)
+                } else {
+                    (em_a, acc_a, false)
+                }
+            } else {
+                let best = match early {
+                    Some(p) => self.sample_end(p)?,
+                    None => self.sample_of(&verify_logits, sampling, &positions, group)?,
+                };
+                let best_a = &best[..na];
+                let best_b_tail = &best[na..];
+                if best_a[0] == drafts[0] {
+                    let mut a = 1;
+                    while a < drafts.len() && drafts[a] == best_a[a] {
+                        a += 1;
+                    }
+                    (best_a[..a + 1].to_vec(), a, false)
+                } else if best_a[0] == b0 {
+                    let b_cont = &block_b[2..];
+                    let mut ab = 0;
+                    while ab < b_cont.len() && b_cont[ab] == best_b_tail[ab] {
+                        ab += 1;
+                    }
+                    let mut em = Vec::with_capacity(2 + ab);
+                    em.push(b0);
+                    em.extend_from_slice(&best_b_tail[..ab + 1]);
+                    (em, 1 + ab, true)
+                } else {
+                    (vec![best_a[0]], 0, false)
+                }
+            };
+            lone_tick(4, tw);
+            timeline::mark("dspark commit");
+            let t2 = std::time::Instant::now();
+            let keep = a + 1;
+            let verify_ms = (t2 - t1_).as_secs_f32() * 1e3;
+            let eff_rows = (na + nb.saturating_sub(1)).min(crate::policy::MAX_GROUP_ROWS);
+            pol.cost.sample(1, eff_rows, verify_ms);
+            pol.tree_branched += 1;
+            if b_won {
+                pol.tree_hits += 1;
+                pol.tree_rescued += a as u64;
+            }
+            if draft && !pol.fixed {
+                let plain = pol.cost.plain_ms(1);
+                pol.drafting.record(a as f32 * plain, pol.draft_ms + (verify_ms - plain).max(0.0));
+            }
+            pol.verified += (take + alt_take) as u64;
+            pol.accepted += a as u64;
+            if b_won {
+                let [_, mut sb] = pair;
+                if keep < nb {
+                    batch.rollback(self, scratch, &mut sb, &snap_b, &block_b, keep)?;
+                }
+                batch.copy_slot_from(scratch, slot)?;
+                *s = sb;
+                if let Some(mh) = mh {
+                    batch.commit_main(self, slot, pos0, &mh.index((na as i32..(na + keep) as i32, ..)))?;
+                }
+            } else {
+                let [mut sa, _] = pair;
+                if keep < na {
+                    batch.rollback(self, slot, &mut sa, &snap_a, &block, keep)?;
+                }
+                *s = sa;
+                if let Some(mh) = mh {
+                    batch.commit_main(self, slot, pos0, &mh.index((..keep as i32, ..)))?;
+                }
+            }
+            static LAZY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*LAZY.get_or_init(|| std::env::var("DSV41_ROUND_LAZY").is_ok()) {
+                let mut pend: Vec<&Array> = batch.stage_rings.iter().collect();
+                for l in &batch.layers {
+                    pend.push(&l.ring);
+                    if let Some(c) = &l.carry {
+                        pend.push(c);
+                    }
+                }
+                pend.extend(s.pending());
+                mlx_rs::transforms::async_eval(pend)?;
+            }
+            let t3 = std::time::Instant::now();
+            for (i, d) in [t1_ - t0, t2 - t1_, t3 - t2].iter().enumerate() {
+                ROUND_NS[i].fetch_add(d.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Ok((emitted, a));
+        }
+
         let tb = std::time::Instant::now();
         let snap = batch.snapshot(s);
         let pos0 = s.position;

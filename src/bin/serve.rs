@@ -410,6 +410,7 @@ struct Request {
     copy_history: Option<CopyHistory>,
     copy_proposed: usize,
     copy_accepted: usize,
+    copy_shared_proposed: usize,
     /// Unlocked after a verified 16-token copy hit (lets `copy_min_match < 16` shorten matches during real edits
     /// without causing false-positive 8-token triggers or extra prompt indexing on prose).
     copy_armed: bool,
@@ -422,6 +423,9 @@ struct Request {
 const COPY_MATCH: usize = 16;
 const COPY_SHORT: usize = 8;
 const COPY_POS_CAP: usize = 8;
+const SHARED_COPY_SEP: i32 = -1;
+const SHARED_COPY_GEN_MAX: usize = 131_072;
+const SHARED_COPY_REQ_CAP: usize = 32_768;
 
 /// Fixed-capacity inline ring of the last 4 positions where an n-gram occurred (zero heap allocation per entry).
 #[derive(Clone, Copy, Default)]
@@ -543,6 +547,58 @@ impl CopyHistory {
         None
     }
 
+    fn tail(&self, max_len: usize) -> &[i32] {
+        &self.tokens[self.tokens.len().saturating_sub(max_len)..]
+    }
+
+    /// Cross-session exact-16-token lookup against an external `tail` (up to 64 tokens backward match),
+    /// stopping at segment separator sentinels (`< 0`) so proposals never cross request boundaries.
+    fn draft_v2_for_tail(&self, tail: &[i32], limit: usize) -> Option<(&[i32], usize)> {
+        const MAX_BACK: usize = 64;
+        if tail.len() < COPY_MATCH || limit < 4 {
+            return None;
+        }
+        let key: [i32; COPY_MATCH] = tail[tail.len() - COPY_MATCH..].try_into().ok()?;
+        let starts = self.following.get(&key)?;
+        let n = self.tokens.len();
+        let mut best: Option<(usize, usize, usize)> = None; // (matched, start, avail)
+        for start in starts.iter_rev() {
+            let max_avail = limit.min(n - start);
+            let avail = self.tokens[start..start + max_avail]
+                .iter()
+                .position(|&t| t < 0)
+                .unwrap_or(max_avail);
+            if avail < 4 {
+                continue;
+            }
+            let mut m = COPY_MATCH;
+            while m < MAX_BACK
+                && start > m
+                && tail.len() > m
+                && self.tokens[start - 1 - m] >= 0
+                && self.tokens[start - 1 - m] == tail[tail.len() - 1 - m]
+            {
+                m += 1;
+            }
+            if best.is_none_or(|(bm, _, _)| m > bm) {
+                best = Some((m, start, avail));
+                if m >= MAX_BACK {
+                    break;
+                }
+            }
+        }
+        let (matched, start, avail) = best?;
+        let cap = if matched >= 32 {
+            limit
+        } else if matched >= 24 {
+            limit.min(10)
+        } else {
+            limit.min(6)
+        };
+        let len = cap.min(avail);
+        (len >= 4).then(|| (&self.tokens[start..start + len], matched))
+    }
+
     /// `copy_v2` suffix lookup: scans up to 8 recent occurrences per match key and selects the occurrence with the
     /// longest backward match (up to 64 tokens), returning `(draft_tokens, matched_len)` so the caller can calibrate
     /// both draft width and survival probability.
@@ -645,6 +701,64 @@ fn optimal_lone_copy_len(p: f32, avail: usize, plain_ms: f32, row_ms: f32) -> (u
         }
     }
     (best_k, best_rate)
+}
+
+/// Bounded 2-generation rotating cross-session copy-drafting index (CPU-only, ~8-14 MB RAM, 0 GPU RAM).
+/// Ingests completed requests' prompts and outputs (respecting `no_cache`) so multi-turn coding agents and
+/// sibling sessions hit verbatim copy-drafting across turns/sessions without re-sending the entire file.
+struct SharedCopyPool {
+    active: CopyHistory,
+    prev: CopyHistory,
+    max_gen_tokens: usize,
+}
+
+impl Default for SharedCopyPool {
+    fn default() -> Self {
+        Self::new(SHARED_COPY_GEN_MAX)
+    }
+}
+
+impl SharedCopyPool {
+    fn new(max_gen_tokens: usize) -> Self {
+        Self {
+            active: CopyHistory::default(),
+            prev: CopyHistory::default(),
+            max_gen_tokens: max_gen_tokens.max(COPY_MATCH + 8),
+        }
+    }
+
+    fn ingest_slice(&mut self, toks: &[i32]) {
+        if toks.len() < COPY_MATCH + 4 {
+            return;
+        }
+        let slice = if toks.len() > SHARED_COPY_REQ_CAP {
+            &toks[toks.len() - SHARED_COPY_REQ_CAP..]
+        } else {
+            toks
+        };
+        if !self.active.tokens.is_empty() && self.active.tokens.len() + slice.len() + 1 > self.max_gen_tokens {
+            self.prev = std::mem::take(&mut self.active);
+        }
+        if !self.active.tokens.is_empty() {
+            self.active.push(SHARED_COPY_SEP);
+        }
+        for &t in slice {
+            if t >= 0 {
+                self.active.push(t);
+            }
+        }
+    }
+
+    fn draft_v2(&self, tail: &[i32], limit: usize) -> Option<(&[i32], usize)> {
+        let a = self.active.draft_v2_for_tail(tail, limit);
+        let p = self.prev.draft_v2_for_tail(tail, limit);
+        match (a, p) {
+            (Some(aa), Some(pp)) => Some(if pp.1 > aa.1 { pp } else { aa }),
+            (Some(aa), None) => Some(aa),
+            (None, Some(pp)) => Some(pp),
+            (None, None) => None,
+        }
+    }
 }
 
 struct Entry {
@@ -2018,6 +2132,7 @@ fn admitted(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, toke
         copy_history,
         copy_proposed: 0,
         copy_accepted: 0,
+        copy_shared_proposed: 0,
         copy_armed: false,
         copy_ema: 0.85,
         copy_verified_ema_n: 0,
@@ -2198,6 +2313,8 @@ fn scheduler(
     let mut group_copy_width = envu("DSV41_GROUP_COPY_WIDTH", 10).min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS - 1);
     let mut copy_min_match = envu("DSV41_COPY_MIN_MATCH", COPY_SHORT).clamp(COPY_SHORT, COPY_MATCH);
     let mut copy_v2 = std::env::var("DSV41_COPY_V2").map(|v| v != "0").unwrap_or(true);
+    let mut shared_copy = std::env::var("DSV41_SHARED_COPY").map(|v| v != "0").unwrap_or(true);
+    let mut shared_copy_pool = SharedCopyPool::default();
     // short requests first (`DSV41_SHORT_FIRST=1` or the `short_first` switch; off by default until measured, 2026-11-30):
     // a waiting job with at most `short_max` tokens to read (`DSV41_SHORT_MAX`, 4,096) is admitted ahead of longer
     // waiting jobs, each of which goes next once passed `short_bypass` times (`DSV41_SHORT_BYPASS`, 4)
@@ -2382,6 +2499,8 @@ fn scheduler(
                 copy_min_match = (value.max(0) as usize).clamp(COPY_SHORT, COPY_MATCH);
             } else if name == "copy_v2" {
                 copy_v2 = value != 0;
+            } else if name == "shared_copy" {
+                shared_copy = value != 0;
             } else if name == "cache_prune" {
                 sch.prune = value != 0;
             } else if name == "cache_budget" {
@@ -2688,6 +2807,9 @@ fn scheduler(
                             return Err(e);
                         }
                     }
+                    if shared_copy && !job.no_cache {
+                        shared_copy_pool.ingest_slice(&job.prompt);
+                    }
                     log(&format!(
                         "warm-prefix: {} tokens ({} cached via {kv_tier}, {} newly warmed) in {:.2} s",
                         job.prompt.len(),
@@ -2776,8 +2898,25 @@ fn scheduler(
             if live[k].done.is_some() {
                 let mut r = live.remove(k);
                 run(eng, workers, &Op::Free { slot: r.slot }, group)?;
+                if shared_copy && !r.job.no_cache {
+                    if let Some(ref h) = r.copy_history {
+                        shared_copy_pool.ingest_slice(&h.tokens);
+                    } else {
+                        let mut full = Vec::with_capacity(r.job.prompt.len() + r.unindexed.len());
+                        full.extend_from_slice(&r.job.prompt);
+                        full.extend_from_slice(&r.unindexed);
+                        shared_copy_pool.ingest_slice(&full);
+                    }
+                }
                 if r.copy_proposed > 0 {
-                    log(&format!("copy drafts for slot {}: {}/{} accepted", r.slot, r.copy_accepted, r.copy_proposed));
+                    if r.copy_shared_proposed > 0 {
+                        log(&format!(
+                            "copy drafts for slot {}: {}/{} accepted ({} from shared pool)",
+                            r.slot, r.copy_accepted, r.copy_proposed, r.copy_shared_proposed
+                        ));
+                    } else {
+                        log(&format!("copy drafts for slot {}: {}/{} accepted", r.slot, r.copy_accepted, r.copy_proposed));
+                    }
                 }
                 let (reasoning, content) = r.split.finish();
                 let content = if r.job.stop.is_empty() { content } else { std::mem::take(&mut r.held) + &content };
@@ -2827,8 +2966,26 @@ fn scheduler(
             } else {
                 copy_min_match
             };
-            let matched_draft = if copy_v2 {
-                history.draft_v2(limit, eff_min).and_then(|(d, mlen)| {
+            let mut used_shared = false;
+            let matched_draft: Option<Vec<i32>> = if copy_v2 {
+                let own = history.draft_v2(limit, eff_min).map(|(d, m)| (d.to_vec(), m));
+                let best_v2 = if shared_copy && own.as_ref().map_or(true, |(_, m)| *m < 24) {
+                    match (own, shared_copy_pool.draft_v2(history.tail(64), limit)) {
+                        (Some((_, om)), Some((sd, sm))) if sm > om => {
+                            used_shared = true;
+                            Some((sd.to_vec(), sm))
+                        }
+                        (Some(o), _) => Some(o),
+                        (None, Some((sd, sm))) => {
+                            used_shared = true;
+                            Some((sd.to_vec(), sm))
+                        }
+                        (None, None) => None,
+                    }
+                } else {
+                    own
+                };
+                best_v2.and_then(|(d, mlen)| {
                     let p = copy_v2_prob(mlen, r.copy_ema, r.copy_verified_ema_n, r.copy_streak);
                     // On lone rounds, skip noisy sub-16-token matches unless an active high-confidence streak is
                     // underway; otherwise DSpark (~84% acceptance, ~205 tok/s) strictly outperforms short copies.
@@ -2842,14 +2999,18 @@ fn scheduler(
                         return None;
                     }
                     let take = opt_k.max(4).min(d.len());
-                    Some(&d[..take])
+                    Some(d[..take].to_vec())
                 })
             } else {
-                history.draft_min(limit, eff_min)
+                history.draft_min(limit, eff_min).map(|d| d.to_vec())
             };
             if let Some(drafts) = matched_draft {
-                op = Op::CopyStep { slot: r.slot, drafts: drafts.to_vec() };
-                r.copy_proposed += drafts.len();
+                let n_prop = drafts.len();
+                op = Op::CopyStep { slot: r.slot, drafts };
+                r.copy_proposed += n_prop;
+                if used_shared {
+                    r.copy_shared_proposed += n_prop;
+                }
             }
         } else if group_copy_width > 0 && n_live >= 2 && n_live <= deepseek_v41_mlx::serve::group_max().min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS) {
             let mut copies: Vec<Vec<i32>> = Vec::with_capacity(n_live);
@@ -2868,9 +3029,30 @@ fn scheduler(
                     copy_min_match
                 };
                 if copy_v2 {
-                    if let Some((drafts, mlen)) = history.draft_v2(limit, eff_min) {
+                    let own = history.draft_v2(limit, eff_min).map(|(d, m)| (d.to_vec(), m));
+                    let mut used_shared = false;
+                    let best_v2 = if shared_copy && own.as_ref().map_or(true, |(_, m)| *m < 24) {
+                        match (own, shared_copy_pool.draft_v2(history.tail(64), limit)) {
+                            (Some((_, om)), Some((sd, sm))) if sm > om => {
+                                used_shared = true;
+                                Some((sd.to_vec(), sm))
+                            }
+                            (Some(o), _) => Some(o),
+                            (None, Some((sd, sm))) => {
+                                used_shared = true;
+                                Some((sd.to_vec(), sm))
+                            }
+                            (None, None) => None,
+                        }
+                    } else {
+                        own
+                    };
+                    if let Some((drafts, mlen)) = best_v2 {
                         let p = copy_v2_prob(mlen, r.copy_ema, r.copy_verified_ema_n, r.copy_streak);
-                        copies.push(drafts.to_vec());
+                        if used_shared {
+                            r.copy_shared_proposed += drafts.len();
+                        }
+                        copies.push(drafts);
                         probs.push(p);
                         group_copy_slots.push(true);
                         any = true;
@@ -3268,13 +3450,14 @@ fn is_known_switch(name: &str) -> bool {
         "wo_a_nax16", "draft_wo_a_tile", "head_nax", "gate_rows", "dec_few_splits",
         "k4_max_rows", "no_kv16", "pend_trim", "ratio_fused", "markov_fused",
         "wq_b_nax", "in_proj_nax", "ced_extra",
-        "skip_stable_logits", "group_len_4", "copy_v2", "cache_prune",
+        "skip_stable_logits", "group_len_4", "copy_v2", "shared_copy", "cache_prune",
+        "tree_draft", "tree_margin_pm",
         "kv_disk", "kv_disk_flush", "kv_disk_nocache_read", "cache_budget",
         "kv_disk_mb", "kv_disk_gb", "kv_disk_striped",
         "kv_ram_stripe", "kv_ram_stripe_mb", "kv_fp4",
         "kv_disk_threads", "kv_disk_prefetch", "kv_disk_evict_save",
         "swa_replay", "swa_replay_window", "swa_replay_min",
-        "wo_b_nax", "moe_no_post", "moe_dedup", "topk_whole_bpt",
+        "wo_b_nax", "moe_no_post", "moe_dedup", "moe_up_q", "topk_whole_bpt",
         "engram_wkv_nax", "main_proj_nax", "prompt_groups_min",
         "shared_nax", "idx_shared", "hc_stage_v2", "wq_b_sk", "head_sk", "draft_head_fp8",
         "prefix_coalesce", "coalesce_min", "oasp_preempt", "preempt_chunk", "starvation_ms",
@@ -5156,6 +5339,40 @@ mod tests {
     }
 
     #[test]
+    fn shared_copy_pool_matches_across_sessions_isolates_segments_and_rotates() {
+        let mut pool = super::SharedCopyPool::new(80);
+        // Session 1 ingests a 48-token code span.
+        let seg1: Vec<i32> = (1000..1048).collect();
+        pool.ingest_slice(&seg1);
+        // Session 2 has only the first 32 tokens in its tail and wants the next 14 tokens.
+        let tail_s2: Vec<i32> = (1000..1032).collect();
+        let (drafts, mlen) = pool.draft_v2(&tail_s2, 14).expect("cross-session match");
+        assert_eq!(mlen, 32);
+        assert_eq!(drafts, &(1032..1046).collect::<Vec<_>>()[..]);
+
+        // Segment isolation: ingest a second 48-token segment -> triggers rotation (seg1 -> prev, seg2 -> active)
+        // AND trailing end of seg1 must never bleed into start of seg2.
+        let seg2: Vec<i32> = (2000..2048).collect();
+        pool.ingest_slice(&seg2);
+        // seg1 is still reachable from `prev`.
+        let (d_prev, m_prev) = pool.draft_v2(&tail_s2, 14).expect("prev-generation match");
+        assert_eq!(m_prev, 32);
+        assert_eq!(d_prev, &(1032..1046).collect::<Vec<_>>()[..]);
+        // Tail at the very end of seg1 (only 2 tokens left before segment end) must NOT propose into seg2 or `-1`.
+        let tail_end: Vec<i32> = (1030..1046).collect();
+        assert_eq!(pool.draft_v2(&tail_end, 14), None);
+
+        // Ingesting a third segment into `active` keeps `seg2` + `seg3` bounded and evicts `seg1`.
+        let seg3: Vec<i32> = (3000..3048).collect();
+        pool.ingest_slice(&seg3);
+        assert_eq!(pool.draft_v2(&tail_s2, 14), None, "evicted generation must drop oldest segment");
+        let tail_s3: Vec<i32> = (3000..3024).collect();
+        let (d3, m3) = pool.draft_v2(&tail_s3, 14).expect("active-generation match");
+        assert_eq!(m3, 24);
+        assert_eq!(d3, &(3024..3034).collect::<Vec<_>>()[..]);
+    }
+
+    #[test]
     fn cache_prune_evicts_superseded_ancestors_before_leaves() {
         let mut s = sch(200, 10, &[(1, 80, 1), (2, 80, 5), (3, 40, 2)]);
         s.prune = true;
@@ -5173,9 +5390,10 @@ mod tests {
             "wo_a_nax16", "draft_wo_a_tile", "head_nax", "gate_rows", "dec_few_splits",
             "k4_max_rows", "no_kv16", "pend_trim", "ratio_fused", "markov_fused",
             "wq_b_nax", "in_proj_nax", "ced_extra",
-            "skip_stable_logits", "group_len_4", "copy_v2", "cache_prune",
+            "skip_stable_logits", "group_len_4", "copy_v2", "shared_copy", "cache_prune",
+            "tree_draft", "tree_margin_pm",
             "kv_disk", "kv_disk_flush", "kv_disk_nocache_read", "cache_budget",
-            "wo_b_nax", "moe_no_post", "moe_dedup", "topk_whole_bpt", "lone_row_tie",
+            "wo_b_nax", "moe_no_post", "moe_dedup", "moe_up_q", "topk_whole_bpt", "lone_row_tie",
         ] {
             assert!(super::is_known_switch(name), "{name} missing from /x/set allowlist");
         }
@@ -5187,7 +5405,8 @@ mod tests {
             "skip_stable_logits", "group_len_4", "kv_disk", "kv_disk_nocache_read",
             "kv_disk_mb", "kv_disk_gb", "kv_disk_striped", "kv_ram_stripe", "kv_ram_stripe_mb",
             "kv_disk_threads", "kv_disk_prefetch", "kv_disk_evict_save",
-            "wo_b_nax", "moe_no_post", "moe_dedup", "topk_whole_bpt", "lone_row_tie",
+            "wo_b_nax", "moe_no_post", "moe_dedup", "moe_up_q", "topk_whole_bpt", "lone_row_tie",
+            "tree_draft", "tree_margin_pm",
         ] {
             assert!(deepseek_v41_mlx::serve::set_switch(name, 1), "{name} missing from serve::set_switch");
             assert!(super::is_known_switch(name), "{name} missing from /x/set allowlist");
@@ -5195,6 +5414,9 @@ mod tests {
         // Keep defaults aligned after probing switches
         let _ = deepseek_v41_mlx::serve::set_switch("kv_disk_striped", 1);
         let _ = deepseek_v41_mlx::serve::set_switch("kv_ram_stripe", 1);
+        let _ = deepseek_v41_mlx::serve::set_switch("tree_draft", 0);
+        let _ = deepseek_v41_mlx::serve::set_switch("tree_margin_pm", 15);
+        let _ = deepseek_v41_mlx::serve::set_switch("moe_up_q", 0);
     }
 
     #[test]
