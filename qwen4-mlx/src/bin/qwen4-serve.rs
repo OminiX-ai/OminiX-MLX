@@ -1224,6 +1224,58 @@ fn emit_stream_tokens<T: Qwen4TokenizerProtocol>(
     true
 }
 
+/// Prefill `tokens` into `model` / `cache` / `dec` in bounded chunks (`<= chunk_size`, default 512)
+/// so long prompts never allocate >~3 GiB of transient prefill activations (prevents >100 GiB wired spikes
+/// when co-hosted on `ms004` alongside 2x TP=2 DeepSeek-V4.1-Flash).
+fn prefill_mtp_chunked(
+    dec: &mut MtpSpeculativeDecoder,
+    model: &mut qwen4_mlx::Qwen4Model,
+    cache: &mut Qwen4Cache,
+    initial_snap: Option<&MtpDecoderSnapshot>,
+    tokens: &[u32],
+    chunk_size: usize,
+) -> Result<u32, String> {
+    let cs = chunk_size.max(64);
+    if tokens.len() <= cs {
+        return match initial_snap {
+            Some(snap) => dec
+                .prefill_from_snapshot(model, cache, snap, tokens)
+                .map_err(|e| e.to_string()),
+            None => dec.prefill(model, cache, tokens).map_err(|e| e.to_string()),
+        };
+    }
+    let mut cur_snap = initial_snap.cloned();
+    let mut offset = 0usize;
+    let mut last_tok = 0u32;
+    while offset < tokens.len() {
+        let end = (offset + cs).min(tokens.len());
+        let slice = &tokens[offset..end];
+        last_tok = match cur_snap.as_ref() {
+            Some(snap) => dec
+                .prefill_from_snapshot(model, cache, snap, slice)
+                .map_err(|e| e.to_string())?,
+            None => dec.prefill(model, cache, slice).map_err(|e| e.to_string())?,
+        };
+        offset = end;
+        if offset < tokens.len() {
+            cache.materialize_for_snapshot().map_err(|e| e.to_string())?;
+            let mut snap = dec.snapshot_state();
+            snap.materialize_for_snapshot().map_err(|e| e.to_string())?;
+            clear_cache();
+            cur_snap = Some(snap);
+        }
+    }
+    Ok(last_tok)
+}
+
+fn prefill_chunk_size() -> usize {
+    std::env::var("QWEN4_PREFILL_CHUNK")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(512)
+        .max(64)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = parse_args()?;
     if cfg.memory_limit_gb > 0 {
@@ -1418,14 +1470,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let mut cur_snap = mtp_snap;
                                 for &cp in &checkpoints {
                                     if cp > cur_pos {
-                                        let _ = dec
-                                            .prefill_from_snapshot(
-                                                &mut model,
-                                                &mut c,
-                                                &cur_snap,
-                                                &prompt_ids[cur_pos..cp],
-                                            )
-                                            .map_err(|e| e.to_string())?;
+                                        let _ = prefill_mtp_chunked(
+                                            dec,
+                                            &mut model,
+                                            &mut c,
+                                            Some(&cur_snap),
+                                            &prompt_ids[cur_pos..cp],
+                                            prefill_chunk_size(),
+                                        )?;
                                         cur_snap = dec.snapshot_state();
                                         prefix_cache.insert(
                                             prompt_ids[..cp].to_vec(),
@@ -1436,14 +1488,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         cur_pos = cp;
                                     }
                                 }
-                                let tok = dec
-                                    .prefill_from_snapshot(
-                                        &mut model,
-                                        &mut c,
-                                        &cur_snap,
-                                        &prompt_ids[cur_pos..],
-                                    )
-                                    .map_err(|e| e.to_string())?;
+                                let tok = prefill_mtp_chunked(
+                                    dec,
+                                    &mut model,
+                                    &mut c,
+                                    Some(&cur_snap),
+                                    &prompt_ids[cur_pos..],
+                                    prefill_chunk_size(),
+                                )?;
                                 (c, tok)
                             }
                         } else {
@@ -1452,20 +1504,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let mut cur_snap: Option<MtpDecoderSnapshot> = None;
                             for &cp in &checkpoints {
                                 if cp > cur_pos {
-                                    if let Some(ref snap) = cur_snap {
-                                        let _ = dec
-                                            .prefill_from_snapshot(
-                                                &mut model,
-                                                &mut c,
-                                                snap,
-                                                &prompt_ids[cur_pos..cp],
-                                            )
-                                            .map_err(|e| e.to_string())?;
-                                    } else {
-                                        let _ = dec
-                                            .prefill(&mut model, &mut c, &prompt_ids[..cp])
-                                            .map_err(|e| e.to_string())?;
-                                    }
+                                    let _ = prefill_mtp_chunked(
+                                        dec,
+                                        &mut model,
+                                        &mut c,
+                                        cur_snap.as_ref(),
+                                        &prompt_ids[cur_pos..cp],
+                                        prefill_chunk_size(),
+                                    )?;
                                     let snap = dec.snapshot_state();
                                     prefix_cache.insert(
                                         prompt_ids[..cp].to_vec(),
@@ -1477,18 +1523,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     cur_pos = cp;
                                 }
                             }
-                            let tok = if let Some(ref snap) = cur_snap {
-                                dec.prefill_from_snapshot(
-                                    &mut model,
-                                    &mut c,
-                                    snap,
-                                    &prompt_ids[cur_pos..],
-                                )
-                                .map_err(|e| e.to_string())?
-                            } else {
-                                dec.prefill(&mut model, &mut c, &prompt_ids)
-                                    .map_err(|e| e.to_string())?
-                            };
+                            let tok = prefill_mtp_chunked(
+                                dec,
+                                &mut model,
+                                &mut c,
+                                cur_snap.as_ref(),
+                                &prompt_ids[cur_pos..],
+                                prefill_chunk_size(),
+                            )?;
                             (c, tok)
                         };
 
@@ -1520,10 +1562,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &job.events,
                             false,
                         );
+                        let mut decode_rounds = 0usize;
                         while client_alive && generated.len() < job.max_tokens {
                             let round = dec
                                 .step_round(&mut model, &mut cache)
                                 .map_err(|e| e.to_string())?;
+                            decode_rounds += 1;
+                            if decode_rounds % 64 == 0 {
+                                let _ = cache.materialize_for_snapshot();
+                                clear_cache();
+                            }
                             all_tokens.extend_from_slice(&round.tokens);
                             let mut hit_stop = false;
                             for tok in round.tokens {
@@ -1562,6 +1610,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             None,
                         );
                     }
+                    let mtp_acc_pct = dec.stats.acceptance_rate() * 100.0;
+                    let mtp_tpr = dec.stats.tokens_per_round();
                     // Release live MTP decoder buffers immediately once snapshot is materialized.
                     dec.reset();
 
@@ -1574,8 +1624,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         generated.len(),
                         t_prefill_ms,
                         (generated.len().saturating_sub(1)) as f64 / (dec_ms / 1000.0),
-                        dec.stats.acceptance_rate() * 100.0,
-                        dec.stats.tokens_per_round(),
+                        mtp_acc_pct,
+                        mtp_tpr,
                     );
                 } else {
                     let (mut cache, suffix_slice) = if let Some((hit_len, cached_c, _, _)) =
@@ -1587,14 +1637,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         (model.make_cache(), &prompt_ids[..])
                     };
 
-                    let prompt_i32: Vec<i32> = suffix_slice.iter().map(|&x| x as i32).collect();
-                    let prompt_arr = Array::from_slice(&prompt_i32, &[1, prompt_i32.len() as i32]);
-                    let logits = model
-                        .forward(&prompt_arr, &mut cache)
-                        .map_err(|e| e.to_string())?;
-                    let first_arr = sample(&logits.index((.., -1, ..)), job.temperature)
-                        .map_err(|e| e.to_string())?;
-                    eval([&first_arr]).map_err(|e| e.to_string())?;
+                    let cs = prefill_chunk_size();
+                    let mut first_arr = None;
+                    let chunks: Vec<&[u32]> = suffix_slice.chunks(cs).collect();
+                    for (ci, chunk) in chunks.iter().enumerate() {
+                        let prompt_i32: Vec<i32> = chunk.iter().map(|&x| x as i32).collect();
+                        let prompt_arr = Array::from_slice(&prompt_i32, &[1, prompt_i32.len() as i32]);
+                        let logits = model
+                            .forward(&prompt_arr, &mut cache)
+                            .map_err(|e| e.to_string())?;
+                        if ci + 1 == chunks.len() {
+                            let fa = sample(&logits.index((.., -1, ..)), job.temperature)
+                                .map_err(|e| e.to_string())?;
+                            eval([&fa]).map_err(|e| e.to_string())?;
+                            first_arr = Some(fa);
+                        } else {
+                            cache.materialize_for_snapshot().map_err(|e| e.to_string())?;
+                            clear_cache();
+                        }
+                    }
+                    let first_arr = first_arr.ok_or_else(|| "empty prompt".to_string())?;
 
                     prefix_cache.insert(prompt_ids.clone(), cache.clone(), None, None);
 
