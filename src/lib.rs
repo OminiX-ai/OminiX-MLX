@@ -20,6 +20,7 @@ pub mod gather_tops;
 pub mod hc;
 pub mod idx_score;
 pub mod in_proj;
+pub mod kdn_bridge;
 pub mod keyed;
 pub mod kv_disk;
 pub mod kv_peer;

@@ -251,6 +251,299 @@ impl Session {
         self.position = cut_pos;
         Ok(())
     }
+
+    /// Extracts one canonical LMKDN chunk (`[token_start .. token_start + token_count)`) directly
+    /// from this session's MLX unified-memory KV cache buffers (`LongKv` + `IndexerKey` on
+    /// `[2, 8, 14, 20]`, optional 40-layer `SwaWindow`, and optional odd-boundary `CarryState`),
+    /// returning contiguous evaluated BF16 MLX arrays ready for zero-copy `UnifiedSliceBridge` export.
+    pub fn extract_kdn_slot(
+        &self,
+        chunk_id: lmkdn::ChunkId,
+        token_start: usize,
+        token_count: usize,
+        include_swa: bool,
+    ) -> Result<crate::kdn_bridge::MlxUnifiedSlot, Exception> {
+        use crate::kdn_bridge::{MlxUnifiedSlot, MlxUnifiedTensor};
+        use lmkdn::dsv41::{
+            dsv41_long_layer_rows, DSV41_C2_LAYERS, DSV41_INDEXER_DIM, DSV41_LONG_KV_DIM,
+            DSV41_LONG_SOURCE_LAYERS, DSV41_SWA_DIM, DSV41_SWA_LAYER_COUNT,
+            DSV41_SWA_WINDOW_TOKENS,
+        };
+        use lmkdn::profile::KvTensorRole;
+        use mlx_rs::Dtype;
+
+        if token_count == 0 {
+            return Err(Exception::custom("kdn extract: token_count must be > 0"));
+        }
+        let end_tok = token_start
+            .checked_add(token_count)
+            .ok_or_else(|| Exception::custom("kdn extract: token range overflow"))?;
+        if end_tok > self.position.max(0) as usize {
+            return Err(Exception::custom(format!(
+                "kdn extract: token range {token_start}..{end_tok} exceeds session position {}",
+                self.position
+            )));
+        }
+        if self.sparse.len() < 21 {
+            return Err(Exception::custom(format!(
+                "kdn extract: session has only {} sparse layers (need >= 21)",
+                self.sparse.len()
+            )));
+        }
+
+        let mut to_eval: Vec<Array> = Vec::new();
+        let mut long_specs: Vec<(u16, usize, usize, usize)> = Vec::new();
+        let mut idx_specs: Vec<(u16, usize, usize, usize)> = Vec::new();
+        let mut swa_specs: Vec<(u16, usize, usize, usize)> = Vec::new();
+        let mut carry_specs: Vec<(u16, usize, usize, usize)> = Vec::new();
+
+        let prep_bf16_2d = |arr: Array| -> Result<Array, Exception> {
+            let a = if arr.dtype() == Dtype::Bfloat16 {
+                arr
+            } else {
+                arr.as_dtype(Dtype::Bfloat16)?
+            };
+            if a.is_contiguous() { Ok(a) } else { a.contiguous() }
+        };
+
+        for &layer_idx in &DSV41_LONG_SOURCE_LAYERS {
+            let li = layer_idx as usize;
+            let sp = &self.sparse[li];
+            let is_c2 = DSV41_C2_LAYERS.contains(&layer_idx);
+            let expected_rows = dsv41_long_layer_rows(layer_idx, token_count)
+                .map_err(|e| Exception::custom(format!("kdn extract: {e}")))?;
+            let row_start = if is_c2 {
+                if token_start % 2 != 0 {
+                    return Err(Exception::custom(format!(
+                        "kdn extract: C2 layer {layer_idx} requires even token_start, got {token_start}"
+                    )));
+                }
+                token_start / 2
+            } else {
+                token_start
+            };
+            let row_end = row_start + expected_rows;
+
+            let kv_view = sp.kv.view().ok_or_else(|| {
+                Exception::custom(format!("kdn extract: missing LongKv on layer {layer_idx}"))
+            })?;
+            if (kv_view.shape()[0] as usize) < row_end || (kv_view.shape()[1] as usize) != DSV41_LONG_KV_DIM {
+                return Err(Exception::custom(format!(
+                    "kdn extract: LongKv layer {layer_idx} shape {:?} cannot cover rows {row_start}..{row_end} (dim {DSV41_LONG_KV_DIM})",
+                    kv_view.shape()
+                )));
+            }
+            let kv_slice = prep_bf16_2d(kv_view.index((row_start as i32..row_end as i32, ..)))?;
+            long_specs.push((layer_idx, expected_rows, DSV41_LONG_KV_DIM, to_eval.len()));
+            to_eval.push(kv_slice);
+
+            let idx_view = sp.index_keys.view().ok_or_else(|| {
+                Exception::custom(format!("kdn extract: missing IndexerKey on layer {layer_idx}"))
+            })?;
+            if (idx_view.shape()[0] as usize) < row_end || (idx_view.shape()[1] as usize) != DSV41_INDEXER_DIM {
+                return Err(Exception::custom(format!(
+                    "kdn extract: IndexerKey layer {layer_idx} shape {:?} cannot cover rows {row_start}..{row_end} (dim {DSV41_INDEXER_DIM})",
+                    idx_view.shape()
+                )));
+            }
+            let idx_slice = prep_bf16_2d(idx_view.index((row_start as i32..row_end as i32, ..)))?;
+            idx_specs.push((layer_idx, expected_rows, DSV41_INDEXER_DIM, to_eval.len()));
+            to_eval.push(idx_slice);
+
+            if is_c2 && (end_tok % 2 != 0) {
+                if let Some((c0, _)) = &sp.carry.0 {
+                    if c0.shape()[0] >= 1 && (c0.shape()[1] as usize) == DSV41_LONG_KV_DIM {
+                        let c_arr = prep_bf16_2d(c0.index((..1, ..)))?;
+                        carry_specs.push((layer_idx, 1, DSV41_LONG_KV_DIM, to_eval.len()));
+                        to_eval.push(c_arr);
+                    }
+                }
+            }
+        }
+
+        if include_swa {
+            let n_layers = self
+                .windows
+                .len()
+                .max(self.sparse.len())
+                .min(DSV41_SWA_LAYER_COUNT as usize);
+            for li in 0..n_layers {
+                let swa_opt = self
+                    .windows
+                    .get(li)
+                    .and_then(|w| w.kv.as_ref())
+                    .or_else(|| self.sparse.get(li).and_then(|sp| sp.window.kv.as_ref()));
+                if let Some(a) = swa_opt {
+                    let total_r = a.shape()[0] as usize;
+                    if total_r > 0 && (a.shape()[1] as usize) == DSV41_SWA_DIM {
+                        let keep = total_r.min(DSV41_SWA_WINDOW_TOKENS);
+                        let trimmed = if total_r > keep {
+                            a.index(((total_r - keep) as i32.., ..))
+                        } else {
+                            a.clone()
+                        };
+                        let swa_arr = prep_bf16_2d(trimmed)?;
+                        swa_specs.push((li as u16, keep, DSV41_SWA_DIM, to_eval.len()));
+                        to_eval.push(swa_arr);
+                    }
+                }
+            }
+        }
+
+        eval(to_eval.iter())?;
+        let mut slots_arr: Vec<Option<Array>> = to_eval.into_iter().map(Some).collect();
+        let take_tensors = |specs: Vec<(u16, usize, usize, usize)>,
+                            role: KvTensorRole,
+                            pool: &mut [Option<Array>]|
+         -> Result<Vec<MlxUnifiedTensor>, Exception> {
+            specs
+                .into_iter()
+                .map(|(layer_idx, rows, dim, pos)| {
+                    let array = pool[pos].take().expect("unique tensor slot");
+                    MlxUnifiedTensor::from_evaluated_bf16(role, layer_idx, rows, dim, array)
+                        .map_err(|e| Exception::custom(format!("kdn extract: {e}")))
+                })
+                .collect()
+        };
+
+        let long_kv = take_tensors(long_specs, KvTensorRole::LongKv, &mut slots_arr)?;
+        let indexer_keys = take_tensors(idx_specs, KvTensorRole::IndexerKey, &mut slots_arr)?;
+        let swa_window = take_tensors(swa_specs, KvTensorRole::SwaWindow, &mut slots_arr)?;
+        let carry_states = take_tensors(carry_specs, KvTensorRole::CarryState, &mut slots_arr)?;
+        let swa_elided = swa_window.is_empty();
+
+        Ok(MlxUnifiedSlot {
+            chunk_id,
+            token_start,
+            token_count,
+            long_kv,
+            indexer_keys,
+            swa_window,
+            carry_states,
+            swa_elided,
+        })
+    }
+
+    /// Assembles a live MLX `Session` directly from ordered contiguous `MlxUnifiedSlot`s imported
+    /// via `UnifiedSliceBridge<MlxUnifiedKvBackend>` (`0..total_tokens`).
+    ///
+    /// When the trailing slot has `swa_window` empty (`swa_elided == true`), `windows[0..2]` and
+    /// `sparse[2..40].window` are left empty and the caller uses `SwaRecomputeHint` /
+    /// `SliceAt { pos: tail_start_offset, prev }` so MLX recomputes ONLY the 128-token SWA tail.
+    pub fn from_kdn_slots(
+        slots: &[crate::kdn_bridge::MlxUnifiedSlot],
+        num_blocks: usize,
+        num_engrams: usize,
+        history: [i64; 3],
+    ) -> Result<Self, Exception> {
+        use crate::attn::{Carry, Rows};
+        use lmkdn::dsv41::DSV41_LONG_SOURCE_LAYERS;
+        use mlx_rs::ops::concatenate_axis;
+
+        if slots.is_empty() {
+            return Err(Exception::custom("kdn assemble: empty slot list"));
+        }
+        let nb = num_blocks.max(40);
+        let mut windows = vec![WindowState::default(); nb];
+        let mut sparse = vec![SparseState::default(); nb];
+
+        let mut expected_start = 0usize;
+        for s in slots {
+            if s.token_start != expected_start {
+                return Err(Exception::custom(format!(
+                    "kdn assemble: non-contiguous slot token_start={} (expected {expected_start})",
+                    s.token_start
+                )));
+            }
+            expected_start = expected_start
+                .checked_add(s.token_count)
+                .ok_or_else(|| Exception::custom("kdn assemble: token_count overflow"))?;
+        }
+        let total_tokens = expected_start;
+
+        let mut to_eval: Vec<Array> = Vec::new();
+        let mut assembled_long: Vec<(usize, Array)> = Vec::with_capacity(DSV41_LONG_SOURCE_LAYERS.len());
+        let mut assembled_idx: Vec<(usize, Array)> = Vec::with_capacity(DSV41_LONG_SOURCE_LAYERS.len());
+
+        for &layer_idx in &DSV41_LONG_SOURCE_LAYERS {
+            let li = layer_idx as usize;
+            if li >= nb {
+                return Err(Exception::custom(format!(
+                    "kdn assemble: source layer {li} >= num_blocks {nb}"
+                )));
+            }
+            let mut l_parts: Vec<Array> = Vec::with_capacity(slots.len());
+            let mut i_parts: Vec<Array> = Vec::with_capacity(slots.len());
+            for s in slots {
+                let lt = s
+                    .long_kv
+                    .iter()
+                    .find(|t| t.layer_idx == layer_idx)
+                    .ok_or_else(|| {
+                        Exception::custom(format!(
+                            "kdn assemble: slot {} missing LongKv layer {layer_idx}",
+                            s.chunk_id.short_hex()
+                        ))
+                    })?;
+                l_parts.push(lt.array.clone());
+                let it = s
+                    .indexer_keys
+                    .iter()
+                    .find(|t| t.layer_idx == layer_idx)
+                    .ok_or_else(|| {
+                        Exception::custom(format!(
+                            "kdn assemble: slot {} missing IndexerKey layer {layer_idx}",
+                            s.chunk_id.short_hex()
+                        ))
+                    })?;
+                i_parts.push(it.array.clone());
+            }
+            let l_cat = if l_parts.len() == 1 {
+                l_parts.pop().unwrap()
+            } else {
+                concatenate_axis(&l_parts, 0)?
+            };
+            let i_cat = if i_parts.len() == 1 {
+                i_parts.pop().unwrap()
+            } else {
+                concatenate_axis(&i_parts, 0)?
+            };
+            to_eval.push(l_cat.clone());
+            to_eval.push(i_cat.clone());
+            assembled_long.push((li, l_cat));
+            assembled_idx.push((li, i_cat));
+        }
+
+        eval(to_eval.iter())?;
+        for (li, arr) in assembled_long {
+            sparse[li].kv = Rows::of(Some(arr));
+            sparse[li].carry = Carry(None);
+        }
+        for (li, arr) in assembled_idx {
+            sparse[li].index_keys = Rows::of(Some(arr));
+        }
+
+        // Install trailing SWA window tensors when transmitted (TransferPolicy::FullLossless)
+        if let Some(last) = slots.last() {
+            for t in &last.swa_window {
+                let li = t.layer_idx as usize;
+                if li < 2 && li < nb {
+                    windows[li].kv = Some(t.array.clone());
+                } else if li < nb {
+                    sparse[li].window.kv = Some(t.array.clone());
+                }
+            }
+        }
+
+        Ok(Session {
+            windows,
+            sparse,
+            history: vec![history; num_engrams],
+            main_rows: None,
+            position: total_tokens as i32,
+            all_logits: false,
+        })
+    }
 }
 
 /// Host time of decode-width steps, in nanoseconds: the engram hash lookups, the engram layers' own evaluation, building
@@ -4467,6 +4760,14 @@ impl RankModel {
             }
         }
         lcm
+    }
+
+    pub fn num_engrams(&self) -> usize {
+        self.engrams.len()
+    }
+
+    pub fn history_for_tokens(&self, prev_tokens: &[i32]) -> [i64; 3] {
+        self.hasher.history_for(prev_tokens)
     }
 
     /// Slices a cloned `Session` at `cut_pos` for partial-prefix SWA Bounded Replay, preserving global CSA2

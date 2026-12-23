@@ -8,6 +8,8 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 mlx-rs = { path = "../mlx-rs", features = ["metal", "accelerate"] }
 mlx-sys = { path = "../mlx-rs/mlx-sys" }
+lmkdn = { path = "../../LMKDN" }
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # the serving binary (`dsv41-serve`): the tokenizer and mlx-serve's DeepSeek V4.1 chat template
 tokenizers = "0.21"

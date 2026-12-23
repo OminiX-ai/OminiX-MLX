@@ -93,6 +93,9 @@ pub enum Op {
     /// Pre-warm a shared prefix into L1 KV cache entry `keep` without consuming a decode slot or sampling a token
     /// (`POST /v1/responses` `generate: false` warm-up and single-flight shared-prefix coalescing).
     WarmPrefix { from: Option<u64>, slice: Option<SliceAt>, tokens: Vec<i32>, keep: u64, vision: Option<VisionEmbeds> },
+    /// LMKDN EdgeDecode hydration: decode canonical `LMKDN001` wire frames (base64) directly into MLX
+    /// unified-memory KV cache buffers on every TP rank and install the assembled `Session` at `entry`.
+    ImportKdn { entry: u64, frames_b64: Vec<String>, history: [i64; 3] },
     /// The shapes a server meets compiled before it serves (prompt widths with and without row groups, the drafter's
     /// verify widths, batched steps of every width).
     Warm,
@@ -160,6 +163,9 @@ impl Op {
                 }
                 attach_vision(&mut o, vision);
                 o
+            }
+            Op::ImportKdn { entry, frames_b64, history } => {
+                json!({"op": "import_kdn", "entry": entry, "frames_b64": frames_b64, "history": history})
             }
             Op::Warm => json!({"op": "warm"}),
             Op::Set { name, value } => json!({"op": "set", "name": name, "value": value}),
@@ -285,6 +291,28 @@ impl Op {
                 keep: v["keep"].as_u64().ok_or("keep")?,
                 vision: vision()?,
             },
+            "import_kdn" => {
+                let frames_b64: Vec<String> = v["frames_b64"]
+                    .as_array()
+                    .ok_or("frames_b64: not a list")?
+                    .iter()
+                    .map(|x| x.as_str().map(str::to_string).ok_or_else(|| "frames_b64: not a string".to_string()))
+                    .collect::<Result<_, _>>()?;
+                let h_arr = v["history"].as_array().ok_or("history: not a list")?;
+                if h_arr.len() != 3 {
+                    return Err("history: expected 3 ints".into());
+                }
+                let history = [
+                    h_arr[0].as_i64().ok_or("history[0]: not an int")?,
+                    h_arr[1].as_i64().ok_or("history[1]: not an int")?,
+                    h_arr[2].as_i64().ok_or("history[2]: not an int")?,
+                ];
+                Op::ImportKdn {
+                    entry: v["entry"].as_u64().ok_or("entry")?,
+                    frames_b64,
+                    history,
+                }
+            }
             "warm" => Op::Warm,
             "set" => Op::Set { name: v["name"].as_str().ok_or("name")?.to_string(), value: v["value"].as_i64().ok_or("value")? },
             "quit" => Op::Quit,
@@ -485,6 +513,31 @@ impl<'m> Engine<'m> {
 
     pub fn kv_ratio_lcm(&self) -> usize {
         self.model.kv_ratio_lcm() as usize
+    }
+
+    pub fn num_engrams(&self) -> usize {
+        self.model.num_engrams()
+    }
+
+    pub fn history_for_tokens(&self, prev_tokens: &[i32]) -> [i64; 3] {
+        self.model.history_for_tokens(prev_tokens)
+    }
+
+    /// Extracts canonical 256-token LMKDN chunks from cached MLX `Session` `entry` on the single
+    /// scheduler thread and stages them into `kdn` for zero-copy export.
+    pub fn stage_cache_entry_to_kdn(
+        &self,
+        entry: u64,
+        cache_key_tokens: &[i32],
+        kdn: &crate::kdn_bridge::MlxKdnBridge,
+        ctx_id: Option<&str>,
+        include_swa_on_last: bool,
+    ) -> Result<Vec<lmkdn::ChunkId>, String> {
+        let sess = self
+            .cache
+            .get(&entry)
+            .ok_or_else(|| format!("no L1 cache session for entry {entry}"))?;
+        kdn.stage_session(sess, cache_key_tokens, ctx_id, include_swa_on_last)
     }
 
     /// Checks out a session from cache entry `from` (or fresh), optionally slicing it back to `slice.pos`
@@ -1232,6 +1285,32 @@ impl<'m> Engine<'m> {
                     }
                     Ok(vec![(0, vec![0])])
                 }
+            }
+            Op::ImportKdn { entry, frames_b64, history } => {
+                let mut slots = Vec::with_capacity(frames_b64.len());
+                for (idx, b64) in frames_b64.iter().enumerate() {
+                    let raw = crate::vision::decode_base64(b64)
+                        .map_err(|e| Exception::custom(format!("import_kdn base64[{idx}]: {e}")))?;
+                    let frame = lmkdn::KdnChunkFrame::from_bytes(&raw)
+                        .map_err(|e| Exception::custom(format!("import_kdn frame[{idx}]: {e}")))?;
+                    let decoded = lmkdn::decode_dsv41_chunk(&frame)
+                        .map_err(|e| Exception::custom(format!("import_kdn decode[{idx}]: {e}")))?;
+                    let slot = crate::kdn_bridge::MlxUnifiedSlot::from_host_chunk(
+                        &decoded.host,
+                        decoded.swa_elided,
+                    )
+                    .map_err(|e| Exception::custom(format!("import_kdn mlx slot[{idx}]: {e}")))?;
+                    slots.push(slot);
+                }
+                slots.sort_by_key(|s| s.token_start);
+                let sess = Session::from_kdn_slots(
+                    &slots,
+                    self.model.num_blocks() as usize,
+                    self.model.num_engrams(),
+                    *history,
+                )?;
+                self.cache.insert(*entry, sess);
+                Ok(vec![(1, vec![1])])
             }
             Op::Warm => {
                 self.warm(group)?;

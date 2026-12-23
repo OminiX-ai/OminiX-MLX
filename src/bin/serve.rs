@@ -7,9 +7,9 @@
 //! ranks over a TCP control channel (`DSV41_CTL`, default 127.0.0.1:59500: rank 0 listens, the others connect)
 //! before applying it itself; the others apply the same operations in the same order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -22,12 +22,20 @@ use deepseek_v41_mlx::{
         ThinkSplit, Tokens,
     },
     dist::Group,
+    kdn_bridge::{
+        build_health_payload, build_kdn_directory_payload, parse_kdn_export_body,
+        parse_kdn_import_body, MlxKdnBridge,
+    },
     model::{RankModel, Sampling},
     serve::{Engine, Op, SliceAt},
     vision::{
         preprocess_image_source, PreprocessedImage, VisionConfig, VisionEmbeds, VisionEncoder,
         IMAGE_TOKEN_ID,
     },
+};
+use lmkdn::{
+    ChunkId, DSV41_PROFILE_ID, MemoryKvStore, SwaRecomputeHint, TcpKvServer, TcpTransportConfig,
+    TransferPolicy,
 };
 use mlx_rs::error::Exception;
 use serde_json::{json, Value};
@@ -231,6 +239,23 @@ struct Job {
     cache_tokens: Option<Vec<i32>>,
     /// Serialized rank-0 Metal vision encoding request executed on the scheduler thread (keeps all MLX GPU ops single-threaded).
     encode_vision: Option<(Vec<PreprocessedImage>, Sender<Result<Vec<Arc<CachedImage>>, String>>)>,
+    /// Serialized rank-0 LMKDN KV cache install/extract operation executed strictly on the scheduler thread.
+    kdn_op: Option<KdnSchedulerOp>,
+}
+
+enum KdnSchedulerOp {
+    InstallSession {
+        prompt_tokens: Vec<i32>,
+        frames_b64: Vec<String>,
+        swa_elided: bool,
+        reply: Sender<Result<u64, String>>,
+    },
+    StageFromCache {
+        prompt_tokens: Vec<i32>,
+        ctx_id: Option<String>,
+        include_swa: bool,
+        reply: Sender<Result<Vec<ChunkId>, String>>,
+    },
 }
 
 impl Job {
@@ -606,6 +631,9 @@ struct DiskEntry {
 
 struct Scheduler {
     entries: HashMap<u64, Entry>,
+    /// L1 cache entries hydrated from LMKDN with elided SWA tails: hitting one automatically
+    /// slices at `SwaRecomputeHint::tail_start_offset` so MLX recomputes ONLY the 128-token SWA tail.
+    swa_elided_entries: HashSet<u64>,
     /// L1.5 4x cluster-striped parked host-RAM index on rank 0: entry id -> metadata + prefix tokens.
     striped_ram: HashMap<u64, DiskEntry>,
     /// O(1) prefix-bucket index over `striped_ram` (keyed by FNV-1a of first 256 tokens).
@@ -938,6 +966,7 @@ impl Scheduler {
             }
             total -= n;
             self.entries.remove(&id);
+            self.swa_elided_entries.remove(&id);
             out.push(id);
         }
         out
@@ -995,6 +1024,7 @@ impl Scheduler {
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(entry) = self.entries.remove(&id) {
+                self.swa_elided_entries.remove(&id);
                 out.push((id, entry));
             }
         }
@@ -1167,6 +1197,11 @@ fn evict_entries(
     let mut saved_any = false;
     let mut demoted_any = false;
     for (id, entry) in evicted {
+        let was_swa_elided = sch.swa_elided_entries.remove(&id);
+        if was_swa_elided {
+            run(eng, workers, &Op::Evict { entry: id }, group)?;
+            continue;
+        }
         if save_on_evict && !entry.superseded && entry.tokens.len() >= min_toks {
             let hash = deepseek_v41_mlx::kv_disk::kv_hash(eng.num_blocks(), &entry.tokens);
             if !sch.disk_entries.contains_key(&hash) {
@@ -1208,6 +1243,47 @@ struct PlanResult {
     kv_tier: &'static str,
 }
 
+/// Resolves an L1 RAM hit when the matched entry was imported via LMKDN with elided SWA rings:
+/// computes the exact `SwaRecomputeHint` tail cut so MLX recomputes ONLY the 128-token SWA tail
+/// (instead of prefilling the entire 32K–128K prompt). Returns `None` for normal full entries.
+fn plan_kdn_swa_replay_hit(
+    sch: &Scheduler,
+    stable: usize,
+    prompt: &[i32],
+    ram_from: Option<u64>,
+    ram_start: usize,
+    swa: SwaReplayCfg,
+) -> Option<PlanResult> {
+    let id = ram_from?;
+    if !sch.swa_elided_entries.contains(&id) {
+        return None;
+    }
+    let hint = SwaRecomputeHint::for_prefix(ram_start, swa.model_window);
+    let align = swa.align.max(1);
+    let cut = (hint.tail_start_offset / align) * align;
+    if cut > 0 && cut < ram_start && stable >= cut + swa.model_window && cut <= prompt.len() {
+        Some(PlanResult {
+            stable,
+            from: Some(id),
+            slice: Some(SliceAt {
+                pos: cut as i32,
+                prev: prompt[cut.saturating_sub(3)..cut].to_vec(),
+            }),
+            start: cut,
+            kv_tier: "l1_kdn_swa_replay",
+        })
+    } else {
+        // Too short to safely replay SWA window -> fall back to cold prefill.
+        Some(PlanResult {
+            stable,
+            from: None,
+            slice: None,
+            start: 0,
+            kv_tier: "cold",
+        })
+    }
+}
+
 /// 3-tier prefix lookup & restore (with optional Partial-Prefix SWA Bounded Replay):
 /// 1. L1 Hot RAM (`sch.best`, 0 ms exact)
 /// 2. L1.5 4x Cluster-Striped Parked RAM (`sch.best_striped_ram`, TB5 JACCL `all_gather`, zero SSD I/O)
@@ -1224,8 +1300,16 @@ fn plan_read_with_disk(
     job: &Job,
     swa: SwaReplayCfg,
 ) -> Result<PlanResult, Exception> {
-    let (stable, ram_from, ram_start) = plan_read(sch, job);
-    let ram_tier = if ram_start > 0 { "l1" } else { "cold" };
+    let (stable, mut ram_from, mut ram_start) = plan_read(sch, job);
+    let ram_kdn_replay = plan_kdn_swa_replay_hit(sch, stable, &job.prompt, ram_from, ram_start, swa);
+    let mut ram_slice: Option<SliceAt> = None;
+    let mut ram_tier = if ram_start > 0 { "l1" } else { "cold" };
+    if let Some(kdn_plan) = ram_kdn_replay {
+        ram_from = kdn_plan.from;
+        ram_slice = kdn_plan.slice;
+        ram_start = kdn_plan.start;
+        ram_tier = kdn_plan.kv_tier;
+    }
     if job.one_call {
         return Ok(PlanResult { stable, from: ram_from, slice: None, start: ram_start, kv_tier: "cold" });
     }
@@ -1456,13 +1540,13 @@ fn plan_read_with_disk(
     }
 
     let Some((hash, disk_len)) = disk_hit else {
-        return Ok(PlanResult { stable, from: ram_from, slice: None, start: ram_start, kv_tier: ram_tier });
+        return Ok(PlanResult { stable, from: ram_from, slice: ram_slice, start: ram_start, kv_tier: ram_tier });
     };
     if disk_len <= ram_start + 256 {
-        return Ok(PlanResult { stable, from: ram_from, slice: None, start: ram_start, kv_tier: ram_tier });
+        return Ok(PlanResult { stable, from: ram_from, slice: ram_slice, start: ram_start, kv_tier: ram_tier });
     }
     let Some(evicted) = sch.make_room_with_entries(disk_len, None) else {
-        return Ok(PlanResult { stable, from: ram_from, slice: None, start: ram_start, kv_tier: ram_tier });
+        return Ok(PlanResult { stable, from: ram_from, slice: ram_slice, start: ram_start, kv_tier: ram_tier });
     };
     evict_entries(eng, workers, group, sch, evicted, Some(&hash), None)?;
     let id = sch.next_entry;
@@ -1478,7 +1562,7 @@ fn plan_read_with_disk(
         Ok(PlanResult { stable, from: Some(id), slice: None, start: disk_len, kv_tier: "l2_striped_ssd" })
     } else {
         sch.remove_disk_entry(&hash);
-        Ok(PlanResult { stable, from: ram_from, slice: None, start: ram_start, kv_tier: ram_tier })
+        Ok(PlanResult { stable, from: ram_from, slice: ram_slice, start: ram_start, kv_tier: ram_tier })
     }
 }
 
@@ -2020,10 +2104,12 @@ fn scheduler(
     group: Option<&Group>,
     telemetry: Arc<std::sync::Mutex<EngineTelemetry>>,
     vision: Option<VisionEncoder>,
+    kdn_bridge: Arc<MlxKdnBridge>,
 ) -> Result<(), Exception> {
     let n_slots = eng.slots();
     let mut sch = Scheduler {
         entries: HashMap::new(),
+        swa_elided_entries: HashSet::new(),
         striped_ram: HashMap::new(),
         striped_buckets: HashMap::new(),
         disk_entries: HashMap::new(),
@@ -2164,6 +2250,56 @@ fn scheduler(
                 };
                 let _ = reply.send(res);
                 continue;
+            }
+            if let Some(kdn_op) = j.kdn_op {
+                match kdn_op {
+                    KdnSchedulerOp::InstallSession { prompt_tokens, frames_b64, swa_elided, reply } => {
+                        let res: Result<u64, String> = (|| {
+                            let n_toks = prompt_tokens.len();
+                            if let Some((existing_id, existing_len)) = sch.best(&prompt_tokens, n_toks) {
+                                if existing_len == n_toks && (!swa_elided || sch.swa_elided_entries.contains(&existing_id)) {
+                                    return Ok(existing_id);
+                                }
+                            }
+                            let Some(evicted) = sch.make_room_with_entries(n_toks, None) else {
+                                return Err(format!("L1 cache budget ({}) cannot fit imported {n_toks}-token KDN session", sch.budget));
+                            };
+                            evict_entries(eng, workers, group, &mut sch, evicted, None, None)
+                                .map_err(|e| format!("evict for KDN import: {e}"))?;
+                            let id = sch.next_entry;
+                            sch.next_entry += 1;
+                            let prev_tail = &prompt_tokens[n_toks.saturating_sub(3)..n_toks];
+                            let history = eng.history_for_tokens(prev_tail);
+                            run(eng, workers, &Op::ImportKdn { entry: id, frames_b64, history }, group)
+                                .map_err(|e| format!("Op::ImportKdn failed: {e}"))?;
+                            sch.clock += 1;
+                            sch.entries.insert(id, Entry { tokens: prompt_tokens, used: sch.clock, superseded: false });
+                            if swa_elided {
+                                sch.swa_elided_entries.insert(id);
+                            }
+                            log(&format!("kdn-import: installed {n_toks}-token session into L1 entry {id} (swa_elided={swa_elided})"));
+                            Ok(id)
+                        })();
+                        let _ = reply.send(res);
+                        continue;
+                    }
+                    KdnSchedulerOp::StageFromCache { prompt_tokens, ctx_id, include_swa, reply } => {
+                        let res: Result<Vec<ChunkId>, String> = (|| {
+                            let Some((entry_id, matched_len)) = sch.best(&prompt_tokens, prompt_tokens.len()) else {
+                                return Err("no resident L1 cached session matches prompt_tokens".into());
+                            };
+                            eng.stage_cache_entry_to_kdn(
+                                entry_id,
+                                &prompt_tokens[..matched_len],
+                                &kdn_bridge,
+                                ctx_id.as_deref(),
+                                include_swa,
+                            )
+                        })();
+                        let _ = reply.send(res);
+                        continue;
+                    }
+                }
             }
             let Some((name, value)) = j.set.clone() else {
                 waiting.push_back(j);
@@ -2950,6 +3086,9 @@ struct Front {
     active_cancels: std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>,
     active_priorities: std::sync::Mutex<HashMap<String, Arc<AtomicU8>>>,
     peer_pool: Arc<deepseek_v41_mlx::kv_peer::PeerKvPool>,
+    kdn_bridge: Arc<MlxKdnBridge>,
+    node_id: String,
+    kdn_tcp_addr: Option<String>,
 }
 
 struct ActiveTaskGuard<'a> {
@@ -3082,7 +3221,18 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
         }
     }
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/health") => respond(&mut c, 200, &json!({"status": "ok"})),
+        ("GET", "/health") => respond(
+            &mut c,
+            200,
+            &build_health_payload(
+                &front.name,
+                &front.node_id,
+                front.vision_config.is_some(),
+                front.max_model_len,
+                front.max_output_tokens,
+                front.kdn_tcp_addr.as_deref(),
+            ),
+        ),
         // `loaded` and `machine.joined`: what the endpoint's gateway reads to call a backend usable;
         // `max_model_len`, `context_length`, and `max_output_tokens`: read from `<model_dir>/config.json`
         // (or explicit `DSV41_MAX_MODEL_LEN` / `DSV41_MAX_OUTPUT_TOKENS` overrides), discovered by OASP / Octos probes.
@@ -3101,7 +3251,8 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
                 "loaded": true,
                 "vision": front.vision_config.is_some(),
                 "input_modalities": input_modalities,
-                "output_modalities": ["text"]
+                "output_modalities": ["text"],
+                "kdn_profile_id": DSV41_PROFILE_ID
             });
             if let Some(map) = item.as_object_mut() {
                 if let Some(ctx) = front.max_model_len {
@@ -3216,29 +3367,149 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
             );
         }
         ("GET", "/v1/oasp/kv/directory") => {
-            let entries: Vec<Value> = front
-                .peer_pool
-                .list_directory()
-                .into_iter()
-                .map(|e| {
-                    json!({
-                        "hash": e.hash,
-                        "tier": if e.tier == deepseek_v41_mlx::kv_peer::TIER_L15_RAM { "l15" } else { "l2" },
-                        "tokens": e.token_len,
-                        "bytes": e.bytes,
-                    })
-                })
-                .collect();
-            respond(
-                &mut c,
-                200,
-                &json!({
-                    "epoch": front.peer_pool.epoch(),
-                    "count": entries.len(),
-                    "entries": entries,
-                    "stats": front.peer_pool.stats_json(),
-                }),
+            let snap = front.kdn_bridge.directory_snapshot();
+            let payload = build_kdn_directory_payload(
+                &snap,
+                front.kdn_bridge.profile_id(),
+                Some(front.peer_pool.stats_json()),
             );
+            respond(&mut c, 200, &payload);
+        }
+        ("POST", "/v1/oasp/kv/import") => {
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return error(&mut c, 400, &format!("the request body: {e}")),
+            };
+            let import_req = match parse_kdn_import_body(&body) {
+                Ok(r) => r,
+                Err(e) => return error(&mut c, 400, &e),
+            };
+            match front.kdn_bridge.import_frames(&import_req) {
+                Ok(batch) => {
+                    // When prompt_tokens cover the contiguous hydrated prefix, also install the
+                    // live MLX Session across all TP ranks via the single scheduler thread so
+                    // subsequent chat/responses turns reuse LongKv and replay ONLY the SWA-128 tail.
+                    if batch.contiguous_from_zero {
+                        if let Some(ref toks) = import_req.prompt_tokens {
+                            let h_toks = batch.response.hydrated_tokens;
+                            if h_toks > 0 && toks.len() >= h_toks {
+                                let (ev_tx, _ev_rx) = mpsc::channel();
+                                let (reply_tx, reply_rx) = mpsc::channel();
+                                let job = Job {
+                                    prompt: Vec::new(),
+                                    stable: 0,
+                                    sampling: Sampling::greedy(),
+                                    max_tokens: 0,
+                                    thinking: false,
+                                    stop: Vec::new(),
+                                    events: ev_tx,
+                                    one_call: false,
+                                    no_cache: false,
+                                    warm_only: false,
+                                    ignore_eos: false,
+                                    set: None,
+                                    need: None,
+                                    passed: 0,
+                                    copy_history: None,
+                                    sched: ScheduleMeta::default_agent(),
+                                    vision: None,
+                                    cache_tokens: None,
+                                    encode_vision: None,
+                                    kdn_op: Some(KdnSchedulerOp::InstallSession {
+                                        prompt_tokens: toks[..h_toks].to_vec(),
+                                        frames_b64: batch.ordered_frames_b64,
+                                        swa_elided: batch.response.swa_elided,
+                                        reply: reply_tx,
+                                    }),
+                                };
+                                if let Ok(guard) = front.jobs.lock() {
+                                    if guard.send(job).is_ok() {
+                                        if let Ok(Err(e)) = reply_rx.recv() {
+                                            log(&format!("kdn-import: live session install skipped: {e}"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    respond(
+                        &mut c,
+                        200,
+                        &serde_json::to_value(&batch.response).unwrap_or_else(|_| json!({"ok": true})),
+                    );
+                }
+                Err(e) => error(&mut c, 400, &e),
+            }
+        }
+        ("POST", "/v1/oasp/kv/export") => {
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return error(&mut c, 400, &format!("the request body: {e}")),
+            };
+            let export_req = match parse_kdn_export_body(&body) {
+                Ok(r) => r,
+                Err(e) => return error(&mut c, 400, &e),
+            };
+            // If requested chunks aren't yet staged in MlxKdnBridge and prompt_tokens are provided,
+            // extract them from the live L1 MLX Session cache on the single scheduler thread first.
+            let already_staged = export_req
+                .chunk_ids
+                .as_ref()
+                .map(|cids| front.kdn_bridge.has_all_chunks(cids))
+                .unwrap_or_else(|| {
+                    export_req
+                        .ctx_id
+                        .as_ref()
+                        .and_then(|cid| front.kdn_bridge.get_context(cid))
+                        .is_some_and(|ctx| front.kdn_bridge.has_all_chunks(&ctx.chunk_ids))
+                });
+            if !already_staged {
+                if let Some(ref toks) = export_req.prompt_tokens {
+                    let (ev_tx, _ev_rx) = mpsc::channel();
+                    let (reply_tx, reply_rx) = mpsc::channel();
+                    let include_swa = export_req.policy == TransferPolicy::FullLossless;
+                    let job = Job {
+                        prompt: Vec::new(),
+                        stable: 0,
+                        sampling: Sampling::greedy(),
+                        max_tokens: 0,
+                        thinking: false,
+                        stop: Vec::new(),
+                        events: ev_tx,
+                        one_call: false,
+                        no_cache: false,
+                        warm_only: false,
+                        ignore_eos: false,
+                        set: None,
+                        need: None,
+                        passed: 0,
+                        copy_history: None,
+                        sched: ScheduleMeta::default_agent(),
+                        vision: None,
+                        cache_tokens: None,
+                        encode_vision: None,
+                        kdn_op: Some(KdnSchedulerOp::StageFromCache {
+                            prompt_tokens: toks.clone(),
+                            ctx_id: export_req.ctx_id.clone(),
+                            include_swa,
+                            reply: reply_tx,
+                        }),
+                    };
+                    if let Ok(guard) = front.jobs.lock() {
+                        if guard.send(job).is_ok() {
+                            let _ = reply_rx.recv();
+                        }
+                    }
+                }
+            }
+            match front.kdn_bridge.export_chunks(&export_req) {
+                Ok(resp) => respond(
+                    &mut c,
+                    200,
+                    &serde_json::to_value(&resp).unwrap_or_else(|_| json!({"ok": true})),
+                ),
+                Err(e) => error(&mut c, 400, &e),
+            }
         }
         ("POST", "/v1/oasp/reprioritize") => {
             let body: Value = match serde_json::from_slice(&req.body) {
@@ -3293,7 +3564,7 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
                 return error(&mut c, 400, &format!("no switch named {name:?}"));
             }
             let (tx, rx) = mpsc::channel();
-            let job = Job { prompt: Vec::new(), stable: 0, sampling: Sampling::greedy(), max_tokens: 0, thinking: false, stop: Vec::new(), events: tx, one_call: false, no_cache: false, warm_only: false, ignore_eos: false, set: Some((name.to_string(), value)), need: None, passed: 0, copy_history: None, sched: ScheduleMeta::default_agent(), vision: None, cache_tokens: None, encode_vision: None };
+            let job = Job { prompt: Vec::new(), stable: 0, sampling: Sampling::greedy(), max_tokens: 0, thinking: false, stop: Vec::new(), events: tx, one_call: false, no_cache: false, warm_only: false, ignore_eos: false, set: Some((name.to_string(), value)), need: None, passed: 0, copy_history: None, sched: ScheduleMeta::default_agent(), vision: None, cache_tokens: None, encode_vision: None, kdn_op: None };
             if front.jobs.lock().map(|j| j.send(job).is_ok()).unwrap_or(false) {
                 match rx.recv() {
                     Ok(Event::Done { .. }) => respond(&mut c, 200, &json!({"ok": true, "name": name, "value": value})),
@@ -3364,6 +3635,7 @@ fn encode_request_images(front: &Front, urls: &[String]) -> Result<Vec<Arc<Cache
             vision: None,
             cache_tokens: None,
             encode_vision: Some((preps, reply_tx)),
+            kdn_op: None,
         };
         front
             .jobs
@@ -3496,7 +3768,7 @@ fn generate(c: &mut TcpStream, front: &Front, body: &Value, chat: bool) -> Resul
     let cancel_flag = Arc::clone(&sched.cancel);
     // Pre-build prompt suffix index on the HTTP handler thread (off the GPU scheduler loop) so admits never stall decode.
     let copy_history = Some(CopyHistory::from_tokens(&prompt, std::iter::empty()));
-    let job = Job { prompt, stable, sampling: Sampling { temperature: temperature.max(0.0), seed }, max_tokens, thinking, stop, events: tx, one_call, no_cache, warm_only: false, ignore_eos, set: None, need: None, passed: 0, copy_history, sched, vision, cache_tokens, encode_vision: None };
+    let job = Job { prompt, stable, sampling: Sampling { temperature: temperature.max(0.0), seed }, max_tokens, thinking, stop, events: tx, one_call, no_cache, warm_only: false, ignore_eos, set: None, need: None, passed: 0, copy_history, sched, vision, cache_tokens, encode_vision: None, kdn_op: None };
     front.jobs.lock().map_err(|_| "the scheduler is gone")?.send(job).map_err(|_| "the scheduler is gone")?;
     let id = format!("{}-{}", if chat { "chatcmpl" } else { "cmpl" }, NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let created = now_s();
@@ -3908,6 +4180,7 @@ fn generate_responses(c: &mut TcpStream, front: &Front, body: &Value) -> Result<
         vision,
         cache_tokens,
         encode_vision: None,
+        kdn_op: None,
     };
     front
         .jobs
@@ -4249,13 +4522,74 @@ fn main() -> Result<(), Exception> {
         "model limits from config.json: max_model_len={:?}, max_output_tokens={:?}",
         max_model_len, max_output_tokens
     ));
+    let model_name = val("--name").unwrap_or_else(|| "deepseek-v4.1".into());
+    let node_id = std::env::var("DSV41_NODE_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("mlx-dsv41-tp{size}"));
+    let replica_id = std::env::var("DSV41_REPLICA_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| node_id.clone());
+    let kdn_max_blocks: usize = std::env::var("DSV41_KDN_MAX_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2048);
+    let kdn_bridge = Arc::new(
+        MlxKdnBridge::new(
+            &node_id,
+            &replica_id,
+            &model_name,
+            eng.peer_pool().epoch(),
+            kdn_max_blocks,
+            rank.max(0) as usize,
+            size.max(1) as usize,
+        )
+        .map_err(|e| Exception::custom(format!("init MlxKdnBridge: {e}")))?,
+    );
+    let _kdn_tcp_server = std::env::var("DSV41_KDN_TCP_LISTEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .and_then(|addr_str| match addr_str.parse::<SocketAddr>() {
+            Ok(sa) => {
+                let store = Arc::new(MemoryKvStore::new(512 * 1024 * 1024));
+                match TcpKvServer::bind_with_bridge(
+                    sa,
+                    &node_id,
+                    store,
+                    Some(kdn_bridge.clone() as Arc<dyn lmkdn::KvDeviceBridge>),
+                    TcpTransportConfig::default(),
+                ) {
+                    Ok(srv) => {
+                        log(&format!(
+                            "lmkdn TCP server listening on {} (profile={})",
+                            srv.local_addr(),
+                            DSV41_PROFILE_ID
+                        ));
+                        Some(srv)
+                    }
+                    Err(e) => {
+                        log(&format!("lmkdn TCP bind {addr_str} failed: {e}"));
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                log(&format!("invalid DSV41_KDN_TCP_LISTEN '{addr_str}': {e}"));
+                None
+            }
+        });
+    let kdn_tcp_addr = _kdn_tcp_server.as_ref().map(|s| s.local_addr().to_string());
     let front = Arc::new(Front {
         tpl: Template::new().map_err(Exception::custom)?,
         tokens: tokens.clone(),
         vision_config,
         vision_cache: std::sync::Mutex::new((0, HashMap::new())),
         key,
-        name: val("--name").unwrap_or_else(|| "deepseek-v4.1".into()),
+        name: model_name,
         max_model_len,
         max_output_tokens,
         jobs: std::sync::Mutex::new(tx),
@@ -4264,6 +4598,9 @@ fn main() -> Result<(), Exception> {
         active_cancels: std::sync::Mutex::new(HashMap::new()),
         active_priorities: std::sync::Mutex::new(HashMap::new()),
         peer_pool: eng.peer_pool().clone(),
+        kdn_bridge: kdn_bridge.clone(),
+        node_id,
+        kdn_tcp_addr,
     });
     let port = num("--port", 8013);
     // `DSV41_BIND=127.0.0.1` for a lab beside production (no key needed then)
@@ -4276,7 +4613,7 @@ fn main() -> Result<(), Exception> {
             std::thread::spawn(move || handle(c, f));
         }
     });
-    let r = scheduler(&mut eng, &mut workers, rx, &tokens, group.as_ref(), telemetry, vision);
+    let r = scheduler(&mut eng, &mut workers, rx, &tokens, group.as_ref(), telemetry, vision, kdn_bridge);
     if let Err(e) = &r {
         log(&format!("the scheduler stopped: {e}"));
     }
@@ -4343,6 +4680,7 @@ mod tests {
         }
         Scheduler {
             entries: e,
+            swa_elided_entries: std::collections::HashSet::new(),
             striped_ram: HashMap::new(),
             striped_buckets: HashMap::new(),
             disk_entries: HashMap::new(),
@@ -4467,7 +4805,7 @@ mod tests {
     fn job(prompt: Vec<i32>) -> super::Job {
         let (tx, _rx) = std::sync::mpsc::channel();
         let stable = prompt.len();
-        super::Job { prompt, stable, sampling: deepseek_v41_mlx::model::Sampling::greedy(), max_tokens: 1, thinking: false, stop: Vec::new(), events: tx, one_call: false, no_cache: false, warm_only: false, ignore_eos: false, set: None, need: None, passed: 0, copy_history: None, sched: super::ScheduleMeta::default_agent(), vision: None, cache_tokens: None, encode_vision: None }
+        super::Job { prompt, stable, sampling: deepseek_v41_mlx::model::Sampling::greedy(), max_tokens: 1, thinking: false, stop: Vec::new(), events: tx, one_call: false, no_cache: false, warm_only: false, ignore_eos: false, set: None, need: None, passed: 0, copy_history: None, sched: super::ScheduleMeta::default_agent(), vision: None, cache_tokens: None, encode_vision: None, kdn_op: None }
     }
 
     /// Short requests first: the first short job goes ahead and the longer ones before it count a pass; a head passed
@@ -5058,5 +5396,47 @@ mod tests {
         assert_eq!(super::default_max_tokens(None, None, 100), usize::MAX);
         // Prompt at or past context window still clamps to at least 1 token.
         assert_eq!(super::default_max_tokens(Some(1024), None, 2048), 1);
+    }
+
+    #[test]
+    fn kdn_import_op_and_swa_tail_replay_planning() {
+        use deepseek_v41_mlx::kdn_bridge::build_health_payload;
+        use deepseek_v41_mlx::serve::Op;
+
+        // 1. /health advertises canonical kdn_profile_id
+        let h = build_health_payload("DeepSeek-V4.1-Flash", "mlx-ms001", true, Some(1_048_576), None, None);
+        assert_eq!(h["status"], "ok");
+        assert_eq!(h["kdn_profile_id"], "dsv41-mla-c2-v1");
+        assert_eq!(h["max_model_len"], 1_048_576);
+
+        // 2. Op::ImportKdn round-trips cleanly across the TP control channel
+        let op = Op::ImportKdn {
+            entry: 77,
+            frames_b64: vec!["TE1LRE4wMDE=".into()],
+            history: [11, 22, 33],
+        };
+        match Op::from_line(op.to_line().trim()).expect("parse import_kdn") {
+            Op::ImportKdn { entry, frames_b64, history } => {
+                assert_eq!(entry, 77);
+                assert_eq!(frames_b64, vec!["TE1LRE4wMDE=".to_string()]);
+                assert_eq!(history, [11, 22, 33]);
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+
+        // 3. Imported SWA-elided 32K prefix slices at 32768 - 128 = 32640 so MLX replays ONLY 128 tail tokens!
+        let prompt_32k: Vec<i32> = (0..32_800).map(|i| 100 + i).collect();
+        let mut s = sch(1_000_000, 64, &[]);
+        s.entries.insert(5, Entry { tokens: prompt_32k[..32_768].to_vec(), used: 1, superseded: false });
+        s.swa_elided_entries.insert(5);
+        let swa = super::SwaReplayCfg { enabled: true, window: 128, min_cut: 1024, model_window: 128, align: 2 };
+        let plan = super::plan_kdn_swa_replay_hit(&s, 32_799, &prompt_32k, Some(5), 32_768, swa)
+            .expect("swa-elided KDN hit must produce replay plan");
+        assert_eq!(plan.from, Some(5));
+        assert_eq!(plan.start, 32_640);
+        assert_eq!(plan.kv_tier, "l1_kdn_swa_replay");
+        let sl = plan.slice.expect("must slice at 32640");
+        assert_eq!(sl.pos, 32_640);
+        assert_eq!(sl.prev, prompt_32k[32_637..32_640].to_vec());
     }
 }
