@@ -20,8 +20,11 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use half::{bf16, f16};
 use mlx_rs::{
@@ -757,9 +760,12 @@ impl Drop for ReadOnlyMmap {
     }
 }
 
-/// Memory-mapped handle to a single `.safetensors` shard file.
+/// Memory-mapped + raw-fd handle to a single `.safetensors` shard file.
 struct SafetensorFileMmap {
     _path: PathBuf,
+    _file: File,
+    #[cfg(unix)]
+    raw_fd: libc::c_int,
     mmap: ReadOnlyMmap,
     data_start: usize,
     entries: HashMap<String, SafetensorEntry>,
@@ -769,10 +775,15 @@ impl SafetensorFileMmap {
     fn open(path: &Path) -> Result<Self> {
         let (data_start, entries) = parse_safetensors_entries(path)?;
         let file = File::open(path)?;
+        #[cfg(unix)]
+        let raw_fd = file.as_raw_fd();
         let mmap = ReadOnlyMmap::map_file(&file)?;
 
         Ok(Self {
             _path: path.to_path_buf(),
+            _file: file,
+            #[cfg(unix)]
+            raw_fd,
             mmap,
             data_start,
             entries,
@@ -1156,7 +1167,34 @@ impl SsdShardedEmbedding {
         let mut touched: Vec<usize> = by_shard.keys().copied().collect();
         touched.sort_unstable();
 
-        // Phase 1: Issue MADV_WILLNEED across all touched shards before faulting any row.
+        // Fast path: Lock-free parallel `pread` (NVMe QD=8) + CPU affine dequantization
+        // directly into one contiguous output buffer (avoids 144 serial blocking madvise syscalls,
+        // mmap vm_map contention, and up to 48 GPU dequantize + concat launches!).
+        static PROF_PLE: OnceLock<bool> = OnceLock::new();
+        let prof = *PROF_PLE.get_or_init(|| std::env::var("QWEN4_PROFILE").as_deref() == Ok("1"));
+        let t_ple = if prof { Some(std::time::Instant::now()) } else { None };
+        if let Some(ordered) = self.try_lookup_flat_cpu_affine(indices, &touched, &by_shard)? {
+            if let Some(t0) = t_ple {
+                static CNT: AtomicUsize = AtomicUsize::new(0);
+                let n = CNT.fetch_add(1, Ordering::Relaxed);
+                if n < 15 || n % 25 == 0 {
+                    eprintln!(
+                        "[qwen4-prof ple={n}] rows={} shards={} parallel_pread_dequant={:.2}ms",
+                        indices.len(),
+                        touched.len(),
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+            }
+            if let Ok(mut st) = self.stats.lock() {
+                st.last_rows_read = indices.len();
+                st.total_rows_read += indices.len();
+                st.last_touched_shards = touched;
+            }
+            return apply_optional_weight_scale(ordered, self.weight_scale.as_ref());
+        }
+
+        // Fallback Phase 1: Issue MADV_WILLNEED across all touched shards before faulting any row.
         for &sid in &touched {
             let (_, local_rows) = &by_shard[&sid];
             let spec = &self.shard_specs[sid];
@@ -1167,7 +1205,7 @@ impl SsdShardedEmbedding {
             }
         }
 
-        // Phase 2: Copy only needed rows per touched shard and dequantize if affine.
+        // Fallback Phase 2: Copy only needed rows per touched shard and dequantize via MLX.
         let mut parts = Vec::with_capacity(touched.len());
         let mut inverse_pos = vec![0i32; indices.len()];
         let mut running = 0i32;
@@ -1221,6 +1259,351 @@ impl SsdShardedEmbedding {
         }
 
         apply_optional_weight_scale(ordered, self.weight_scale.as_ref())
+    }
+
+    /// Direct zero-allocation parallel `pread` (NVMe QD=8) + CPU affine dequantization
+    /// (bits=4 or 8, scales/biases BF16/F16/F32) into one contiguous output array in final token order.
+    fn try_lookup_flat_cpu_affine(
+        &self,
+        indices: &[i64],
+        touched: &[usize],
+        by_shard: &HashMap<usize, (Vec<usize>, Vec<usize>)>,
+    ) -> Result<Option<Array>> {
+        if touched.is_empty() {
+            return Ok(None);
+        }
+        // Verify all touched shards are affine 4-bit or 8-bit with uniform scale/bias dtype.
+        let mut uniform_s_dtype: Option<SsdDtype> = None;
+        for &sid in touched {
+            let spec = &self.shard_specs[sid];
+            let Some(q) = &spec.quant else {
+                return Ok(None);
+            };
+            if q.spec.bits != 4 && q.spec.bits != 8 {
+                return Ok(None);
+            }
+            let gs = q.spec.group_size as usize;
+            if gs == 0 || self.head_dim % gs != 0 {
+                return Ok(None);
+            }
+            let s_entry = self.mmaps[&q.scales_file].entry(&q.scales_key)?;
+            let b_entry = self.mmaps[&q.biases_file].entry(&q.biases_key)?;
+            let s_dt = SsdDtype::parse(&s_entry.dtype)?;
+            let b_dt = SsdDtype::parse(&b_entry.dtype)?;
+            if s_dt != b_dt
+                || !matches!(s_dt, SsdDtype::Bf16 | SsdDtype::F16 | SsdDtype::F32)
+            {
+                return Ok(None);
+            }
+            match uniform_s_dtype {
+                None => uniform_s_dtype = Some(s_dt),
+                Some(prev) if prev != s_dt => return Ok(None),
+                _ => {}
+            }
+        }
+        let s_dtype = uniform_s_dtype.unwrap();
+        let n = indices.len();
+        let hd = self.head_dim;
+
+        #[cfg(unix)]
+        {
+            let mut jobs = Vec::with_capacity(n);
+            for &sid in touched {
+                let (positions, local_rows) = &by_shard[&sid];
+                let spec = &self.shard_specs[sid];
+                let q = spec.quant.as_ref().unwrap();
+                let bits = q.spec.bits as usize;
+                let gs = q.spec.group_size as usize;
+
+                let w_mmap = &self.mmaps[&spec.weight_file];
+                let s_mmap = &self.mmaps[&q.scales_file];
+                let b_mmap = &self.mmaps[&q.biases_file];
+                let w_entry = w_mmap.entry(&spec.weight_key)?;
+                let s_entry = s_mmap.entry(&q.scales_key)?;
+                let b_entry = b_mmap.entry(&q.biases_key)?;
+
+                let w_row_bytes = w_entry.shape[1] * 4;
+                let s_cols = s_entry.shape[1];
+                let s_row_bytes = s_cols * s_dtype.item_size();
+                if w_row_bytes > 512 || s_row_bytes > 128 {
+                    return Ok(None);
+                }
+                let w_base = w_mmap.data_start + w_entry.data_offsets[0];
+                let s_base = s_mmap.data_start + s_entry.data_offsets[0];
+                let b_base = b_mmap.data_start + b_entry.data_offsets[0];
+
+                for (&orig_pos, &local_row) in positions.iter().zip(local_rows.iter()) {
+                    jobs.push(PreadAffineJob {
+                        w_fd: w_mmap.raw_fd,
+                        w_off: (w_base + local_row * w_row_bytes) as i64,
+                        w_bytes: w_row_bytes,
+                        s_fd: s_mmap.raw_fd,
+                        s_off: (s_base + local_row * s_row_bytes) as i64,
+                        b_fd: b_mmap.raw_fd,
+                        b_off: (b_base + local_row * s_row_bytes) as i64,
+                        sb_bytes: s_row_bytes,
+                        s_cols,
+                        bits,
+                        gs,
+                        orig_pos,
+                    });
+                }
+            }
+
+            let shape = [n as i32, hd as i32];
+            let arr = match s_dtype {
+                SsdDtype::Bf16 => {
+                    let mut out = vec![bf16::ZERO; n * hd];
+                    PlePreadPool::get().run(jobs, s_dtype, hd, out.as_mut_ptr() as usize);
+                    Array::from_slice(&out, &shape)
+                }
+                SsdDtype::F16 => {
+                    let mut out = vec![f16::ZERO; n * hd];
+                    PlePreadPool::get().run(jobs, s_dtype, hd, out.as_mut_ptr() as usize);
+                    Array::from_slice(&out, &shape)
+                }
+                SsdDtype::F32 => {
+                    let mut out = vec![0.0f32; n * hd];
+                    PlePreadPool::get().run(jobs, s_dtype, hd, out.as_mut_ptr() as usize);
+                    Array::from_slice(&out, &shape)
+                }
+                _ => unreachable!(),
+            };
+            return Ok(Some(arr));
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = (s_dtype, n, hd);
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct PreadAffineJob {
+    w_fd: libc::c_int,
+    w_off: i64,
+    w_bytes: usize,
+    s_fd: libc::c_int,
+    s_off: i64,
+    b_fd: libc::c_int,
+    b_off: i64,
+    sb_bytes: usize,
+    s_cols: usize,
+    bits: usize,
+    gs: usize,
+    orig_pos: usize,
+}
+
+#[cfg(unix)]
+#[inline]
+fn pread_exact(fd: libc::c_int, buf: &mut [u8], mut off: i64) -> bool {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let n = unsafe {
+            libc::pread(
+                fd,
+                buf.as_mut_ptr().add(done) as *mut libc::c_void,
+                buf.len() - done,
+                off,
+            )
+        };
+        if n <= 0 {
+            return false;
+        }
+        done += n as usize;
+        off += n as i64;
+    }
+    true
+}
+
+#[cfg(unix)]
+#[inline]
+fn read_scalar_f32_le(bytes: &[u8], idx: usize, dt: SsdDtype) -> f32 {
+    match dt {
+        SsdDtype::Bf16 => {
+            let o = idx * 2;
+            bf16::from_bits(u16::from_le_bytes([bytes[o], bytes[o + 1]])).to_f32()
+        }
+        SsdDtype::F16 => {
+            let o = idx * 2;
+            f16::from_bits(u16::from_le_bytes([bytes[o], bytes[o + 1]])).to_f32()
+        }
+        SsdDtype::F32 => {
+            let o = idx * 4;
+            f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(unix)]
+#[inline]
+fn exec_pread_affine_job(job: &PreadAffineJob, s_dtype: SsdDtype, hd: usize, dst_addr: usize) {
+    let mut w_buf = [0u8; 512];
+    let mut s_buf = [0u8; 128];
+    let mut b_buf = [0u8; 128];
+    let wr = &mut w_buf[..job.w_bytes];
+    let sr = &mut s_buf[..job.sb_bytes];
+    let br = &mut b_buf[..job.sb_bytes];
+    let _ = pread_exact(job.w_fd, wr, job.w_off);
+    let _ = pread_exact(job.s_fd, sr, job.s_off);
+    let _ = pread_exact(job.b_fd, br, job.b_off);
+
+    let vals_per_u32 = 32 / job.bits;
+    let mask = (1u32 << job.bits) - 1;
+    let dst_off = job.orig_pos * hd;
+
+    for g in 0..job.s_cols {
+        let scale = read_scalar_f32_le(sr, g, s_dtype);
+        let bias = read_scalar_f32_le(br, g, s_dtype);
+        let col_start = g * job.gs;
+        let u32_start = col_start / vals_per_u32;
+        let u32_count = job.gs / vals_per_u32;
+        for uw in 0..u32_count {
+            let o = (u32_start + uw) * 4;
+            let mut word = u32::from_le_bytes([wr[o], wr[o + 1], wr[o + 2], wr[o + 3]]);
+            let base_col = col_start + uw * vals_per_u32;
+            for lane in 0..vals_per_u32 {
+                let qv = (word & mask) as f32;
+                word >>= job.bits;
+                let val = qv * scale + bias;
+                let idx = dst_off + base_col + lane;
+                unsafe {
+                    match s_dtype {
+                        SsdDtype::Bf16 => *(dst_addr as *mut bf16).add(idx) = bf16::from_f32(val),
+                        SsdDtype::F16 => *(dst_addr as *mut f16).add(idx) = f16::from_f32(val),
+                        SsdDtype::F32 => *(dst_addr as *mut f32).add(idx) = val,
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+struct PleBatch {
+    jobs: Vec<PreadAffineJob>,
+    s_dtype: SsdDtype,
+    hd: usize,
+    dst_addr: usize,
+    next: AtomicUsize,
+    remaining: AtomicUsize,
+}
+
+#[cfg(unix)]
+struct PlePoolState {
+    generation: u64,
+    batch: Option<Arc<PleBatch>>,
+}
+
+#[cfg(unix)]
+struct PlePreadPool {
+    state: Arc<(Mutex<PlePoolState>, Condvar, Condvar)>,
+}
+
+#[cfg(unix)]
+impl PlePreadPool {
+    fn get() -> &'static Self {
+        static POOL: OnceLock<PlePreadPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let n_threads = std::env::var("QWEN4_PLE_THREADS")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(8)
+                .clamp(1, 32);
+            let state = Arc::new((
+                Mutex::new(PlePoolState {
+                    generation: 0,
+                    batch: None,
+                }),
+                Condvar::new(),
+                Condvar::new(),
+            ));
+            for i in 0..n_threads {
+                let st = Arc::clone(&state);
+                let _ = std::thread::Builder::new()
+                    .name(format!("ple-pread-{i}"))
+                    .spawn(move || {
+                        let mut seen_gen = 0u64;
+                        loop {
+                            let batch = {
+                                let (lock, work_cv, _) = &*st;
+                                let mut guard = lock.lock().unwrap();
+                                while guard.generation == seen_gen {
+                                    guard = work_cv.wait(guard).unwrap();
+                                }
+                                seen_gen = guard.generation;
+                                guard.batch.clone()
+                            };
+                            if let Some(b) = batch {
+                                let total = b.jobs.len();
+                                loop {
+                                    let idx = b.next.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= total {
+                                        break;
+                                    }
+                                    exec_pread_affine_job(&b.jobs[idx], b.s_dtype, b.hd, b.dst_addr);
+                                    if b.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                        let (lock, _, done_cv) = &*st;
+                                        let _g = lock.lock().unwrap();
+                                        done_cv.notify_all();
+                                    }
+                                }
+                            }
+                        }
+                    });
+            }
+            Self { state }
+        })
+    }
+
+    fn run(&self, jobs: Vec<PreadAffineJob>, s_dtype: SsdDtype, hd: usize, dst_addr: usize) {
+        let total = jobs.len();
+        if total == 0 {
+            return;
+        }
+        if total < 8 {
+            for job in &jobs {
+                exec_pread_affine_job(job, s_dtype, hd, dst_addr);
+            }
+            return;
+        }
+        let batch = Arc::new(PleBatch {
+            jobs,
+            s_dtype,
+            hd,
+            dst_addr,
+            next: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(total),
+        });
+        let (lock, work_cv, done_cv) = &*self.state;
+        {
+            let mut guard = lock.lock().unwrap();
+            guard.batch = Some(Arc::clone(&batch));
+            guard.generation = guard.generation.wrapping_add(1);
+            work_cv.notify_all();
+        }
+        // Main thread also participates in draining jobs (zero wasted wake-wait!).
+        loop {
+            let idx = batch.next.fetch_add(1, Ordering::Relaxed);
+            if idx >= total {
+                break;
+            }
+            exec_pread_affine_job(&batch.jobs[idx], batch.s_dtype, batch.hd, batch.dst_addr);
+            if batch.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let _g = lock.lock().unwrap();
+                done_cv.notify_all();
+            }
+        }
+        let mut guard = lock.lock().unwrap();
+        while batch.remaining.load(Ordering::Acquire) > 0 {
+            guard = done_cv.wait(guard).unwrap();
+        }
+        guard.batch = None;
     }
 }
 
@@ -1386,7 +1769,8 @@ impl Qwen4NGramEmbedding {
         )
     }
 
-    /// Extract `[B, L]` integer token IDs from an MLX array onto the host.
+    /// Extract `[B, L]` integer token IDs from an MLX array onto the host without
+    /// launching an unnecessary GPU cast kernel when `input_ids` is already u32/i32/i64.
     fn extract_token_ids(input_ids: &Array) -> Result<(usize, usize, Vec<i64>)> {
         if input_ids.ndim() != 2 {
             return Err(Error::Ple(format!(
@@ -1396,9 +1780,25 @@ impl Qwen4NGramEmbedding {
         }
         let b = input_ids.shape()[0] as usize;
         let l = input_ids.shape()[1] as usize;
-        let ids_i64 = input_ids.as_dtype(Dtype::Int64)?;
-        eval([&ids_i64])?;
-        let slice = ids_i64.as_slice::<i64>().to_vec();
+        let slice = match input_ids.dtype() {
+            Dtype::Int64 => {
+                eval([input_ids])?;
+                input_ids.as_slice::<i64>().to_vec()
+            }
+            Dtype::Uint32 => {
+                eval([input_ids])?;
+                input_ids.as_slice::<u32>().iter().map(|&v| v as i64).collect()
+            }
+            Dtype::Int32 => {
+                eval([input_ids])?;
+                input_ids.as_slice::<i32>().iter().map(|&v| v as i64).collect()
+            }
+            _ => {
+                let ids_i64 = input_ids.as_dtype(Dtype::Int64)?;
+                eval([&ids_i64])?;
+                ids_i64.as_slice::<i64>().to_vec()
+            }
+        };
         Ok((b, l, slice))
     }
 

@@ -28,7 +28,7 @@ use qwen4_vision::{
 use crate::cache::{PleLayerCache, Qwen4Cache};
 use crate::config::Qwen4MoeConfig;
 use crate::model::{
-    is_core_text_weight_key, load_model_from_weights, load_weights_matching, ForwardOutput,
+    is_core_text_weight_key, load_model_from_weights_mut, load_weights_matching, ForwardOutput,
     MtpHook, PleHook, Qwen4Model,
 };
 
@@ -371,8 +371,8 @@ pub fn load_model_with_options(
         false
     })?;
 
-    // 1. Core text backbone + lm_head
-    let mut model = load_model_from_weights(config, &weights)?;
+    // 1. Core text backbone + lm_head (drops consumed layer weights incrementally to avoid 2x RAM peak!)
+    let mut model = load_model_from_weights_mut(config, &mut weights)?;
 
     // 2. Wire PLE layer(s) (SSD mmap or In-RAM)
     if want_ple {

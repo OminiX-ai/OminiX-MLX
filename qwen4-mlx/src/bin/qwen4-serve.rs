@@ -1,23 +1,30 @@
 //! Standalone OpenAI-compatible HTTP worker for Qwen4-35B-A3B (`qwen4-serve`).
 //! Designed for ADR 0005 elastic placement via `ominix-node`:
 //! - Strictly single-threaded MLX Metal GPU execution on a dedicated worker thread.
-//! - SSD PLE offload (`PleMode::Ssd`) + 1-layer MTP speculative decoding by default (~21 GiB RSS).
+//! - Metal 4 fused DeltaNet / Chunkwise WY / HC / MoE kernels + bit-exact weight super-fusion.
+//! - SSD PLE offload (`PleMode::Ssd`, direct CPU mmap affine dequant) + GPU-resident MTP drafting (~21 GiB RSS).
+//! - Real token-by-token SSE streaming via `StreamingResponseParser`.
+//! - Multi-turn hybrid prefix cache (DeltaNet + QSA KV + PLE + MTP KV snapshots).
+//! - Bounded MLX allocator cache (`QWEN4_MLX_CACHE_LIMIT_GB`, default 2 GiB).
 //! - Dynamic context_window read from `<model_dir>/config.json` (never hardcoded).
 
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use mlx_rs::{ops::indexing::IndexOp, transforms::eval, Array};
-use mlx_rs_core::memory::clear_cache;
+use mlx_rs_core::memory::{clear_cache, set_cache_limit};
 use qwen4_mlx::{
     load_model_with_options, load_qwen4_tokenizer, parse_assistant_response_ids, sample,
-    stop_token_ids, ChatMessage, ChatOptions, ContentPart, MessageContent, MtpSpeculativeDecoder,
-    PleMode, Qwen4ChatEncoder, Qwen4LoadOptions, Qwen4TokenizerProtocol, ReasoningEffort,
-    SpeculativeConfig, IMAGE_PAD_ID,
+    stop_token_ids, ChatMessage, ChatOptions, ContentPart, MessageContent, MtpDecoderSnapshot,
+    MtpSpeculativeDecoder, PleMode, Qwen4Cache, Qwen4ChatEncoder, Qwen4LoadOptions,
+    Qwen4TokenizerProtocol, ReasoningEffort, SpeculativeConfig, StreamingResponseParser,
+    IMAGE_PAD_ID,
 };
 use serde_json::{json, Value};
 
@@ -30,9 +37,19 @@ struct Config {
     use_mtp: bool,
     mtp_drafts: usize,
     load_vision: bool,
+    cache_limit_gb: usize,
+    prefix_cache_slots: usize,
 }
 
 fn parse_args() -> Result<Config, String> {
+    let cache_limit_gb = std::env::var("QWEN4_MLX_CACHE_LIMIT_GB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2);
+    let prefix_cache_slots = std::env::var("QWEN4_PREFIX_CACHE_SLOTS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(8);
     let mut cfg = Config {
         model_dir: PathBuf::from("/Users/Shared/models/Qwen4-35B-A3B-oQ4e-mtp"),
         host: "0.0.0.0".to_string(),
@@ -42,11 +59,15 @@ fn parse_args() -> Result<Config, String> {
         use_mtp: true,
         mtp_drafts: 2,
         load_vision: true,
+        cache_limit_gb,
+        prefix_cache_slots,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         match flag.as_str() {
-            "--model-dir" => cfg.model_dir = PathBuf::from(it.next().ok_or("--model-dir requires path")?),
+            "--model-dir" => {
+                cfg.model_dir = PathBuf::from(it.next().ok_or("--model-dir requires path")?)
+            }
             "--host" => cfg.host = it.next().ok_or("--host requires value")?,
             "--port" => {
                 let v = it.next().ok_or("--port requires value")?;
@@ -69,6 +90,12 @@ fn parse_args() -> Result<Config, String> {
                 cfg.mtp_drafts = v.parse().map_err(|_| format!("invalid --mtp-drafts {v}"))?;
             }
             "--no-vision" => cfg.load_vision = false,
+            "--prefix-cache-slots" => {
+                let v = it.next().ok_or("--prefix-cache-slots requires value")?;
+                cfg.prefix_cache_slots = v
+                    .parse()
+                    .map_err(|_| format!("invalid --prefix-cache-slots {v}"))?;
+            }
             other => return Err(format!("unknown flag: {other}")),
         }
     }
@@ -90,11 +117,76 @@ fn read_context_window(model_dir: &Path) -> Option<u64> {
     v.get("max_position_embeddings").and_then(|x| x.as_u64())
 }
 
+fn read_default_max_output_tokens(model_dir: &Path) -> usize {
+    if let Ok(env_val) = std::env::var("QWEN4_DEFAULT_MAX_TOKENS") {
+        if let Ok(n) = env_val.trim().parse::<usize>() {
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    for fname in ["generation_config.json", "config.json"] {
+        if let Ok(raw) = std::fs::read_to_string(model_dir.join(fname)) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                for key in ["max_output_tokens", "max_new_tokens"] {
+                    if let Some(n) = v.get(key).and_then(|x| x.as_u64()) {
+                        if n > 0 {
+                            return n as usize;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    8192
+}
+
 fn now_s() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn next_req_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Bounded in-memory Responses API `previous_response_id` history store so OASP `ctx_id`
+/// multi-turn chains preserve full conversation context and hit the hybrid prefix cache.
+struct ResponseHistoryStore {
+    max_entries: usize,
+    order: VecDeque<String>,
+    map: HashMap<String, Vec<ChatMessage>>,
+}
+
+impl ResponseHistoryStore {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            order: VecDeque::with_capacity(max_entries),
+            map: HashMap::with_capacity(max_entries),
+        }
+    }
+
+    fn get(&self, id: &str) -> Option<Vec<ChatMessage>> {
+        self.map.get(id).cloned()
+    }
+
+    fn insert(&mut self, id: String, msgs: Vec<ChatMessage>) {
+        if self.map.contains_key(&id) {
+            self.map.insert(id, msgs);
+            return;
+        }
+        if self.order.len() >= self.max_entries {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+        self.order.push_back(id.clone());
+        self.map.insert(id, msgs);
+    }
 }
 
 fn decode_b64(input: &str) -> Result<Vec<u8>, String> {
@@ -143,21 +235,185 @@ fn expand_image_pad_tokens(tokens: &[u32], counts: &[usize]) -> Vec<u32> {
     out
 }
 
+// ============================================================================
+// Multi-Turn Hybrid Prefix Cache (DeltaNet + QSA KV + PLE + MTP Snapshots)
+// ============================================================================
+
+struct PrefixEntry {
+    tokens: Vec<u32>,
+    cache: Qwen4Cache,
+    mtp_snap: Option<MtpDecoderSnapshot>,
+    first_token: Option<u32>,
+    last_used: u64,
+}
+
+struct PrefixCache {
+    max_slots: usize,
+    tick: u64,
+    entries: Vec<PrefixEntry>,
+}
+
+impl PrefixCache {
+    fn new(max_slots: usize) -> Self {
+        Self {
+            max_slots,
+            tick: 0,
+            entries: Vec::with_capacity(max_slots),
+        }
+    }
+
+    /// Find the longest saved snapshot matching a prefix of `prompt_ids`.
+    /// When `allow_exact` is true (greedy `temperature <= 0`), also matches an exact
+    /// prompt hit (`elen == prompt_ids.len()`) if `first_token` was cached.
+    fn find_longest_prefix(
+        &mut self,
+        prompt_ids: &[u32],
+        require_mtp: bool,
+        allow_exact: bool,
+    ) -> Option<(usize, Qwen4Cache, Option<MtpDecoderSnapshot>, Option<u32>)> {
+        if self.max_slots == 0 || prompt_ids.len() <= 1 {
+            return None;
+        }
+        let mut best_idx: Option<usize> = None;
+        let mut best_len: usize = 0;
+        let mut best_exact_first: Option<u32> = None;
+        for (i, e) in self.entries.iter().enumerate() {
+            if require_mtp && e.mtp_snap.is_none() {
+                continue;
+            }
+            let elen = e.tokens.len();
+            if elen == prompt_ids.len()
+                && allow_exact
+                && e.first_token.is_some()
+                && prompt_ids == e.tokens.as_slice()
+            {
+                best_len = elen;
+                best_idx = Some(i);
+                best_exact_first = e.first_token;
+                break;
+            }
+            if elen > best_len && elen < prompt_ids.len() && prompt_ids[..elen] == e.tokens[..] {
+                best_len = elen;
+                best_idx = Some(i);
+                best_exact_first = None;
+            }
+        }
+        let idx = best_idx?;
+        self.tick += 1;
+        self.entries[idx].last_used = self.tick;
+        let e = &self.entries[idx];
+        Some((best_len, e.cache.clone(), e.mtp_snap.clone(), best_exact_first))
+    }
+
+    fn insert(
+        &mut self,
+        tokens: Vec<u32>,
+        mut cache: Qwen4Cache,
+        mtp_snap: Option<MtpDecoderSnapshot>,
+        first_token: Option<u32>,
+    ) {
+        if self.max_slots == 0 || tokens.len() < 16 {
+            return;
+        }
+        if cache.materialize_for_snapshot().is_err() {
+            return;
+        }
+        self.tick += 1;
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.tokens == tokens) {
+            existing.cache = cache;
+            existing.mtp_snap = mtp_snap;
+            if first_token.is_some() {
+                existing.first_token = first_token;
+            }
+            existing.last_used = self.tick;
+            return;
+        }
+        if self.entries.len() >= self.max_slots {
+            if let Some((evict_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+            {
+                self.entries.swap_remove(evict_idx);
+            }
+        }
+        self.entries.push(PrefixEntry {
+            tokens,
+            cache,
+            mtp_snap,
+            first_token,
+            last_used: self.tick,
+        });
+    }
+}
+
+// ============================================================================
+// Streaming Job Protocol
+// ============================================================================
+
 struct InferJob {
     messages: Vec<ChatMessage>,
+    sys_msg_count: usize,
     images: Vec<Vec<u8>>,
     max_tokens: usize,
     temperature: f32,
     reasoning_effort: ReasoningEffort,
-    reply: mpsc::Sender<Result<InferOutput, String>>,
+    stream: bool,
+    events: mpsc::Sender<StreamEvent>,
+}
+
+enum StreamEvent {
+    Delta {
+        reasoning: String,
+        content: String,
+    },
+    Done(InferOutput),
+    Err(String),
 }
 
 struct InferOutput {
     content: String,
     reasoning_content: Option<String>,
     prompt_tokens: usize,
+    prompt_cache_hit_tokens: usize,
     completion_tokens: usize,
     finish_reason: &'static str,
+}
+
+/// Safe incremental UTF-8 decoder helper: decodes `generated` and returns only newly
+/// completed UTF-8 text (holding back trailing incomplete multi-byte replacement chars).
+struct IncrementalTokenDecoder {
+    emitted_bytes: usize,
+}
+
+impl IncrementalTokenDecoder {
+    fn new() -> Self {
+        Self { emitted_bytes: 0 }
+    }
+
+    fn decode_new<T: Qwen4TokenizerProtocol>(
+        &mut self,
+        generated: &[u32],
+        tokenizer: &T,
+        is_final: bool,
+    ) -> String {
+        let Ok(full) = tokenizer.decode(generated) else {
+            return String::new();
+        };
+        if full.len() <= self.emitted_bytes {
+            return String::new();
+        }
+        if !is_final && full.ends_with('\u{FFFD}') {
+            return String::new();
+        }
+        if !full.is_char_boundary(self.emitted_bytes) {
+            return String::new();
+        }
+        let delta = full[self.emitted_bytes..].to_string();
+        self.emitted_bytes = full.len();
+        delta
+    }
 }
 
 fn parse_chat_messages(raw_msgs: &[Value]) -> Result<(Vec<ChatMessage>, Vec<Vec<u8>>), String> {
@@ -173,9 +429,11 @@ fn parse_chat_messages(raw_msgs: &[Value]) -> Result<(Vec<ChatMessage>, Vec<Vec<
                 for p in parts {
                     let ptype = p.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     match ptype {
-                        "text" | "input_text" => {
+                        "text" | "input_text" | "output_text" => {
                             if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
-                                cp.push(ContentPart::Text { text: t.to_string() });
+                                cp.push(ContentPart::Text {
+                                    text: t.to_string(),
+                                });
                             }
                         }
                         "image_url" | "input_image" => {
@@ -234,7 +492,18 @@ fn parse_reasoning_effort(body: &Value) -> ReasoningEffort {
     if let Some(false) = body.get("enable_thinking").and_then(|v| v.as_bool()) {
         return ReasoningEffort::Off;
     }
-    if let Some(eff) = body.get("reasoning_effort").and_then(|v| v.as_str()) {
+    if let Some(eff) = body
+        .get("reasoning")
+        .and_then(|v| v.get("effort"))
+        .and_then(|v| v.as_str())
+        .or_else(|| body.get("reasoning_effort").and_then(|v| v.as_str()))
+    {
+        if eff.eq_ignore_ascii_case("none")
+            || eff.eq_ignore_ascii_case("off")
+            || eff.eq_ignore_ascii_case("disabled")
+        {
+            return ReasoningEffort::Off;
+        }
         if let Ok(r) = ReasoningEffort::from_str(eff) {
             return r;
         }
@@ -284,47 +553,299 @@ fn write_json(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) {
     let _ = stream.write_all(&data);
 }
 
-fn write_sse_chat(stream: &mut TcpStream, id: &str, created: u64, model: &str, out: &InferOutput) {
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-    let _ = stream.write_all(hdr.as_bytes());
-    if let Some(ref r) = out.reasoning_content {
-        if !r.is_empty() {
-            let chunk = json!({
-                "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-                "choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": r}, "finish_reason": null}]
-            });
-            let _ = write!(stream, "data: {}\n\n", chunk);
+fn usage_json(out: &InferOutput) -> Value {
+    let hit = out.prompt_cache_hit_tokens.min(out.prompt_tokens);
+    let miss = out.prompt_tokens.saturating_sub(hit);
+    json!({
+        "prompt_tokens": out.prompt_tokens,
+        "completion_tokens": out.completion_tokens,
+        "total_tokens": out.prompt_tokens + out.completion_tokens,
+        "prompt_cache_hit_tokens": hit,
+        "prompt_cache_miss_tokens": miss,
+        "prompt_tokens_details": {"cached_tokens": hit}
+    })
+}
+
+fn stream_sse_chat(
+    stream: &mut TcpStream,
+    id: &str,
+    created: u64,
+    model: &str,
+    rx: mpsc::Receiver<StreamEvent>,
+) {
+    let mut headers_sent = false;
+    let mut role_sent = false;
+    let send_headers = |s: &mut TcpStream| -> bool {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+        s.write_all(hdr.as_bytes()).is_ok() && s.flush().is_ok()
+    };
+
+    for ev in rx {
+        match ev {
+            StreamEvent::Delta { reasoning, content } => {
+                if reasoning.is_empty() && content.is_empty() {
+                    continue;
+                }
+                if !headers_sent {
+                    if !send_headers(stream) {
+                        return;
+                    }
+                    headers_sent = true;
+                }
+                let mut delta = serde_json::Map::new();
+                if !role_sent {
+                    delta.insert("role".into(), json!("assistant"));
+                    role_sent = true;
+                }
+                if !reasoning.is_empty() {
+                    delta.insert("reasoning_content".into(), json!(reasoning));
+                }
+                if !content.is_empty() {
+                    delta.insert("content".into(), json!(content));
+                }
+                let chunk = json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "delta": Value::Object(delta), "finish_reason": null}]
+                });
+                if write!(stream, "data: {}\n\n", chunk).is_err() || stream.flush().is_err() {
+                    return;
+                }
+            }
+            StreamEvent::Done(out) => {
+                if !headers_sent && !send_headers(stream) {
+                    return;
+                }
+                let fin = json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": out.finish_reason}],
+                    "usage": usage_json(&out)
+                });
+                let _ = write!(stream, "data: {}\n\ndata: [DONE]\n\n", fin);
+                let _ = stream.flush();
+                return;
+            }
+            StreamEvent::Err(e) => {
+                if !headers_sent {
+                    write_json(
+                        stream,
+                        500,
+                        "Internal Server Error",
+                        &json!({"error": {"message": e}}),
+                    );
+                } else {
+                    let err_chunk = json!({"error": {"message": e}});
+                    let _ = write!(stream, "data: {}\n\ndata: [DONE]\n\n", err_chunk);
+                    let _ = stream.flush();
+                }
+                return;
+            }
         }
     }
-    let chunk = json!({
-        "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-        "choices": [{"index": 0, "delta": {"role": "assistant", "content": out.content}, "finish_reason": null}]
-    });
-    let _ = write!(stream, "data: {}\n\n", chunk);
-    let fin = json!({
-        "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-        "choices": [{"index": 0, "delta": {}, "finish_reason": out.finish_reason}],
+}
+
+fn build_response_object(rid: &str, created: u64, model: &str, out: &InferOutput) -> Value {
+    let status = if out.finish_reason == "length" {
+        "incomplete"
+    } else {
+        "completed"
+    };
+    let mut output_items = Vec::new();
+    if let Some(ref r) = out.reasoning_content {
+        if !r.is_empty() {
+            output_items.push(json!({
+                "type": "reasoning",
+                "id": format!("rs_{rid}"),
+                "status": status,
+                "summary": [{"type": "summary_text", "text": r}]
+            }));
+        }
+    }
+    output_items.push(json!({
+        "type": "message",
+        "id": format!("msg_{rid}"),
+        "status": status,
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": out.content}]
+    }));
+    let hit = out.prompt_cache_hit_tokens.min(out.prompt_tokens);
+    let mut obj = json!({
+        "id": rid,
+        "object": "response",
+        "created_at": created,
+        "status": status,
+        "model": model,
+        "output": output_items,
         "usage": {
-            "prompt_tokens": out.prompt_tokens,
-            "completion_tokens": out.completion_tokens,
+            "input_tokens": out.prompt_tokens,
+            "output_tokens": out.completion_tokens,
             "total_tokens": out.prompt_tokens + out.completion_tokens,
-            "prompt_cache_hit_tokens": 0,
-            "prompt_cache_miss_tokens": out.prompt_tokens,
-            "prompt_tokens_details": {"cached_tokens": 0}
+            "input_tokens_details": {"cached_tokens": hit}
         }
     });
-    let _ = write!(stream, "data: {}\n\ndata: [DONE]\n\n", fin);
+    if status == "incomplete" {
+        obj["incomplete_details"] = json!({"reason": "max_output_tokens"});
+    }
+    obj
+}
+
+fn stream_sse_responses(
+    stream: &mut TcpStream,
+    rid: &str,
+    created: u64,
+    model: &str,
+    rx: mpsc::Receiver<StreamEvent>,
+    save_ctx: Option<(Arc<Mutex<ResponseHistoryStore>>, Vec<ChatMessage>)>,
+) {
+    let mut headers_sent = false;
+    let send_headers = |s: &mut TcpStream| -> bool {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+        if s.write_all(hdr.as_bytes()).is_err() {
+            return false;
+        }
+        let created_ev = json!({
+            "type": "response.created",
+            "response": {
+                "id": rid,
+                "object": "response",
+                "created_at": created,
+                "status": "in_progress",
+                "model": model
+            }
+        });
+        write!(s, "event: response.created\ndata: {}\n\n", created_ev).is_ok() && s.flush().is_ok()
+    };
+
+    for ev in rx {
+        match ev {
+            StreamEvent::Delta { reasoning, content } => {
+                if reasoning.is_empty() && content.is_empty() {
+                    continue;
+                }
+                if !headers_sent {
+                    if !send_headers(stream) {
+                        return;
+                    }
+                    headers_sent = true;
+                }
+                if !reasoning.is_empty() {
+                    let ev_json = json!({
+                        "type": "response.reasoning_text.delta",
+                        "item_id": format!("rs_{rid}"),
+                        "output_index": 0,
+                        "content_index": 0,
+                        "delta": reasoning
+                    });
+                    if write!(
+                        stream,
+                        "event: response.reasoning_text.delta\ndata: {}\n\n",
+                        ev_json
+                    )
+                    .is_err()
+                        || stream.flush().is_err()
+                    {
+                        return;
+                    }
+                }
+                if !content.is_empty() {
+                    let ev_json = json!({
+                        "type": "response.output_text.delta",
+                        "item_id": format!("msg_{rid}"),
+                        "output_index": 0,
+                        "content_index": 0,
+                        "delta": content
+                    });
+                    if write!(
+                        stream,
+                        "event: response.output_text.delta\ndata: {}\n\n",
+                        ev_json
+                    )
+                    .is_err()
+                        || stream.flush().is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            StreamEvent::Done(out) => {
+                if let Some((store, mut msgs)) = save_ctx {
+                    let assistant_msg = if let Some(ref r) = out.reasoning_content {
+                        ChatMessage::assistant_with_thinking(
+                            r.clone(),
+                            MessageContent::Text(out.content.clone()),
+                        )
+                    } else {
+                        ChatMessage::assistant(MessageContent::Text(out.content.clone()))
+                    };
+                    msgs.push(assistant_msg);
+                    if let Ok(mut g) = store.lock() {
+                        g.insert(rid.to_string(), msgs);
+                    }
+                }
+                if !headers_sent && !send_headers(stream) {
+                    return;
+                }
+                let resp_obj = build_response_object(rid, created, model, &out);
+                let ev_type = if out.finish_reason == "length" {
+                    "response.incomplete"
+                } else {
+                    "response.completed"
+                };
+                let term_ev = json!({
+                    "type": ev_type,
+                    "response": resp_obj
+                });
+                let _ = write!(
+                    stream,
+                    "event: {ev_type}\ndata: {}\n\ndata: [DONE]\n\n",
+                    term_ev
+                );
+                let _ = stream.flush();
+                return;
+            }
+            StreamEvent::Err(e) => {
+                if !headers_sent {
+                    write_json(
+                        stream,
+                        500,
+                        "Internal Server Error",
+                        &json!({"error": {"message": e}}),
+                    );
+                } else {
+                    let fail_ev = json!({
+                        "type": "response.failed",
+                        "error": {"code": "server_error", "message": e}
+                    });
+                    let _ = write!(
+                        stream,
+                        "event: response.failed\ndata: {}\n\ndata: [DONE]\n\n",
+                        fail_ev
+                    );
+                    let _ = stream.flush();
+                }
+                return;
+            }
+        }
+    }
 }
 
 struct SharedMeta {
     name: String,
     context_window: Option<u64>,
+    default_max_tokens: usize,
     has_mtp: bool,
     has_vision: bool,
     tx: mpsc::Sender<InferJob>,
+    resp_history: Arc<Mutex<ResponseHistoryStore>>,
 }
 
 fn handle_client(mut stream: TcpStream, meta: Arc<SharedMeta>) {
+    let _ = stream.set_nodelay(true);
     let Ok((method, path, body_bytes)) = read_http_request(&mut stream) else {
         return;
     };
@@ -362,14 +883,24 @@ fn handle_client(mut stream: TcpStream, meta: Arc<SharedMeta>) {
             let body: Value = match serde_json::from_slice(&body_bytes) {
                 Ok(v) => v,
                 Err(e) => {
-                    write_json(&mut stream, 400, "Bad Request", &json!({"error": {"message": e.to_string()}}));
+                    write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"error": {"message": e.to_string()}}),
+                    );
                     return;
                 }
             };
             let raw_msgs = match body.get("messages").and_then(|v| v.as_array()) {
                 Some(a) if !a.is_empty() => a,
                 _ => {
-                    write_json(&mut stream, 400, "Bad Request", &json!({"error": {"message": "messages array required"}}));
+                    write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"error": {"message": "messages array required"}}),
+                    );
                     return;
                 }
             };
@@ -380,13 +911,29 @@ fn handle_client(mut stream: TcpStream, meta: Arc<SharedMeta>) {
                     return;
                 }
             };
+            let sys_msg_count = raw_msgs
+                .iter()
+                .take_while(|m| {
+                    matches!(
+                        m.get("role").and_then(|v| v.as_str()).unwrap_or(""),
+                        "system" | "developer"
+                    )
+                })
+                .count();
             let max_tokens = body
                 .get("max_completion_tokens")
                 .or_else(|| body.get("max_tokens"))
                 .and_then(|v| v.as_u64())
-                .unwrap_or(512) as usize;
-            let temperature = body.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            let stream_mode = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+                .map(|v| v as usize)
+                .unwrap_or(meta.default_max_tokens);
+            let temperature = body
+                .get("temperature")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32;
+            let stream_mode = body
+                .get("stream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let reasoning_effort = parse_reasoning_effort(&body);
 
             let (rtx, rrx) = mpsc::channel();
@@ -394,155 +941,295 @@ fn handle_client(mut stream: TcpStream, meta: Arc<SharedMeta>) {
                 .tx
                 .send(InferJob {
                     messages,
+                    sys_msg_count,
                     images,
                     max_tokens: max_tokens.max(1),
                     temperature,
                     reasoning_effort,
-                    reply: rtx,
+                    stream: stream_mode,
+                    events: rtx,
                 })
                 .is_err()
             {
-                write_json(&mut stream, 503, "Service Unavailable", &json!({"error": {"message": "worker stopped"}}));
+                write_json(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    &json!({"error": {"message": "worker stopped"}}),
+                );
                 return;
             }
-            match rrx.recv() {
-                Ok(Ok(out)) => {
-                    let created = now_s();
-                    let id = format!("chatcmpl-qwen4-{created}");
-                    if stream_mode {
-                        write_sse_chat(&mut stream, &id, created, &meta.name, &out);
-                    } else {
-                        let mut msg = json!({"role": "assistant", "content": out.content});
-                        if let Some(ref r) = out.reasoning_content {
-                            if !r.is_empty() {
-                                msg["reasoning_content"] = json!(r);
-                            }
-                        }
-                        write_json(
-                            &mut stream,
-                            200,
-                            "OK",
-                            &json!({
-                                "id": id,
-                                "object": "chat.completion",
-                                "created": created,
-                                "model": meta.name,
-                                "choices": [{"index": 0, "message": msg, "finish_reason": out.finish_reason}],
-                                "usage": {
-                                    "prompt_tokens": out.prompt_tokens,
-                                    "completion_tokens": out.completion_tokens,
-                                    "total_tokens": out.prompt_tokens + out.completion_tokens,
-                                    "prompt_cache_hit_tokens": 0,
-                                    "prompt_cache_miss_tokens": out.prompt_tokens,
-                                    "prompt_tokens_details": {"cached_tokens": 0}
+
+            let created = now_s();
+            let id = format!("chatcmpl-qwen4-{created}");
+            if stream_mode {
+                stream_sse_chat(&mut stream, &id, created, &meta.name, rrx);
+            } else {
+                for ev in rrx {
+                    match ev {
+                        StreamEvent::Delta { .. } => {}
+                        StreamEvent::Done(out) => {
+                            let mut msg = json!({"role": "assistant", "content": out.content});
+                            if let Some(ref r) = out.reasoning_content {
+                                if !r.is_empty() {
+                                    msg["reasoning_content"] = json!(r);
                                 }
-                            }),
-                        );
+                            }
+                            write_json(
+                                &mut stream,
+                                200,
+                                "OK",
+                                &json!({
+                                    "id": id,
+                                    "object": "chat.completion",
+                                    "created": created,
+                                    "model": meta.name,
+                                    "choices": [{"index": 0, "message": msg, "finish_reason": out.finish_reason}],
+                                    "usage": usage_json(&out)
+                                }),
+                            );
+                            return;
+                        }
+                        StreamEvent::Err(e) => {
+                            write_json(
+                                &mut stream,
+                                500,
+                                "Internal Server Error",
+                                &json!({"error": {"message": e}}),
+                            );
+                            return;
+                        }
                     }
                 }
-                Ok(Err(e)) => {
-                    write_json(&mut stream, 500, "Internal Server Error", &json!({"error": {"message": e}}));
-                }
-                Err(_) => {
-                    write_json(&mut stream, 500, "Internal Server Error", &json!({"error": {"message": "inference channel dropped"}}));
-                }
+                write_json(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &json!({"error": {"message": "inference channel dropped"}}),
+                );
             }
         }
         ("POST", "/v1/responses") | ("POST", "/responses") => {
             let body: Value = match serde_json::from_slice(&body_bytes) {
                 Ok(v) => v,
                 Err(e) => {
-                    write_json(&mut stream, 400, "Bad Request", &json!({"error": {"message": e.to_string()}}));
+                    write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"error": {"message": e.to_string()}}),
+                    );
                     return;
                 }
             };
             let mut raw_msgs = Vec::new();
-            if let Some(instr) = body.get("instructions").and_then(|v| v.as_str()) {
-                raw_msgs.push(json!({"role": "system", "content": instr}));
+            let prev_msgs = body
+                .get("previous_response_id")
+                .and_then(|v| v.as_str())
+                .and_then(|pid| meta.resp_history.lock().ok().and_then(|g| g.get(pid)));
+            if prev_msgs.is_none() {
+                if let Some(instr) = body.get("instructions").and_then(|v| v.as_str()) {
+                    if !instr.is_empty() {
+                        raw_msgs.push(json!({"role": "system", "content": instr}));
+                    }
+                }
             }
             match body.get("input") {
                 Some(Value::String(s)) => raw_msgs.push(json!({"role": "user", "content": s})),
                 Some(Value::Array(arr)) => raw_msgs.extend(arr.iter().cloned()),
                 _ => {
-                    write_json(&mut stream, 400, "Bad Request", &json!({"error": {"message": "input required"}}));
+                    write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"error": {"message": "input required"}}),
+                    );
                     return;
                 }
             }
-            let (messages, images) = match parse_chat_messages(&raw_msgs) {
+            let (new_messages, images) = match parse_chat_messages(&raw_msgs) {
                 Ok(x) => x,
                 Err(e) => {
                     write_json(&mut stream, 400, "Bad Request", &json!({"error": {"message": e}}));
                     return;
                 }
             };
-            let max_tokens = body.get("max_output_tokens").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
-            let temperature = body.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let sys_msg_count = match prev_msgs {
+                Some(_) => 0,
+                None => raw_msgs
+                    .iter()
+                    .take_while(|m| {
+                        matches!(
+                            m.get("role").and_then(|v| v.as_str()).unwrap_or(""),
+                            "system" | "developer"
+                        )
+                    })
+                    .count(),
+            };
+            let messages = match prev_msgs {
+                Some(mut prev) => {
+                    prev.extend(new_messages);
+                    prev
+                }
+                None => new_messages,
+            };
+            let max_tokens = body
+                .get("max_output_tokens")
+                .or_else(|| body.get("max_tokens"))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(meta.default_max_tokens);
+            let temperature = body
+                .get("temperature")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32;
+            let stream_mode = body
+                .get("stream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let store_resp = body.get("store").and_then(|v| v.as_bool()).unwrap_or(true);
             let reasoning_effort = parse_reasoning_effort(&body);
+            let saved_msgs = if store_resp {
+                Some((Arc::clone(&meta.resp_history), messages.clone()))
+            } else {
+                None
+            };
             let (rtx, rrx) = mpsc::channel();
             if meta
                 .tx
                 .send(InferJob {
                     messages,
+                    sys_msg_count,
                     images,
                     max_tokens: max_tokens.max(1),
                     temperature,
                     reasoning_effort,
-                    reply: rtx,
+                    stream: stream_mode,
+                    events: rtx,
                 })
                 .is_err()
             {
-                write_json(&mut stream, 503, "Service Unavailable", &json!({"error": {"message": "worker stopped"}}));
+                write_json(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    &json!({"error": {"message": "worker stopped"}}),
+                );
                 return;
             }
-            match rrx.recv() {
-                Ok(Ok(out)) => {
-                    let created = now_s();
-                    let rid = format!("resp_qwen4_{created}");
-                    write_json(
-                        &mut stream,
-                        200,
-                        "OK",
-                        &json!({
-                            "id": rid,
-                            "object": "response",
-                            "created_at": created,
-                            "status": "completed",
-                            "model": meta.name,
-                            "output": [{
-                                "type": "message",
-                                "id": format!("msg_{created}"),
-                                "status": "completed",
-                                "role": "assistant",
-                                "content": [{"type": "output_text", "text": out.content}]
-                            }],
-                            "usage": {
-                                "input_tokens": out.prompt_tokens,
-                                "output_tokens": out.completion_tokens,
-                                "total_tokens": out.prompt_tokens + out.completion_tokens,
-                                "input_tokens_details": {"cached_tokens": 0}
+            let created = now_s();
+            let rid = format!("resp_qwen4_{}_{}", created, next_req_seq());
+            if stream_mode {
+                stream_sse_responses(&mut stream, &rid, created, &meta.name, rrx, saved_msgs);
+            } else {
+                for ev in rrx {
+                    match ev {
+                        StreamEvent::Delta { .. } => {}
+                        StreamEvent::Done(out) => {
+                            if let Some((store, mut msgs)) = saved_msgs {
+                                let assistant_msg = if let Some(ref r) = out.reasoning_content {
+                                    ChatMessage::assistant_with_thinking(
+                                        r.clone(),
+                                        MessageContent::Text(out.content.clone()),
+                                    )
+                                } else {
+                                    ChatMessage::assistant(MessageContent::Text(out.content.clone()))
+                                };
+                                msgs.push(assistant_msg);
+                                if let Ok(mut g) = store.lock() {
+                                    g.insert(rid.clone(), msgs);
+                                }
                             }
-                        }),
-                    );
+                            let resp_obj = build_response_object(&rid, created, &meta.name, &out);
+                            write_json(&mut stream, 200, "OK", &resp_obj);
+                            return;
+                        }
+                        StreamEvent::Err(e) => {
+                            write_json(
+                                &mut stream,
+                                500,
+                                "Internal Server Error",
+                                &json!({"error": {"message": e}}),
+                            );
+                            return;
+                        }
+                    }
                 }
-                Ok(Err(e)) => write_json(&mut stream, 500, "Internal Server Error", &json!({"error": {"message": e}})),
-                Err(_) => write_json(&mut stream, 500, "Internal Server Error", &json!({"error": {"message": "inference dropped"}})),
+                write_json(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &json!({"error": {"message": "inference dropped"}}),
+                );
             }
         }
-        _ => write_json(&mut stream, 404, "Not Found", &json!({"error": {"message": "not found"}})),
+        _ => write_json(
+            &mut stream,
+            404,
+            "Not Found",
+            &json!({"error": {"message": "not found"}}),
+        ),
     }
+}
+
+fn emit_stream_tokens<T: Qwen4TokenizerProtocol>(
+    stream_enabled: bool,
+    generated: &[u32],
+    tokenizer: &T,
+    inc_dec: &mut IncrementalTokenDecoder,
+    parser: &mut StreamingResponseParser,
+    tx: &mpsc::Sender<StreamEvent>,
+    is_final: bool,
+) -> bool {
+    if !stream_enabled {
+        return true;
+    }
+    let chunk = inc_dec.decode_new(generated, tokenizer, is_final);
+    let mut delta = if chunk.is_empty() {
+        Default::default()
+    } else {
+        parser.push(&chunk)
+    };
+    if is_final {
+        let fin = parser.finish();
+        delta.reasoning_delta.push_str(&fin.reasoning_delta);
+        delta.content_delta.push_str(&fin.content_delta);
+    }
+    if !delta.reasoning_delta.is_empty() || !delta.content_delta.is_empty() {
+        return tx
+            .send(StreamEvent::Delta {
+                reasoning: delta.reasoning_delta,
+                content: delta.content_delta,
+            })
+            .is_ok();
+    }
+    true
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = parse_args()?;
+    if cfg.cache_limit_gb > 0 {
+        let bytes = cfg.cache_limit_gb.saturating_mul(1024 * 1024 * 1024);
+        let prev = set_cache_limit(bytes);
+        eprintln!(
+            "[qwen4-serve] MLX cache limit set to {} GiB (prev {:.1} GiB)",
+            cfg.cache_limit_gb,
+            prev as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+    }
     let context_window = read_context_window(&cfg.model_dir);
+    let default_max_tokens = read_default_max_output_tokens(&cfg.model_dir);
     let t0 = Instant::now();
     eprintln!(
-        "[qwen4-serve] loading {} (ple={}, mtp={}, vision={}, ctx={:?})...",
+        "[qwen4-serve] loading {} (ple={}, mtp={} drafts={}, vision={}, prefix_slots={}, ctx={:?}, default_max_tokens={})...",
         cfg.model_dir.display(),
         cfg.ple_mode.as_str(),
         cfg.use_mtp,
+        cfg.mtp_drafts,
         cfg.load_vision,
-        context_window
+        cfg.prefix_cache_slots,
+        context_window,
+        default_max_tokens
     );
     let tokenizer = load_qwen4_tokenizer(&cfg.model_dir)?;
     let mut model = load_model_with_options(
@@ -572,7 +1259,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     eprintln!(
-        "[qwen4-serve] loaded in {:.2}s (ple={}, mtp={}, vision={})",
+        "[qwen4-serve] loaded in {:.2}s (ple={}, mtp={}, vision={}, metal4=on, superfused=on)",
         t0.elapsed().as_secs_f64(),
         model.has_ple(),
         mtp_decoder.is_some(),
@@ -587,9 +1274,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let meta = Arc::new(SharedMeta {
         name: cfg.name,
         context_window,
+        default_max_tokens,
         has_mtp,
         has_vision,
         tx,
+        resp_history: Arc::new(Mutex::new(ResponseHistoryStore::new(64))),
     });
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
@@ -600,13 +1289,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Dedicated single-threaded MLX Metal GPU inference loop.
     let encoder = Qwen4ChatEncoder::new();
+    let mut prefix_cache = PrefixCache::new(cfg.prefix_cache_slots);
+    let clear_each_req = std::env::var("QWEN4_CLEAR_CACHE_EACH_REQ").as_deref() == Ok("1");
+
     for job in rx {
+        let t_req = Instant::now();
         let res = (|| -> Result<InferOutput, String> {
             let mut image_embeds_parts: Vec<Array> = Vec::new();
             let mut image_grids: Vec<[i32; 3]> = Vec::new();
             let mut vis_counts: Vec<usize> = Vec::new();
             for img_bytes in &job.images {
-                let (emb, grid) = model.encode_image_bytes(img_bytes).map_err(|e| e.to_string())?;
+                let (emb, grid) = model
+                    .encode_image_bytes(img_bytes)
+                    .map_err(|e| e.to_string())?;
                 eval([&emb]).map_err(|e| e.to_string())?;
                 vis_counts.push(emb.shape()[0] as usize);
                 image_embeds_parts.push(emb);
@@ -628,24 +1323,181 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 expand_image_pad_tokens(&base_ids, &vis_counts)
             };
             let prompt_tokens = prompt_ids.len();
-            let mut cache = model.make_cache();
+            let mut prompt_cache_hit_tokens = 0usize;
             let mut generated: Vec<u32> = Vec::with_capacity(job.max_tokens);
             let mut finish_reason: &'static str = "length";
+            let mut inc_dec = IncrementalTokenDecoder::new();
+            let mut stream_parser = StreamingResponseParser::new(thinking_enabled, Vec::new());
+            let mut client_alive = true;
 
             if image_embeds_parts.is_empty() {
+                // Compute reusable message-boundary checkpoints (system prompt + prior turns)
+                // so HTTP requests sharing a long system prompt or multi-turn history always hit
+                // the hybrid DeltaNet+QSA prefix cache even when user turns or stripped `<think>` differ.
+                let mut checkpoints: Vec<usize> = Vec::new();
+                let prefix_opts = ChatOptions {
+                    add_generation_prompt: false,
+                    enable_thinking: Some(thinking_enabled),
+                    reasoning_effort: Some(job.reasoning_effort),
+                    ..ChatOptions::default()
+                };
+                if job.sys_msg_count > 0 && job.sys_msg_count < job.messages.len() {
+                    if let Ok(sys_ids) = encoder.render_tokens(
+                        &job.messages[..job.sys_msg_count],
+                        &[],
+                        &prefix_opts,
+                        &tokenizer,
+                    ) {
+                        if sys_ids.len() >= 64
+                            && sys_ids.len() < prompt_ids.len()
+                            && prompt_ids.starts_with(&sys_ids)
+                        {
+                            checkpoints.push(sys_ids.len());
+                        }
+                    }
+                }
+                if job.messages.len() >= 3 && job.messages.len() - 1 > job.sys_msg_count {
+                    if let Ok(prior_ids) = encoder.render_tokens(
+                        &job.messages[..job.messages.len() - 1],
+                        &[],
+                        &prefix_opts,
+                        &tokenizer,
+                    ) {
+                        let last_cp = checkpoints.last().copied().unwrap_or(0);
+                        if prior_ids.len() >= 64
+                            && prior_ids.len() > last_cp
+                            && prior_ids.len() < prompt_ids.len()
+                            && prompt_ids.starts_with(&prior_ids)
+                        {
+                            checkpoints.push(prior_ids.len());
+                        }
+                    }
+                }
+
                 if let Some(ref mut dec) = mtp_decoder {
                     dec.config.temperature = job.temperature;
-                    let first = dec
-                        .prefill(&mut model, &mut cache, &prompt_ids)
-                        .map_err(|e| e.to_string())?;
+                    let allow_exact = job.temperature <= 0.0;
+                    let (mut cache, first) =
+                        if let Some((hit_len, cached_c, Some(mtp_snap), exact_first)) =
+                            prefix_cache.find_longest_prefix(&prompt_ids, true, allow_exact)
+                        {
+                            let mut c = cached_c;
+                            prompt_cache_hit_tokens = hit_len;
+                            if let Some(tok) = exact_first {
+                                dec.restore_snapshot(&mtp_snap, tok);
+                                (c, tok)
+                            } else {
+                                let mut cur_pos = hit_len;
+                                let mut cur_snap = mtp_snap;
+                                for &cp in &checkpoints {
+                                    if cp > cur_pos {
+                                        let _ = dec
+                                            .prefill_from_snapshot(
+                                                &mut model,
+                                                &mut c,
+                                                &cur_snap,
+                                                &prompt_ids[cur_pos..cp],
+                                            )
+                                            .map_err(|e| e.to_string())?;
+                                        cur_snap = dec.snapshot_state();
+                                        prefix_cache.insert(
+                                            prompt_ids[..cp].to_vec(),
+                                            c.clone(),
+                                            Some(cur_snap.clone()),
+                                            None,
+                                        );
+                                        cur_pos = cp;
+                                    }
+                                }
+                                let tok = dec
+                                    .prefill_from_snapshot(
+                                        &mut model,
+                                        &mut c,
+                                        &cur_snap,
+                                        &prompt_ids[cur_pos..],
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                (c, tok)
+                            }
+                        } else {
+                            let mut c = model.make_cache();
+                            let mut cur_pos = 0usize;
+                            let mut cur_snap: Option<MtpDecoderSnapshot> = None;
+                            for &cp in &checkpoints {
+                                if cp > cur_pos {
+                                    if let Some(ref snap) = cur_snap {
+                                        let _ = dec
+                                            .prefill_from_snapshot(
+                                                &mut model,
+                                                &mut c,
+                                                snap,
+                                                &prompt_ids[cur_pos..cp],
+                                            )
+                                            .map_err(|e| e.to_string())?;
+                                    } else {
+                                        let _ = dec
+                                            .prefill(&mut model, &mut c, &prompt_ids[..cp])
+                                            .map_err(|e| e.to_string())?;
+                                    }
+                                    let snap = dec.snapshot_state();
+                                    prefix_cache.insert(
+                                        prompt_ids[..cp].to_vec(),
+                                        c.clone(),
+                                        Some(snap.clone()),
+                                        None,
+                                    );
+                                    cur_snap = Some(snap);
+                                    cur_pos = cp;
+                                }
+                            }
+                            let tok = if let Some(ref snap) = cur_snap {
+                                dec.prefill_from_snapshot(
+                                    &mut model,
+                                    &mut c,
+                                    snap,
+                                    &prompt_ids[cur_pos..],
+                                )
+                                .map_err(|e| e.to_string())?
+                            } else {
+                                dec.prefill(&mut model, &mut c, &prompt_ids)
+                                    .map_err(|e| e.to_string())?
+                            };
+                            (c, tok)
+                        };
+
+                    let t_prefill_ms = t_req.elapsed().as_secs_f64() * 1000.0;
+                    // Save post-prefill snapshot (with exact first_token when greedy) for instant repeat/prefix reuse
+                    if prompt_cache_hit_tokens < prompt_ids.len() {
+                        prefix_cache.insert(
+                            prompt_ids.clone(),
+                            cache.clone(),
+                            Some(dec.snapshot_state()),
+                            if allow_exact { Some(first) } else { None },
+                        );
+                    }
+
+                    // Track full token stream matching target_cache's committed prefix
+                    let mut all_tokens = prompt_ids.clone();
+                    all_tokens.push(first);
+
                     if stop_ids.contains(&first) {
                         finish_reason = "stop";
                     } else {
                         generated.push(first);
-                        while generated.len() < job.max_tokens {
+                        client_alive = emit_stream_tokens(
+                            job.stream,
+                            &generated,
+                            &tokenizer,
+                            &mut inc_dec,
+                            &mut stream_parser,
+                            &job.events,
+                            false,
+                        );
+                        while client_alive && generated.len() < job.max_tokens {
                             let round = dec
                                 .step_round(&mut model, &mut cache)
                                 .map_err(|e| e.to_string())?;
+                            all_tokens.extend_from_slice(&round.tokens);
                             let mut hit_stop = false;
                             for tok in round.tokens {
                                 if stop_ids.contains(&tok) {
@@ -658,26 +1510,84 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     break;
                                 }
                             }
+                            client_alive = emit_stream_tokens(
+                                job.stream,
+                                &generated,
+                                &tokenizer,
+                                &mut inc_dec,
+                                &mut stream_parser,
+                                &job.events,
+                                false,
+                            );
                             if hit_stop {
                                 break;
                             }
                         }
                     }
+
+                    // Save post-generation snapshot matching exact committed cache offset
+                    let committed = cache.offset() as usize;
+                    if committed > prompt_tokens && committed <= all_tokens.len() {
+                        prefix_cache.insert(
+                            all_tokens[..committed].to_vec(),
+                            cache,
+                            Some(dec.snapshot_state()),
+                            None,
+                        );
+                    }
+
+                    let total_ms = t_req.elapsed().as_secs_f64() * 1000.0;
+                    let dec_ms = (total_ms - t_prefill_ms).max(0.001);
+                    eprintln!(
+                        "[qwen4-serve] prompt={} (hit={}) gen={} ttft={:.1}ms dec={:.1}tok/s mtp_acc={:.1}% ({:.2}tok/rnd)",
+                        prompt_tokens,
+                        prompt_cache_hit_tokens,
+                        generated.len(),
+                        t_prefill_ms,
+                        (generated.len().saturating_sub(1)) as f64 / (dec_ms / 1000.0),
+                        dec.stats.acceptance_rate() * 100.0,
+                        dec.stats.tokens_per_round(),
+                    );
                 } else {
-                    let prompt_i32: Vec<i32> = prompt_ids.iter().map(|&x| x as i32).collect();
+                    let (mut cache, suffix_slice) = if let Some((hit_len, cached_c, _, _)) =
+                        prefix_cache.find_longest_prefix(&prompt_ids, false, false)
+                    {
+                        prompt_cache_hit_tokens = hit_len;
+                        (cached_c, &prompt_ids[hit_len..])
+                    } else {
+                        (model.make_cache(), &prompt_ids[..])
+                    };
+
+                    let prompt_i32: Vec<i32> = suffix_slice.iter().map(|&x| x as i32).collect();
                     let prompt_arr = Array::from_slice(&prompt_i32, &[1, prompt_i32.len() as i32]);
-                    let logits = model.forward(&prompt_arr, &mut cache).map_err(|e| e.to_string())?;
-                    let first_arr =
-                        sample(&logits.index((.., -1, ..)), job.temperature).map_err(|e| e.to_string())?;
+                    let logits = model
+                        .forward(&prompt_arr, &mut cache)
+                        .map_err(|e| e.to_string())?;
+                    let first_arr = sample(&logits.index((.., -1, ..)), job.temperature)
+                        .map_err(|e| e.to_string())?;
                     eval([&first_arr]).map_err(|e| e.to_string())?;
+
+                    prefix_cache.insert(prompt_ids.clone(), cache.clone(), None, None);
+
                     let mut cur = first_arr.item::<i32>() as u32;
                     if stop_ids.contains(&cur) {
                         finish_reason = "stop";
                     } else {
                         generated.push(cur);
-                        while generated.len() < job.max_tokens {
+                        client_alive = emit_stream_tokens(
+                            job.stream,
+                            &generated,
+                            &tokenizer,
+                            &mut inc_dec,
+                            &mut stream_parser,
+                            &job.events,
+                            false,
+                        );
+                        while client_alive && generated.len() < job.max_tokens {
                             let step = Array::from_slice(&[cur as i32], &[1, 1]);
-                            let lg = model.forward(&step, &mut cache).map_err(|e| e.to_string())?;
+                            let lg = model
+                                .forward(&step, &mut cache)
+                                .map_err(|e| e.to_string())?;
                             let na = sample(&lg.index((.., -1, ..)), job.temperature)
                                 .map_err(|e| e.to_string())?;
                             eval([&na]).map_err(|e| e.to_string())?;
@@ -687,10 +1597,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 break;
                             }
                             generated.push(cur);
+                            client_alive = emit_stream_tokens(
+                                job.stream,
+                                &generated,
+                                &tokenizer,
+                                &mut inc_dec,
+                                &mut stream_parser,
+                                &job.events,
+                                false,
+                            );
                         }
                     }
                 }
             } else {
+                let mut cache = model.make_cache();
                 let img_emb = if image_embeds_parts.len() == 1 {
                     image_embeds_parts.remove(0)
                 } else {
@@ -710,19 +1630,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .map_err(|e| e.to_string())?
                     .logits;
-                let first_arr =
-                    sample(&logits.index((.., -1, ..)), job.temperature).map_err(|e| e.to_string())?;
+                let first_arr = sample(&logits.index((.., -1, ..)), job.temperature)
+                    .map_err(|e| e.to_string())?;
                 eval([&first_arr]).map_err(|e| e.to_string())?;
                 let mut cur = first_arr.item::<i32>() as u32;
                 if stop_ids.contains(&cur) {
                     finish_reason = "stop";
                 } else {
                     generated.push(cur);
-                    while generated.len() < job.max_tokens {
+                    client_alive = emit_stream_tokens(
+                        job.stream,
+                        &generated,
+                        &tokenizer,
+                        &mut inc_dec,
+                        &mut stream_parser,
+                        &job.events,
+                        false,
+                    );
+                    while client_alive && generated.len() < job.max_tokens {
                         let step = Array::from_slice(&[cur as i32], &[1, 1]);
-                        let lg = model.forward(&step, &mut cache).map_err(|e| e.to_string())?;
-                        let na =
-                            sample(&lg.index((.., -1, ..)), job.temperature).map_err(|e| e.to_string())?;
+                        let lg = model
+                            .forward(&step, &mut cache)
+                            .map_err(|e| e.to_string())?;
+                        let na = sample(&lg.index((.., -1, ..)), job.temperature)
+                            .map_err(|e| e.to_string())?;
                         eval([&na]).map_err(|e| e.to_string())?;
                         cur = na.item::<i32>() as u32;
                         if stop_ids.contains(&cur) {
@@ -730,12 +1661,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             break;
                         }
                         generated.push(cur);
+                        client_alive = emit_stream_tokens(
+                            job.stream,
+                            &generated,
+                            &tokenizer,
+                            &mut inc_dec,
+                            &mut stream_parser,
+                            &job.events,
+                            false,
+                        );
                     }
                 }
+                // Free temporary ViT activation buffers immediately after multimodal requests
+                clear_cache();
+            }
+
+            if client_alive {
+                let _ = emit_stream_tokens(
+                    job.stream,
+                    &generated,
+                    &tokenizer,
+                    &mut inc_dec,
+                    &mut stream_parser,
+                    &job.events,
+                    true,
+                );
             }
 
             let completion_tokens = generated.len();
-            clear_cache();
+            if clear_each_req {
+                clear_cache();
+            }
             let (content, reasoning_content) = if thinking_enabled {
                 match parse_assistant_response_ids(&generated, &tokenizer, None, true) {
                     Ok(p) => (
@@ -751,11 +1707,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 content,
                 reasoning_content,
                 prompt_tokens,
+                prompt_cache_hit_tokens,
                 completion_tokens,
                 finish_reason,
             })
         })();
-        let _ = job.reply.send(res);
+        match res {
+            Ok(out) => {
+                let _ = job.events.send(StreamEvent::Done(out));
+            }
+            Err(e) => {
+                let _ = job.events.send(StreamEvent::Err(e));
+            }
+        }
     }
     Ok(())
 }

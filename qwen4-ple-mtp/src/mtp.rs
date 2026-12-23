@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 
 use mlx_rs::{
+    argmax_axis,
     builder::Builder,
     module::Module,
     nn,
@@ -1396,6 +1397,7 @@ fn logits_to_probs(logits: &[f32], temperature: f32, top_p: f32) -> Vec<f32> {
     probs
 }
 
+#[allow(dead_code)]
 fn argmax_slice(vals: &[f32]) -> u32 {
     let mut best_idx = 0usize;
     let mut best_val = f32::NEG_INFINITY;
@@ -1432,6 +1434,14 @@ fn extract_logits_f32(logits: &Array) -> Result<(usize, usize, Vec<f32>)> {
     let f = logits.as_dtype(Dtype::Float32)?;
     eval([&f])?;
     Ok((l, v, f.as_slice::<f32>().to_vec()))
+}
+
+/// Serializable/clonable snapshot of [`MtpSpeculativeDecoder`]'s recurrent MTP cache state
+/// for O(1) multi-turn prefix cache save/restore.
+#[derive(Debug, Clone)]
+pub struct MtpDecoderSnapshot {
+    pub mtp_cache: Vec<TrimmableKvCache>,
+    pub last_hc_hidden: Option<Array>,
 }
 
 /// Complete MTP speculative drafter + verifier orchestrator.
@@ -1471,6 +1481,24 @@ impl MtpSpeculativeDecoder {
         self.rng = SimpleRng::new(self.config.seed);
     }
 
+    /// Snapshot current MTP KV cache and last target `hc_hidden` for prefix caching.
+    pub fn snapshot_state(&self) -> MtpDecoderSnapshot {
+        MtpDecoderSnapshot {
+            mtp_cache: self.mtp_cache.clone(),
+            last_hc_hidden: self.last_hc_hidden.clone(),
+        }
+    }
+
+    /// Restore an exact post-prefill snapshot and sampled first token for zero-prefill
+    /// exact-prompt repeat hits (temperature <= 0).
+    pub fn restore_snapshot(&mut self, snap: &MtpDecoderSnapshot, first_token: u32) {
+        self.mtp_cache = snap.mtp_cache.clone();
+        self.last_hc_hidden = snap.last_hc_hidden.clone();
+        self.last_token = Some(first_token);
+        self.stats = SpeculativeStats::default();
+        self.rng = SimpleRng::new(self.config.seed);
+    }
+
     pub fn mtp_cache_offset(&self) -> usize {
         self.mtp_cache.first().map(TrimmableKvCache::offset).unwrap_or(0)
     }
@@ -1502,16 +1530,72 @@ impl MtpSpeculativeDecoder {
 
         // Sample first token `t_0` from the last prompt position's logits.
         let last_logits = out.logits.index((.., (p_len - 1)..p_len, ..));
-        let (_, _, logit_vals) = extract_logits_f32(&last_logits)?;
         let first_tok = if self.config.temperature <= 0.0 {
-            argmax_slice(&logit_vals)
+            let tok_gpu = argmax_axis!(&last_logits, -1)?.as_dtype(Dtype::Uint32)?;
+            eval([&tok_gpu])?;
+            tok_gpu.item::<u32>()
         } else {
+            let (_, _, logit_vals) = extract_logits_f32(&last_logits)?;
             let probs = logits_to_probs(&logit_vals, self.config.temperature, self.config.top_p);
             sample_categorical(&probs, &mut self.rng)
         };
 
         self.last_token = Some(first_tok);
         self.last_hc_hidden = Some(out.hc_hidden.index((.., (p_len - 1)..p_len, ..)));
+        Ok(first_tok)
+    }
+
+    /// Resume from a saved prefix snapshot and prefill only the uncached `suffix_ids` (`len >= 1`).
+    ///
+    /// Expects `target_cache` to have been restored to the matching prefix state and `snap` to
+    /// hold the matching MTP KV cache + `last_hc_hidden` from the last cached prefix token.
+    pub fn prefill_from_snapshot<T: MtpTargetModel>(
+        &mut self,
+        target: &mut T,
+        target_cache: &mut T::Cache,
+        snap: &MtpDecoderSnapshot,
+        suffix_ids: &[u32],
+    ) -> Result<u32> {
+        if suffix_ids.is_empty() {
+            return Err(Error::Mtp("suffix_ids must be non-empty".into()));
+        }
+        self.mtp_cache = snap.mtp_cache.clone();
+        self.stats = SpeculativeStats::default();
+        self.rng = SimpleRng::new(self.config.seed);
+
+        let s_len = suffix_ids.len() as i32;
+        let suffix_arr = Array::from_slice(suffix_ids, &[1, s_len]);
+        let out = target.forward_with_hidden(&suffix_arr, target_cache)?;
+
+        // Prime MTP KV cache on the suffix pairs:
+        // (prev_last_hc, suffix[0]), (out.hc[0], suffix[1]), ..., (out.hc[S-2], suffix[S-1])
+        if self.config.prime_mtp_on_prefill {
+            if let Some(ref prev_hc) = snap.last_hc_hidden {
+                let prime_h = if s_len == 1 {
+                    prev_hc.clone()
+                } else {
+                    let tail_h = out.hc_hidden.index((.., ..(s_len - 1), ..));
+                    concatenate_axis(&[prev_hc, &tail_h], 1)?
+                };
+                let prime_toks = Array::from_slice(suffix_ids, &[1, s_len]);
+                let prime_emb = target.embed_tokens(&prime_toks)?;
+                let _ = self.mtp.forward(&prime_h, &prime_emb, &mut self.mtp_cache)?;
+            }
+        }
+
+        let last_logits = out.logits.index((.., (s_len - 1)..s_len, ..));
+        let first_tok = if self.config.temperature <= 0.0 {
+            let tok_gpu = argmax_axis!(&last_logits, -1)?.as_dtype(Dtype::Uint32)?;
+            eval([&tok_gpu])?;
+            tok_gpu.item::<u32>()
+        } else {
+            let (_, _, logit_vals) = extract_logits_f32(&last_logits)?;
+            let probs = logits_to_probs(&logit_vals, self.config.temperature, self.config.top_p);
+            sample_categorical(&probs, &mut self.rng)
+        };
+
+        self.last_token = Some(first_tok);
+        self.last_hc_hidden = Some(out.hc_hidden.index((.., (s_len - 1)..s_len, ..)));
         Ok(first_tok)
     }
 
@@ -1532,6 +1616,126 @@ impl MtpSpeculativeDecoder {
         let k = self.config.num_draft_tokens.max(1);
         let mtp_offset_before = self.mtp_cache_offset();
 
+        if self.config.temperature <= 0.0 {
+            static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let prof = *PROFILE.get_or_init(|| std::env::var("QWEN4_PROFILE").as_deref() == Ok("1"));
+            let t0 = if prof { Some(std::time::Instant::now()) } else { None };
+
+            // Fast zero-sync GPU-resident greedy path:
+            // 1. Chain all K MTP draft steps on GPU with GPU argmax (ZERO intermediate evals, ZERO 1MB logits copies!).
+            let mut cur_tok_arr = Array::from_slice(&[last_tok], &[1, 1]);
+            let mut cur_h = last_h;
+            let mut draft_gpu_toks: Vec<Array> = Vec::with_capacity(k);
+
+            for _ in 0..k {
+                let tok_emb = target.embed_tokens(&cur_tok_arr)?;
+                let (mixed, next_h) = self.mtp.forward(&cur_h, &tok_emb, &mut self.mtp_cache)?;
+                let logits = target.lm_head(&mixed)?;
+                let d_gpu = argmax_axis!(&logits, -1)?.as_dtype(Dtype::Uint32)?;
+                draft_gpu_toks.push(d_gpu.clone());
+                cur_tok_arr = d_gpu;
+                cur_h = next_h;
+            }
+
+            let draft_ids_gpu = if draft_gpu_toks.len() == 1 {
+                draft_gpu_toks.pop().unwrap()
+            } else {
+                let refs: Vec<&Array> = draft_gpu_toks.iter().collect();
+                concatenate_axis(&refs, 1)?
+            };
+            eval([&draft_ids_gpu])?;
+            let draft_tokens: Vec<u32> = draft_ids_gpu.as_slice::<u32>().to_vec();
+            let t1 = if prof { Some(std::time::Instant::now()) } else { None };
+
+            // 2. Verify [last_tok, d_0, ..., d_{K-1}] in ONE batched target forward + GPU argmax!
+            //    Copies only 4*(K+1) bytes (12-16 B) from GPU instead of (K+1) MB of FP32 logits.
+            let mut verify_ids = Vec::with_capacity(k + 1);
+            verify_ids.push(last_tok);
+            verify_ids.extend_from_slice(&draft_tokens);
+            let verify_arr = Array::from_slice(&verify_ids, &[1, (k + 1) as i32]);
+            let verify_out = target.forward_with_hidden(&verify_arr, target_cache)?;
+            let target_ids_gpu =
+                argmax_axis!(&verify_out.logits, -1)?.as_dtype(Dtype::Uint32)?;
+            eval([&target_ids_gpu])?;
+            let target_tokens = target_ids_gpu.as_slice::<u32>();
+            let t2 = if prof { Some(std::time::Instant::now()) } else { None };
+
+            // 3. Exact greedy match check
+            let mut accepted = 0usize;
+            let mut emitted = Vec::with_capacity(k + 1);
+            let mut from_draft = Vec::with_capacity(k + 1);
+            let mut final_token: Option<u32> = None;
+
+            for i in 0..k {
+                let d_tok = draft_tokens[i];
+                let t_tok = target_tokens[i];
+                if d_tok == t_tok {
+                    emitted.push(d_tok);
+                    from_draft.push(true);
+                    accepted += 1;
+                } else {
+                    final_token = Some(t_tok);
+                    break;
+                }
+            }
+            let final_tok = final_token.unwrap_or(target_tokens[k]);
+            emitted.push(final_tok);
+            from_draft.push(false);
+
+            // 4. Roll back target model caches to committed prefix (`accepted + 1` tokens kept).
+            target.rollback_cache(target_cache, accepted, k)?;
+
+            // 5. Synchronize MTP KV cache with exact target hidden states (chains lazily into next round!).
+            for c in &mut self.mtp_cache {
+                c.rollback_to(mtp_offset_before + 1);
+            }
+            if accepted > 0 {
+                let acc_i32 = accepted as i32;
+                let sync_h = verify_out.hc_hidden.index((.., ..acc_i32, ..));
+                let sync_toks = Array::from_slice(&draft_tokens[..accepted], &[1, acc_i32]);
+                let sync_emb = target.embed_tokens(&sync_toks)?;
+                let _ = self.mtp.forward(&sync_h, &sync_emb, &mut self.mtp_cache)?;
+            }
+            if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, t2) {
+                let t3 = std::time::Instant::now();
+                if self.stats.rounds < 15 || self.stats.rounds % 25 == 0 {
+                    eprintln!(
+                        "[qwen4-prof rnd={}] draft={:.2}ms verify={:.2}ms rb+sync={:.2}ms acc={}/{}",
+                        self.stats.rounds,
+                        (t1 - t0).as_secs_f64() * 1000.0,
+                        (t2 - t1).as_secs_f64() * 1000.0,
+                        (t3 - t2).as_secs_f64() * 1000.0,
+                        accepted,
+                        k
+                    );
+                }
+            }
+
+            // 6. Advance state for next round
+            let next_h_idx = accepted as i32;
+            self.last_token = Some(final_tok);
+            self.last_hc_hidden =
+                Some(verify_out.hc_hidden.index((.., next_h_idx..(next_h_idx + 1), ..)));
+
+            let hit_stop = emitted
+                .iter()
+                .any(|t| self.config.stop_token_ids.contains(t));
+
+            self.stats.rounds += 1;
+            self.stats.total_drafted += k;
+            self.stats.total_accepted += accepted;
+            self.stats.total_emitted += emitted.len();
+
+            return Ok(SpeculativeRoundResult {
+                tokens: emitted,
+                drafted: k,
+                accepted,
+                from_draft,
+                hit_stop,
+            });
+        }
+
+        // Stochastic (temperature > 0.0) lossless rejection sampling path:
         // 1. Autoregressively draft K candidate tokens using the 1-layer MTP head.
         let mut draft_tokens = Vec::with_capacity(k);
         let mut draft_probs: Vec<Vec<f32>> = Vec::with_capacity(k);
@@ -1545,14 +1749,9 @@ impl MtpSpeculativeDecoder {
             let logits = target.lm_head(&mixed)?;
             let (_, _, logit_vals) = extract_logits_f32(&logits)?;
 
-            let d_tok = if self.config.temperature <= 0.0 {
-                argmax_slice(&logit_vals)
-            } else {
-                let q = logits_to_probs(&logit_vals, self.config.temperature, self.config.top_p);
-                let tok = sample_categorical(&q, &mut self.rng);
-                draft_probs.push(q);
-                tok
-            };
+            let q = logits_to_probs(&logit_vals, self.config.temperature, self.config.top_p);
+            let d_tok = sample_categorical(&q, &mut self.rng);
+            draft_probs.push(q);
 
             draft_tokens.push(d_tok);
             cur_h = next_h;
@@ -1567,7 +1766,7 @@ impl MtpSpeculativeDecoder {
         let verify_out = target.forward_with_hidden(&verify_arr, target_cache)?;
         let (_, vocab, target_logits_flat) = extract_logits_f32(&verify_out.logits)?;
 
-        // 3. Verify each draft token: exact match (greedy) or lossless rejection sampling (T > 0).
+        // 3. Verify each draft token with lossless rejection sampling.
         let mut accepted = 0usize;
         let mut emitted = Vec::with_capacity(k + 1);
         let mut from_draft = Vec::with_capacity(k + 1);
@@ -1576,50 +1775,37 @@ impl MtpSpeculativeDecoder {
         for i in 0..k {
             let t_logits = &target_logits_flat[i * vocab..(i + 1) * vocab];
             let d_tok = draft_tokens[i];
-
-            if self.config.temperature <= 0.0 {
-                let target_tok = argmax_slice(t_logits);
-                if d_tok == target_tok {
-                    emitted.push(d_tok);
-                    from_draft.push(true);
-                    accepted += 1;
-                } else {
-                    final_token = Some(target_tok);
-                    break;
-                }
+            let p = logits_to_probs(t_logits, self.config.temperature, self.config.top_p);
+            let q = &draft_probs[i];
+            let p_d = p[d_tok as usize] as f64;
+            let q_d = q[d_tok as usize] as f64;
+            let accept_prob = if q_d <= 0.0 {
+                if p_d > 0.0 { 1.0 } else { 0.0 }
             } else {
-                let p = logits_to_probs(t_logits, self.config.temperature, self.config.top_p);
-                let q = &draft_probs[i];
-                let p_d = p[d_tok as usize] as f64;
-                let q_d = q[d_tok as usize] as f64;
-                let accept_prob = if q_d <= 0.0 {
-                    if p_d > 0.0 { 1.0 } else { 0.0 }
+                (p_d / q_d).min(1.0)
+            };
+            if self.rng.next_f64() < accept_prob {
+                emitted.push(d_tok);
+                from_draft.push(true);
+                accepted += 1;
+            } else {
+                // Sample correction token from norm(max(0, p - q)).
+                let mut residual: Vec<f32> = p
+                    .iter()
+                    .zip(q.iter())
+                    .map(|(&pi, &qi)| (pi - qi).max(0.0))
+                    .collect();
+                let r_sum: f32 = residual.iter().sum();
+                let corr = if r_sum > 0.0 {
+                    for r in &mut residual {
+                        *r /= r_sum;
+                    }
+                    sample_categorical(&residual, &mut self.rng)
                 } else {
-                    (p_d / q_d).min(1.0)
+                    sample_categorical(&p, &mut self.rng)
                 };
-                if self.rng.next_f64() < accept_prob {
-                    emitted.push(d_tok);
-                    from_draft.push(true);
-                    accepted += 1;
-                } else {
-                    // Sample correction token from norm(max(0, p - q)).
-                    let mut residual: Vec<f32> = p
-                        .iter()
-                        .zip(q.iter())
-                        .map(|(&pi, &qi)| (pi - qi).max(0.0))
-                        .collect();
-                    let r_sum: f32 = residual.iter().sum();
-                    let corr = if r_sum > 0.0 {
-                        for r in &mut residual {
-                            *r /= r_sum;
-                        }
-                        sample_categorical(&residual, &mut self.rng)
-                    } else {
-                        sample_categorical(&p, &mut self.rng)
-                    };
-                    final_token = Some(corr);
-                    break;
-                }
+                final_token = Some(corr);
+                break;
             }
         }
 
@@ -1628,12 +1814,8 @@ impl MtpSpeculativeDecoder {
             Some(tok) => tok,
             None => {
                 let bonus_logits = &target_logits_flat[k * vocab..(k + 1) * vocab];
-                if self.config.temperature <= 0.0 {
-                    argmax_slice(bonus_logits)
-                } else {
-                    let p = logits_to_probs(bonus_logits, self.config.temperature, self.config.top_p);
-                    sample_categorical(&p, &mut self.rng)
-                }
+                let p = logits_to_probs(bonus_logits, self.config.temperature, self.config.top_p);
+                sample_categorical(&p, &mut self.rng)
             }
         };
         emitted.push(final_tok);
