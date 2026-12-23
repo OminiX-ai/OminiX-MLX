@@ -18,7 +18,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use mlx_rs::{ops::indexing::IndexOp, transforms::eval, Array};
-use mlx_rs_core::memory::{clear_cache, set_cache_limit, set_memory_limit};
+use mlx_rs_core::memory::{
+    clear_cache, memory_snapshot, set_cache_limit, set_memory_limit, set_wired_limit,
+};
 use qwen4_mlx::{
     load_model_with_options, load_qwen4_tokenizer, parse_assistant_response_ids, sample,
     stop_token_ids, ChatMessage, ChatOptions, ContentPart, MessageContent, MtpDecoderSnapshot,
@@ -39,22 +41,32 @@ struct Config {
     load_vision: bool,
     cache_limit_gb: usize,
     memory_limit_gb: usize,
+    wired_limit_gb: usize,
     prefix_cache_slots: usize,
+    prefix_cache_max_tokens: usize,
 }
 
 fn parse_args() -> Result<Config, String> {
     let cache_limit_gb = std::env::var("QWEN4_MLX_CACHE_LIMIT_GB")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(2);
+        .unwrap_or(1);
     let memory_limit_gb = std::env::var("QWEN4_MLX_MEMORY_LIMIT_GB")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(40);
+        .unwrap_or(28);
+    let wired_limit_gb = std::env::var("QWEN4_MLX_WIRED_LIMIT_GB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(memory_limit_gb);
     let prefix_cache_slots = std::env::var("QWEN4_PREFIX_CACHE_SLOTS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(8);
+        .unwrap_or(3);
+    let prefix_cache_max_tokens = std::env::var("QWEN4_PREFIX_CACHE_MAX_TOKENS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(12_288);
     let mut cfg = Config {
         model_dir: PathBuf::from("/Users/Shared/models/Qwen4-35B-A3B-oQ4e-mtp"),
         host: "0.0.0.0".to_string(),
@@ -66,7 +78,9 @@ fn parse_args() -> Result<Config, String> {
         load_vision: true,
         cache_limit_gb,
         memory_limit_gb,
+        wired_limit_gb,
         prefix_cache_slots,
+        prefix_cache_max_tokens,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -255,14 +269,16 @@ struct PrefixEntry {
 
 struct PrefixCache {
     max_slots: usize,
+    max_total_tokens: usize,
     tick: u64,
     entries: Vec<PrefixEntry>,
 }
 
 impl PrefixCache {
-    fn new(max_slots: usize) -> Self {
+    fn new(max_slots: usize, max_total_tokens: usize) -> Self {
         Self {
             max_slots,
+            max_total_tokens: max_total_tokens.max(1024),
             tick: 0,
             entries: Vec::with_capacity(max_slots),
         }
@@ -318,8 +334,8 @@ impl PrefixCache {
         mut mtp_snap: Option<MtpDecoderSnapshot>,
         first_token: Option<u32>,
     ) {
-        const MAX_TOTAL_TOKENS: usize = 32_768;
-        if self.max_slots == 0 || tokens.len() < 16 || tokens.len() > MAX_TOTAL_TOKENS {
+        let max_total = self.max_total_tokens;
+        if self.max_slots == 0 || tokens.len() < 16 || tokens.len() > max_total {
             return;
         }
         if cache.materialize_for_snapshot().is_err() {
@@ -343,7 +359,7 @@ impl PrefixCache {
         while !self.entries.is_empty()
             && (self.entries.len() >= self.max_slots
                 || self.entries.iter().map(|e| e.tokens.len()).sum::<usize>() + tokens.len()
-                    > MAX_TOTAL_TOKENS)
+                    > max_total)
         {
             if let Some((evict_idx, _)) = self
                 .entries
@@ -1287,6 +1303,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             prev as f64 / (1024.0 * 1024.0 * 1024.0)
         );
     }
+    if cfg.wired_limit_gb > 0 {
+        let bytes = cfg.wired_limit_gb.saturating_mul(1024 * 1024 * 1024);
+        let prev = set_wired_limit(bytes);
+        eprintln!(
+            "[qwen4-serve] MLX wired limit set to {} GiB (prev {:.1} GiB)",
+            cfg.wired_limit_gb,
+            prev as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+    }
     if cfg.cache_limit_gb > 0 {
         let bytes = cfg.cache_limit_gb.saturating_mul(1024 * 1024 * 1024);
         let prev = set_cache_limit(bytes);
@@ -1337,12 +1362,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let load_mem = memory_snapshot();
     eprintln!(
-        "[qwen4-serve] loaded in {:.2}s (ple={}, mtp={}, vision={}, metal4=on, superfused=on)",
+        "[qwen4-serve] loaded in {:.2}s (ple={}, mtp={}, vision={}, metal4=on, superfused=on, mlx_active={:.2}GB, mlx_cache={:.2}GB, mlx_peak={:.2}GB)",
         t0.elapsed().as_secs_f64(),
         model.has_ple(),
         mtp_decoder.is_some(),
-        has_vision
+        has_vision,
+        load_mem.active as f64 / 1e9,
+        load_mem.cache as f64 / 1e9,
+        load_mem.peak as f64 / 1e9,
     );
 
     let (tx, rx) = mpsc::channel::<InferJob>();
@@ -1368,7 +1397,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Dedicated single-threaded MLX Metal GPU inference loop.
     let encoder = Qwen4ChatEncoder::new();
-    let mut prefix_cache = PrefixCache::new(cfg.prefix_cache_slots);
+    let mut prefix_cache = PrefixCache::new(cfg.prefix_cache_slots, cfg.prefix_cache_max_tokens);
     let clear_each_req = std::env::var("QWEN4_CLEAR_CACHE_EACH_REQ").as_deref() != Ok("0");
 
     for job in rx {
@@ -1570,6 +1599,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             decode_rounds += 1;
                             if decode_rounds % 64 == 0 {
                                 let _ = cache.materialize_for_snapshot();
+                                let mut snap = dec.snapshot_state();
+                                let _ = snap.materialize_for_snapshot();
                                 clear_cache();
                             }
                             all_tokens.extend_from_slice(&round.tokens);
@@ -1617,8 +1648,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     let total_ms = t_req.elapsed().as_secs_f64() * 1000.0;
                     let dec_ms = (total_ms - t_prefill_ms).max(0.001);
+                    clear_cache();
+                    let mem = memory_snapshot();
                     eprintln!(
-                        "[qwen4-serve] prompt={} (hit={}) gen={} ttft={:.1}ms dec={:.1}tok/s mtp_acc={:.1}% ({:.2}tok/rnd)",
+                        "[qwen4-serve] prompt={} (hit={}) gen={} ttft={:.1}ms dec={:.1}tok/s mtp_acc={:.1}% ({:.2}tok/rnd) mlx={:.2}/{:.2}/{:.2}GB",
                         prompt_tokens,
                         prompt_cache_hit_tokens,
                         generated.len(),
@@ -1626,6 +1659,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         (generated.len().saturating_sub(1)) as f64 / (dec_ms / 1000.0),
                         mtp_acc_pct,
                         mtp_tpr,
+                        mem.active as f64 / 1e9,
+                        mem.cache as f64 / 1e9,
+                        mem.peak as f64 / 1e9,
                     );
                 } else {
                     let (mut cache, suffix_slice) = if let Some((hit_len, cached_c, _, _)) =
@@ -1674,6 +1710,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &job.events,
                             false,
                         );
+                        let mut steps = 0usize;
                         while client_alive && generated.len() < job.max_tokens {
                             let step = Array::from_slice(&[cur as i32], &[1, 1]);
                             let lg = model
@@ -1682,6 +1719,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let na = sample(&lg.index((.., -1, ..)), job.temperature)
                                 .map_err(|e| e.to_string())?;
                             eval([&na]).map_err(|e| e.to_string())?;
+                            steps += 1;
+                            if steps % 64 == 0 {
+                                let _ = cache.materialize_for_snapshot();
+                                clear_cache();
+                            }
                             cur = na.item::<i32>() as u32;
                             if stop_ids.contains(&cur) {
                                 finish_reason = "stop";
@@ -1738,6 +1780,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &job.events,
                         false,
                     );
+                    let mut mm_steps = 0usize;
                     while client_alive && generated.len() < job.max_tokens {
                         let step = Array::from_slice(&[cur as i32], &[1, 1]);
                         let lg = model
@@ -1746,6 +1789,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let na = sample(&lg.index((.., -1, ..)), job.temperature)
                             .map_err(|e| e.to_string())?;
                         eval([&na]).map_err(|e| e.to_string())?;
+                        mm_steps += 1;
+                        if mm_steps % 64 == 0 {
+                            let _ = cache.materialize_for_snapshot();
+                            clear_cache();
+                        }
                         cur = na.item::<i32>() as u32;
                         if stop_ids.contains(&cur) {
                             finish_reason = "stop";

@@ -80,6 +80,16 @@ pub fn set_cache_limit(limit: usize) -> usize {
     }
 }
 
+/// Set the MLX Metal wired memory limit (hard cap on GPU wired bytes kept resident by Metal).
+/// Returns the previous limit.
+pub fn set_wired_limit(limit: usize) -> usize {
+    unsafe {
+        let mut prev: usize = 0;
+        mlx_sys::mlx_set_wired_limit(&mut prev, limit);
+        prev
+    }
+}
+
 /// Evaluate an MLX array with OOM retry.
 ///
 /// On failure, clears the GPU cache and retries up to `max_retries` times.
