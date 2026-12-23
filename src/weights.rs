@@ -145,6 +145,15 @@ pub fn load_model(
             WeightQuant::Bf16
         }
     };
+    let gdp_wo_q = match std::env::var("MISTRAL5_QUANT_GDP_WO")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "q8" | "1" | "true" => WeightQuant::AffineQ8,
+        "q4" => WeightQuant::AffineQ4,
+        _ => WeightQuant::Bf16,
+    };
     // Draft-only Q4 affine quantization of `mtp.safetensors` projections (100% mathematically lossless
     // because target verify ALWAYS runs the main trunk + exact BF16->FP32 `lm_head`!).
     let use_q4_mtp = std::env::var("MISTRAL5_DRAFT_Q4_MTP")
@@ -192,9 +201,8 @@ pub fn load_model(
                     a_log: take(&mut bmap, "gdp.a_log")?,
                     dt_bias: take(&mut bmap, "gdp.dt_bias")?,
                     o_norm_weight: take(&mut bmap, "gdp.o_norm.weight")?,
-                    // Keep `gdp.wo` ([5632, 640], only 7.2 MB/layer) in exact BF16: faster than quantized
-                    // at T=4..16 on M5 Ultra AND preserves exact BF16 output precision!
-                    wo: LinearWeight::from_bf16(take(&mut bmap, "gdp.wo.weight")?),
+                    // `gdp.wo` ([5632, 640], 7.2 MB/layer): default exact BF16, or Q8/Q4 via MISTRAL5_QUANT_GDP_WO
+                    wo: wrap_linear(take(&mut bmap, "gdp.wo.weight")?, gdp_wo_q)?,
                     local_heads: local_gdp_heads,
                     head_k_dim: cfg.params.gdp.qk_head_dim,
                     head_v_dim: cfg.params.gdp.v_head_dim,
@@ -297,13 +305,20 @@ pub fn load_model(
     }
 
     if rank == 0 {
+        let gdp_wo_str = match gdp_wo_q {
+            WeightQuant::AffineQ8 => "q8",
+            WeightQuant::AffineQ4 => "q4",
+            WeightQuant::Mxfp8 => "mxfp8",
+            WeightQuant::Bf16 => "bf16",
+        };
         eprintln!(
-            "[mistral5] rank {rank}/{world_size} loaded {} blocks (mtp={}, draft_q4_mtp={}, draft_q4_head={}, dense_mxfp8={}) from {} in {:.2}s",
+            "[mistral5] rank {rank}/{world_size} loaded {} blocks (mtp={}, draft_q4_mtp={}, draft_q4_head={}, dense_mxfp8={}, gdp_wo={}) from {} in {:.2}s",
             blocks.len(),
             mtp.is_some(),
             mtp.is_some() && use_q4_mtp,
             lm_head_draft_q4.is_some(),
             dense_mode.as_str(),
+            gdp_wo_str,
             rank_dir.display(),
             t0.elapsed().as_secs_f64()
         );

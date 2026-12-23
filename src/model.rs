@@ -375,6 +375,22 @@ impl Mistral5Model {
                         cur_shortcut_in = None;
                     }
                 }
+                if t > 4 {
+                    static PREFILL_EVAL_EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                    let every = *PREFILL_EVAL_EVERY.get_or_init(|| {
+                        std::env::var("MISTRAL5_PREFILL_EVAL_EVERY")
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0)
+                    });
+                    if every > 0 && (idx + 1) % every == 0 {
+                        if let Some(ref sc) = cur_shortcut_in {
+                            mlx_rs::transforms::eval([&streams, &cur_attn_in, sc])?;
+                        } else {
+                            mlx_rs::transforms::eval([&streams, &cur_attn_in])?;
+                        }
+                    }
+                }
             } else {
                 // Last block: fuse final write + final wide_residual_readout + self.norm!
                 let (ns, final_hidden) = wide_write_and_read(
@@ -580,6 +596,22 @@ impl Mistral5Model {
                         streams = ns;
                         cur_attn_in = a_in;
                         cur_shortcut_in = None;
+                    }
+                }
+                if embeds.shape()[0] > 4 {
+                    static PREFILL_EVAL_EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                    let every = *PREFILL_EVAL_EVERY.get_or_init(|| {
+                        std::env::var("MISTRAL5_PREFILL_EVAL_EVERY")
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0)
+                    });
+                    if every > 0 && (idx + 1) % every == 0 {
+                        if let Some(ref sc) = cur_shortcut_in {
+                            mlx_rs::transforms::eval([&streams, &cur_attn_in, sc])?;
+                        } else {
+                            mlx_rs::transforms::eval([&streams, &cur_attn_in])?;
+                        }
                     }
                 }
             } else {

@@ -2942,6 +2942,21 @@ fn main() -> Result<(), Exception> {
         Some(g) => (g.rank(), g.size()),
         None => (0, 1),
     };
+    if let Ok(raw) = std::env::var("MISTRAL5_MLX_CACHE_LIMIT_GB") {
+        if let Ok(gb) = raw.trim().parse::<usize>() {
+            let bytes = gb.saturating_mul(1024 * 1024 * 1024);
+            let mut prev: usize = 0;
+            unsafe {
+                let _ = mlx_sys::mlx_set_cache_limit(&mut prev, bytes);
+            }
+            if rank == 0 {
+                eprintln!(
+                    "[mistral5] MLX cache limit set to {gb} GiB (prev {:.1} GiB)",
+                    prev as f64 / (1024.0 * 1024.0 * 1024.0)
+                );
+            }
+        }
+    }
     let rank_dir = if model_dir.join(format!("rank{rank}")).exists() {
         model_dir.join(format!("rank{rank}"))
     } else {
