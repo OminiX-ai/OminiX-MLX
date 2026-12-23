@@ -19,6 +19,7 @@
 //!    MLX unified-memory `Array`s (no D2H staging copy) and encode into `LMKDN001` wire frames
 //!    for inline base64 return or pipelined TCP push to L2/L3 Origin Shield or peer Mac Studios.
 
+use lmkdn::KvObjectStore;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -697,6 +698,7 @@ pub struct MlxKdnBridge {
     bridge: Arc<UnifiedSliceBridge<MlxUnifiedKvBackend>>,
     export_lock: Mutex<()>,
     registry: RwLock<KdnRegistryState>,
+    frame_store: RwLock<Option<Arc<dyn KvObjectStore>>>,
 }
 
 impl MlxKdnBridge {
@@ -733,6 +735,7 @@ impl MlxKdnBridge {
             bridge,
             export_lock: Mutex::new(()),
             registry: RwLock::new(KdnRegistryState::default()),
+            frame_store: RwLock::new(None),
         })
     }
 
@@ -750,6 +753,12 @@ impl MlxKdnBridge {
 
     pub fn profile_id(&self) -> &str {
         &self.profile_id
+    }
+
+    /// Attach the shared `TcpKvServer` wire-frame store so `POST /v1/oasp/kv/import`
+    /// can materialize live TP4 sessions directly from `LMKDN-TCP-V1` pushed chunks (zero HTTP base64).
+    pub fn attach_frame_store(&self, store: Arc<dyn KvObjectStore>) {
+        *self.frame_store.write().unwrap() = Some(store);
     }
 
     pub fn epoch(&self) -> u64 {
@@ -955,9 +964,38 @@ impl MlxKdnBridge {
             }
         }
 
+        // Local wire-frame store resolution (chunks already pushed over binary `LMKDN-TCP-V1` with probe_missing dedup)
+        if frames.is_empty() && req.source_tcp_addr.is_none() && !req.chunk_ids.is_empty() {
+            let store_opt = self.frame_store.read().unwrap().clone();
+            let Some(store) = store_opt else {
+                return Err("chunk_ids provided without source_tcp_addr and no local LMKDN-TCP frame_store attached".into());
+            };
+            for &cid in &req.chunk_ids {
+                let frame = store
+                    .get(&cid)
+                    .map_err(|e| format!("frame_store get {}: {e}", cid.short_hex()))?
+                    .ok_or_else(|| format!("chunk {} not found in local LMKDN-TCP frame_store", cid.to_hex()))?;
+                let raw = frame
+                    .to_bytes()
+                    .map_err(|e| format!("serialize stored frame {}: {e}", cid.short_hex()))?;
+                let wire_len = raw.len();
+                let b64 = encode_base64(&raw);
+                frames.push((frame, wire_len, b64));
+            }
+        }
+
+        // Also mirror HTTP-imported frames into local frame_store so subsequent TCP `probe_missing` deduplicates them
+        if !req.chunks_base64.is_empty() {
+            if let Some(store) = self.frame_store.read().unwrap().clone() {
+                for (frame, _, _) in &frames {
+                    let _ = store.put(frame);
+                }
+            }
+        }
+
         if frames.is_empty() {
             return Err(
-                "Provide 'chunks_base64' / 'chunks' or ('source_tcp_addr' + 'chunk_ids')".into(),
+                "Provide 'chunks_base64' / 'chunks', 'chunk_ids' (pre-pushed via LMKDN-TCP), or ('source_tcp_addr' + 'chunk_ids')".into(),
             );
         }
 
@@ -1410,9 +1448,9 @@ pub fn parse_kdn_import_body(body: &Value) -> Result<KdnImportRequest, String> {
         }
     }
 
-    if chunks_base64.is_empty() && (source_tcp_addr.is_none() || chunk_ids.is_empty()) {
+    if chunks_base64.is_empty() && chunk_ids.is_empty() {
         return Err(
-            "Provide 'chunks_base64' / 'chunks' or ('source_tcp_addr' + 'chunk_ids')".into(),
+            "Provide 'chunks_base64' / 'chunks' or 'chunk_ids' (with optional 'source_tcp_addr')".into(),
         );
     }
 

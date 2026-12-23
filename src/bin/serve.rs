@@ -256,6 +256,11 @@ enum KdnSchedulerOp {
         include_swa: bool,
         reply: Sender<Result<Vec<ChunkId>, String>>,
     },
+    ProbePrefix {
+        prompt_tokens: Vec<i32>,
+        stable: usize,
+        reply: Sender<usize>,
+    },
 }
 
 impl Job {
@@ -2257,7 +2262,7 @@ fn scheduler(
                         let res: Result<u64, String> = (|| {
                             let n_toks = prompt_tokens.len();
                             if let Some((existing_id, existing_len)) = sch.best(&prompt_tokens, n_toks) {
-                                if existing_len == n_toks && (!swa_elided || sch.swa_elided_entries.contains(&existing_id)) {
+                                if existing_len == n_toks {
                                     return Ok(existing_id);
                                 }
                             }
@@ -2297,6 +2302,31 @@ fn scheduler(
                             )
                         })();
                         let _ = reply.send(res);
+                        continue;
+                    }
+                    KdnSchedulerOp::ProbePrefix { prompt_tokens, stable, reply } => {
+                        let stable_cap = stable.min(prompt_tokens.len().saturating_sub(1));
+                        let mut best_len = sch
+                            .best(&prompt_tokens, stable_cap)
+                            .map(|(id, len)| {
+                                if sch.swa_elided_entries.contains(&id) {
+                                    len.saturating_sub(128)
+                                } else {
+                                    len
+                                }
+                            })
+                            .unwrap_or(0);
+                        if deepseek_v41_mlx::kv_disk::ram_stripe_enabled() && group.is_some_and(|g| g.size() > 1) {
+                            if let Some((_, n)) = sch.best_striped_ram(&prompt_tokens, stable_cap) {
+                                best_len = best_len.max(n);
+                            }
+                        }
+                        if deepseek_v41_mlx::kv_disk::enabled() {
+                            if let Some((_, n)) = sch.best_disk(&prompt_tokens, stable_cap) {
+                                best_len = best_len.max(n);
+                            }
+                        }
+                        let _ = reply.send(best_len);
                         continue;
                     }
                 }
@@ -3366,6 +3396,68 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
                 }),
             );
         }
+        ("POST", "/v1/oasp/tokenize") => {
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return error(&mut c, 400, &format!("the request body: {e}")),
+            };
+            match tokenize_oasp_body(&front, &body) {
+                Ok((prompt_tokens, stable)) => {
+                    let cached_tokens = {
+                        let (ev_tx, _ev_rx) = mpsc::channel();
+                        let (reply_tx, reply_rx) = mpsc::channel();
+                        let job = Job {
+                            prompt: Vec::new(),
+                            stable: 0,
+                            sampling: Sampling::greedy(),
+                            max_tokens: 0,
+                            thinking: false,
+                            stop: Vec::new(),
+                            events: ev_tx,
+                            one_call: false,
+                            no_cache: false,
+                            warm_only: false,
+                            ignore_eos: false,
+                            set: None,
+                            need: None,
+                            passed: 0,
+                            copy_history: None,
+                            sched: ScheduleMeta::default_agent(),
+                            vision: None,
+                            cache_tokens: None,
+                            encode_vision: None,
+                            kdn_op: Some(KdnSchedulerOp::ProbePrefix {
+                                prompt_tokens: prompt_tokens.clone(),
+                                stable,
+                                reply: reply_tx,
+                            }),
+                        };
+                        if let Ok(guard) = front.jobs.lock() {
+                            if guard.send(job).is_ok() {
+                                reply_rx.recv().unwrap_or(0)
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
+                    };
+                    let total_tokens = prompt_tokens.len();
+                    respond(
+                        &mut c,
+                        200,
+                        &json!({
+                            "ok": true,
+                            "prompt_tokens": prompt_tokens,
+                            "stable": stable,
+                            "total_tokens": total_tokens,
+                            "cached_tokens": cached_tokens,
+                        }),
+                    );
+                }
+                Err((status, msg)) => error(&mut c, status, &msg),
+            }
+        }
         ("GET", "/v1/oasp/kv/directory") => {
             let snap = front.kdn_bridge.directory_snapshot();
             let payload = build_kdn_directory_payload(
@@ -4023,6 +4115,89 @@ fn build_responses_output_and_assistant(
 /// Stateful OpenAI Responses API (`POST /v1/responses`, ADR 0002 Phase 1):
 /// supports `previous_response_id` delta turns & zero-copy KV forking, `generate: false` prefix warm-up,
 /// `store: false` / `x_ominix_cache.cache_retention == "none"`, `SemanticCheckpointReport`, and DSML tool calls.
+fn tokenize_oasp_body(front: &Front, body: &Value) -> Result<(Vec<i32>, usize), (u16, String)> {
+    if body.get("input").is_some() || body.get("previous_response_id").is_some() {
+        let prev_anchor = if let Some(prev_id) = body.get("previous_response_id").and_then(Value::as_str) {
+            let found = front
+                .responses
+                .lock()
+                .map_err(|_| (500, "response store unavailable".to_string()))?
+                .get(prev_id);
+            match found {
+                Some(a) => Some(a),
+                None => return Err((404, format!("previous_response_id '{prev_id}' not found"))),
+            }
+        } else {
+            None
+        };
+        let instructions = body.get("instructions").and_then(Value::as_str);
+        let (delta_msgs, delta_image_urls) = responses_input_to_messages_multimodal(
+            body.get("input"),
+            if prev_anchor.is_some() { None } else { instructions },
+        )
+        .map_err(|e| (400, e))?;
+        if !delta_image_urls.is_empty() || prev_anchor.as_ref().is_some_and(|a| !a.images.is_empty()) {
+            return Err((422, "multimodal tokenize offload skipped".into()));
+        }
+        let mut messages = prev_anchor.as_ref().map(|a| a.messages.clone()).unwrap_or_default();
+        messages.extend(delta_msgs);
+        if messages.is_empty() {
+            return Err((400, "input is required".into()));
+        }
+        let tools = body.get("tools").cloned().or_else(|| prev_anchor.as_ref().and_then(|a| a.tools.clone()));
+        let explicit_reasoning = body.get("reasoning").is_some()
+            || body.get("reasoning_effort").is_some()
+            || body.get("thinking_mode").is_some()
+            || body.get("enable_thinking").is_some()
+            || body.get("thinking").is_some()
+            || body.get("chat_template_kwargs").is_some();
+        let (thinking, effort) = if explicit_reasoning || prev_anchor.is_none() {
+            thinking_of(body)
+        } else {
+            let a = prev_anchor.as_ref().unwrap();
+            (a.thinking, a.effort.clone())
+        };
+        let req = ChatRequest {
+            messages: Value::Array(messages),
+            tools,
+            thinking,
+            effort,
+        };
+        let r = front.tpl.render(&req).map_err(|e| (400, e))?;
+        let (prompt, stable, _, _) =
+            build_multimodal_prompt(&front.tokens, &r.text, Some(&r.stable), &[]).map_err(|e| (400, e))?;
+        return Ok((prompt, stable));
+    }
+    if let Some(raw_msgs) = body.get("messages") {
+        let (thinking, effort) = thinking_of(body);
+        let (norm_msgs, image_urls) = normalize_chat_messages_multimodal(raw_msgs);
+        if !image_urls.is_empty() {
+            return Err((422, "multimodal tokenize offload skipped".into()));
+        }
+        let req = ChatRequest {
+            messages: norm_msgs,
+            tools: body.get("tools").cloned(),
+            thinking,
+            effort,
+        };
+        let r = front.tpl.render(&req).map_err(|e| (400, e))?;
+        let (prompt, stable, _, _) =
+            build_multimodal_prompt(&front.tokens, &r.text, Some(&r.stable), &[]).map_err(|e| (400, e))?;
+        return Ok((prompt, stable));
+    }
+    if let Some(p) = body.get("prompt") {
+        let ids: Vec<i32> = match p {
+            Value::String(s) => front.tokens.encode(s).map_err(|e| (400, e))?,
+            Value::Array(a) if a.iter().all(|x| x.is_i64()) => a.iter().map(|x| x.as_i64().unwrap_or(0) as i32).collect(),
+            Value::Array(a) if a.len() == 1 && a[0].is_string() => front.tokens.encode(a[0].as_str().unwrap_or("")).map_err(|e| (400, e))?,
+            _ => return Err((400, "prompt: a string or a list of token ids".into())),
+        };
+        let stable = ids.len().saturating_sub(1);
+        return Ok((ids, stable));
+    }
+    Err((400, "Provide 'input', 'messages', or 'prompt'".into()))
+}
+
 fn generate_responses(c: &mut TcpStream, front: &Front, body: &Value) -> Result<(), (u16, String)> {
     let prev_anchor = if let Some(prev_id) = body.get("previous_response_id").and_then(Value::as_str) {
         let found = front
@@ -4555,13 +4730,16 @@ fn main() -> Result<(), Exception> {
         .filter(|s| !s.is_empty())
         .and_then(|addr_str| match addr_str.parse::<SocketAddr>() {
             Ok(sa) => {
-                let store = Arc::new(MemoryKvStore::new(512 * 1024 * 1024));
+                let store = Arc::new(MemoryKvStore::new(1024 * 1024 * 1024));
+                kdn_bridge.attach_frame_store(store.clone());
+                let mut tcp_cfg = TcpTransportConfig::default();
+                tcp_cfg.io_timeout = Duration::from_secs(120);
                 match TcpKvServer::bind_with_bridge(
                     sa,
                     &node_id,
                     store,
                     Some(kdn_bridge.clone() as Arc<dyn lmkdn::KvDeviceBridge>),
-                    TcpTransportConfig::default(),
+                    tcp_cfg,
                 ) {
                     Ok(srv) => {
                         log(&format!(
@@ -4582,7 +4760,13 @@ fn main() -> Result<(), Exception> {
                 None
             }
         });
-    let kdn_tcp_addr = _kdn_tcp_server.as_ref().map(|s| s.local_addr().to_string());
+    let kdn_tcp_addr = _kdn_tcp_server.as_ref().map(|s| {
+        std::env::var("DSV41_KDN_TCP_ADVERTISE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| s.local_addr().to_string())
+    });
     let front = Arc::new(Front {
         tpl: Template::new().map_err(Exception::custom)?,
         tokens: tokens.clone(),
