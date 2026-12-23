@@ -200,6 +200,24 @@ impl TrimmableKvCache {
         self.index_keys = None;
     }
 
+    /// Evaluate cached KV/indexer tensors so prefix snapshots never retain lazy prefill graphs.
+    pub fn materialize_for_snapshot(&mut self) -> Result<()> {
+        let mut to_eval: Vec<&Array> = Vec::new();
+        if let Some(ref k) = self.keys {
+            to_eval.push(k);
+        }
+        if let Some(ref v) = self.values {
+            to_eval.push(v);
+        }
+        if let Some(ref idx) = self.index_keys {
+            to_eval.push(idx);
+        }
+        if !to_eval.is_empty() {
+            eval(to_eval)?;
+        }
+        Ok(())
+    }
+
     /// Append `[B, n_kv_heads, L, head_dim]` keys/values and return full `[B, n_kv_heads, offset, head_dim]`.
     pub fn update_and_fetch(&mut self, keys: Array, values: Array) -> Result<(Array, Array)> {
         let prev = self.offset;
@@ -1444,6 +1462,23 @@ pub struct MtpDecoderSnapshot {
     pub last_hc_hidden: Option<Array>,
 }
 
+impl MtpDecoderSnapshot {
+    /// Materialize all MTP cache tensors and detach `last_hc_hidden` into a fresh `[1, 1, H]`
+    /// buffer so storing a snapshot in a prefix cache never pins the full prefill graph/buffer.
+    pub fn materialize_for_snapshot(&mut self) -> Result<()> {
+        for c in &mut self.mtp_cache {
+            c.materialize_for_snapshot()?;
+        }
+        if let Some(h) = self.last_hc_hidden.take() {
+            let z = zeros_dtype(&[1], h.dtype())?;
+            let fresh = h.add(&z)?;
+            eval([&fresh])?;
+            self.last_hc_hidden = Some(fresh);
+        }
+        Ok(())
+    }
+}
+
 /// Complete MTP speculative drafter + verifier orchestrator.
 pub struct MtpSpeculativeDecoder {
     pub mtp: Qwen4MtpModule,
@@ -1541,7 +1576,11 @@ impl MtpSpeculativeDecoder {
         };
 
         self.last_token = Some(first_tok);
-        self.last_hc_hidden = Some(out.hc_hidden.index((.., (p_len - 1)..p_len, ..)));
+        let tail_hc = out.hc_hidden.index((.., (p_len - 1)..p_len, ..));
+        let z = zeros_dtype(&[1], tail_hc.dtype())?;
+        let fresh_hc = tail_hc.add(&z)?;
+        eval([&fresh_hc])?;
+        self.last_hc_hidden = Some(fresh_hc);
         Ok(first_tok)
     }
 
@@ -1595,7 +1634,11 @@ impl MtpSpeculativeDecoder {
         };
 
         self.last_token = Some(first_tok);
-        self.last_hc_hidden = Some(out.hc_hidden.index((.., (s_len - 1)..s_len, ..)));
+        let tail_hc = out.hc_hidden.index((.., (s_len - 1)..s_len, ..));
+        let z = zeros_dtype(&[1], tail_hc.dtype())?;
+        let fresh_hc = tail_hc.add(&z)?;
+        eval([&fresh_hc])?;
+        self.last_hc_hidden = Some(fresh_hc);
         Ok(first_tok)
     }
 
