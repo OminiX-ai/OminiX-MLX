@@ -18,7 +18,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use mlx_rs::{ops::indexing::IndexOp, transforms::eval, Array};
-use mlx_rs_core::memory::{clear_cache, set_cache_limit};
+use mlx_rs_core::memory::{clear_cache, set_cache_limit, set_memory_limit};
 use qwen4_mlx::{
     load_model_with_options, load_qwen4_tokenizer, parse_assistant_response_ids, sample,
     stop_token_ids, ChatMessage, ChatOptions, ContentPart, MessageContent, MtpDecoderSnapshot,
@@ -38,6 +38,7 @@ struct Config {
     mtp_drafts: usize,
     load_vision: bool,
     cache_limit_gb: usize,
+    memory_limit_gb: usize,
     prefix_cache_slots: usize,
 }
 
@@ -46,6 +47,10 @@ fn parse_args() -> Result<Config, String> {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(2);
+    let memory_limit_gb = std::env::var("QWEN4_MLX_MEMORY_LIMIT_GB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(40);
     let prefix_cache_slots = std::env::var("QWEN4_PREFIX_CACHE_SLOTS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -60,6 +65,7 @@ fn parse_args() -> Result<Config, String> {
         mtp_drafts: 2,
         load_vision: true,
         cache_limit_gb,
+        memory_limit_gb,
         prefix_cache_slots,
     };
     let mut it = std::env::args().skip(1);
@@ -309,14 +315,20 @@ impl PrefixCache {
         &mut self,
         tokens: Vec<u32>,
         mut cache: Qwen4Cache,
-        mtp_snap: Option<MtpDecoderSnapshot>,
+        mut mtp_snap: Option<MtpDecoderSnapshot>,
         first_token: Option<u32>,
     ) {
-        if self.max_slots == 0 || tokens.len() < 16 {
+        const MAX_TOTAL_TOKENS: usize = 32_768;
+        if self.max_slots == 0 || tokens.len() < 16 || tokens.len() > MAX_TOTAL_TOKENS {
             return;
         }
         if cache.materialize_for_snapshot().is_err() {
             return;
+        }
+        if let Some(ref mut snap) = mtp_snap {
+            if snap.materialize_for_snapshot().is_err() {
+                return;
+            }
         }
         self.tick += 1;
         if let Some(existing) = self.entries.iter_mut().find(|e| e.tokens == tokens) {
@@ -328,7 +340,11 @@ impl PrefixCache {
             existing.last_used = self.tick;
             return;
         }
-        if self.entries.len() >= self.max_slots {
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_slots
+                || self.entries.iter().map(|e| e.tokens.len()).sum::<usize>() + tokens.len()
+                    > MAX_TOTAL_TOKENS)
+        {
             if let Some((evict_idx, _)) = self
                 .entries
                 .iter()
@@ -336,6 +352,8 @@ impl PrefixCache {
                 .min_by_key(|(_, e)| e.last_used)
             {
                 self.entries.swap_remove(evict_idx);
+            } else {
+                break;
             }
         }
         self.entries.push(PrefixEntry {
@@ -1208,6 +1226,15 @@ fn emit_stream_tokens<T: Qwen4TokenizerProtocol>(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = parse_args()?;
+    if cfg.memory_limit_gb > 0 {
+        let bytes = cfg.memory_limit_gb.saturating_mul(1024 * 1024 * 1024);
+        let prev = set_memory_limit(bytes);
+        eprintln!(
+            "[qwen4-serve] MLX memory limit set to {} GiB (prev {:.1} GiB)",
+            cfg.memory_limit_gb,
+            prev as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+    }
     if cfg.cache_limit_gb > 0 {
         let bytes = cfg.cache_limit_gb.saturating_mul(1024 * 1024 * 1024);
         let prev = set_cache_limit(bytes);
@@ -1290,7 +1317,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Dedicated single-threaded MLX Metal GPU inference loop.
     let encoder = Qwen4ChatEncoder::new();
     let mut prefix_cache = PrefixCache::new(cfg.prefix_cache_slots);
-    let clear_each_req = std::env::var("QWEN4_CLEAR_CACHE_EACH_REQ").as_deref() == Ok("1");
+    let clear_each_req = std::env::var("QWEN4_CLEAR_CACHE_EACH_REQ").as_deref() != Ok("0");
 
     for job in rx {
         let t_req = Instant::now();
@@ -1535,6 +1562,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             None,
                         );
                     }
+                    // Release live MTP decoder buffers immediately once snapshot is materialized.
+                    dec.reset();
 
                     let total_ms = t_req.elapsed().as_secs_f64() * 1000.0;
                     let dec_ms = (total_ms - t_prefill_ms).max(0.001);
