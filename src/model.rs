@@ -2540,7 +2540,12 @@ impl RankModel {
         crate::quant::set_fast(false);
         (h, pre) = step?;
         let hout = crate::hc::hc_pre(&h, &pre)?;
-        let mut logits = self.ends.logits_with(&h, &pre, &ds.norm)?;
+        let use_fp8_draft = spec_ratio() && crate::ends::draft_head_fp8();
+        let mut logits = if use_fp8_draft {
+            self.ends.logits_from_collapsed_draft(&hout, &ds.norm)?
+        } else {
+            self.ends.logits_from_collapsed(&hout, &ds.norm)?
+        };
         let local_cols = logits.shape()[1];
         let mut split = group.filter(|_| self.ends.vocab_shards > 1);
         let mut head = &ds.markov_head;
@@ -3061,8 +3066,12 @@ impl RankModel {
             drafts.len()
         } else {
             // a round's time is its draft and its verify: pricing the verify alone made one draft look best, and the
-            // drafting check then found drafting did not pay (window 24)
-            let (picks, _) = crate::policy::choose_group_rows(&[&p], |rows| pol.draft_ms + pol.cost.ms(1, rows));
+            // drafting check then found drafting did not pay (window 24). Under policy_v2, price verify rows from
+            // the measured (1, rows) table (`ms_v2`) so NAX row-threshold discounts are captured accurately.
+            let v2 = crate::policy::policy_v2();
+            let (picks, _) = crate::policy::choose_group_rows(&[&p], |rows| {
+                pol.draft_ms + if v2 { pol.cost.ms_v2(1, rows) } else { pol.cost.ms(1, rows) }
+            });
             let tr = std::time::Instant::now();
             let v = rank0_says(group, picks[0] as i32)? as usize;
             lone_tick(2, tr);

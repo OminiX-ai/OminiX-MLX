@@ -421,7 +421,7 @@ struct Request {
 
 const COPY_MATCH: usize = 16;
 const COPY_SHORT: usize = 8;
-const COPY_POS_CAP: usize = 4;
+const COPY_POS_CAP: usize = 8;
 
 /// Fixed-capacity inline ring of the last 4 positions where an n-gram occurred (zero heap allocation per entry).
 #[derive(Clone, Copy, Default)]
@@ -543,11 +543,11 @@ impl CopyHistory {
         None
     }
 
-    /// `copy_v2` suffix lookup: scans up to 4 recent occurrences per match key and selects the occurrence with the
-    /// longest backward match (up to 48 tokens), returning `(draft_tokens, matched_len)` so the caller can calibrate
+    /// `copy_v2` suffix lookup: scans up to 8 recent occurrences per match key and selects the occurrence with the
+    /// longest backward match (up to 64 tokens), returning `(draft_tokens, matched_len)` so the caller can calibrate
     /// both draft width and survival probability.
     fn draft_v2(&mut self, limit: usize, min_match: usize) -> Option<(&[i32], usize)> {
-        const MAX_BACK: usize = 48;
+        const MAX_BACK: usize = 64;
         fn backward(tokens: &[i32], start: usize, base: usize) -> usize {
             let n = tokens.len();
             let mut m = base;
@@ -572,7 +572,13 @@ impl CopyHistory {
                 }
             }
             if let Some((matched, start)) = best {
-                let cap = if matched >= 24 { limit } else { limit.min(6) };
+                let cap = if matched >= 32 {
+                    limit
+                } else if matched >= 24 {
+                    limit.min(10)
+                } else {
+                    limit.min(6)
+                };
                 let len = cap.min(n - start);
                 return (len >= 4).then(|| (&self.tokens[start..start + len], matched));
             }
@@ -600,11 +606,13 @@ impl CopyHistory {
     }
 }
 
-/// Calibrated per-token survival probability for a `copy_v2` proposal based on backward match length and the slot's
-/// observed per-verified-row acceptance EMA.
-fn copy_v2_prob(matched: usize, ema: f32, ema_n: usize) -> f32 {
-    let prior = if matched >= 24 {
-        0.92
+/// Calibrated per-token survival probability for a `copy_v2` proposal based on backward match length, active
+/// consecutive hit streak, and the slot's observed per-verified-row acceptance EMA.
+fn copy_v2_prob(matched: usize, ema: f32, ema_n: usize, streak: usize) -> f32 {
+    let prior = if matched >= 32 {
+        if streak >= 2 { 0.97 } else { 0.95 }
+    } else if matched >= 24 {
+        if streak >= 2 { 0.95 } else { 0.92 }
     } else if matched >= 16 {
         0.86
     } else if matched >= 12 {
@@ -613,10 +621,30 @@ fn copy_v2_prob(matched: usize, ema: f32, ema_n: usize) -> f32 {
         0.60
     };
     if ema_n >= 8 {
-        (0.5 * prior + 0.5 * ema.clamp(0.30, 0.96)).clamp(0.35, 0.96)
+        (0.5 * prior + 0.5 * ema.clamp(0.30, 0.98)).clamp(0.35, 0.98)
     } else {
         prior
     }
+}
+
+/// Optimal lone-round copy proposal width `k` in `1..=avail` and its expected committed tokens/ms under geometric
+/// survival probability `p`, plain verify cost `plain_ms`, and marginal verify row cost `row_ms`.
+fn optimal_lone_copy_len(p: f32, avail: usize, plain_ms: f32, row_ms: f32) -> (usize, f32) {
+    let avail = avail.max(1);
+    let mut best_k = 1usize;
+    let mut best_rate = 0.0f32;
+    let mut expected = 1.0f32;
+    let mut pow = 1.0f32;
+    for k in 1..=avail {
+        pow *= p;
+        expected += pow;
+        let rate = expected / (plain_ms + row_ms * k as f32);
+        if rate > best_rate {
+            best_rate = rate;
+            best_k = k;
+        }
+    }
+    (best_k, best_rate)
 }
 
 struct Entry {
@@ -2166,8 +2194,8 @@ fn scheduler(
     let mut read_share_pct = envu("DSV41_READ_SHARE_PCT", 0).min(50);
     // Keep widths fixed for a long read once started so Engram can prefetch the next part.
     let mut read_chunk_tokens = envu("DSV41_READ_CHUNK_TOKENS", 0);
-    let mut copy_width = envu("DSV41_COPY_WIDTH", 8).min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS - 1);
-    let mut group_copy_width = envu("DSV41_GROUP_COPY_WIDTH", 8).min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS - 1);
+    let mut copy_width = envu("DSV41_COPY_WIDTH", 14).min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS - 1);
+    let mut group_copy_width = envu("DSV41_GROUP_COPY_WIDTH", 10).min(deepseek_v41_mlx::policy::MAX_GROUP_ROWS - 1);
     let mut copy_min_match = envu("DSV41_COPY_MIN_MATCH", COPY_SHORT).clamp(COPY_SHORT, COPY_MATCH);
     let mut copy_v2 = std::env::var("DSV41_COPY_V2").map(|v| v != "0").unwrap_or(true);
     // short requests first (`DSV41_SHORT_FIRST=1` or the `short_first` switch; off by default until measured, 2026-11-30):
@@ -2792,7 +2820,7 @@ fn scheduler(
             let history = r.copy_history.get_or_insert_with(|| CopyHistory::from_tokens(&r.job.prompt, r.unindexed.drain(..)));
             let limit = copy_width.min(r.job.max_tokens.saturating_sub(r.generated + 1));
             let long_prompt = r.job.prompt.len() > 32_768;
-            let eff_min = if !r.copy_armed {
+            let eff_min = if !r.copy_armed || (copy_v2 && r.copy_verified_ema_n >= 16 && r.copy_ema < 0.55) {
                 COPY_MATCH
             } else if copy_v2 && long_prompt && r.copy_streak < 2 {
                 copy_min_match.max(10)
@@ -2800,7 +2828,22 @@ fn scheduler(
                 copy_min_match
             };
             let matched_draft = if copy_v2 {
-                history.draft_v2(limit, eff_min).map(|(d, _)| d)
+                history.draft_v2(limit, eff_min).and_then(|(d, mlen)| {
+                    let p = copy_v2_prob(mlen, r.copy_ema, r.copy_verified_ema_n, r.copy_streak);
+                    // On lone rounds, skip noisy sub-16-token matches unless an active high-confidence streak is
+                    // underway; otherwise DSpark (~84% acceptance, ~205 tok/s) strictly outperforms short copies.
+                    if mlen < COPY_MATCH && (r.copy_streak < 2 || p < 0.78) {
+                        return None;
+                    }
+                    // Scale proposed depth to exact expected tokens/ms optimum (plain ~10.7 ms, marginal row ~1.75 ms)
+                    // while allowing full `limit` (up to 14) on verified verbatim runs (`p >= 0.95`).
+                    let (opt_k, exp_rate) = optimal_lone_copy_len(p, d.len(), 10.7, 1.75);
+                    if exp_rate < 0.185 && mlen < 24 {
+                        return None;
+                    }
+                    let take = opt_k.max(4).min(d.len());
+                    Some(&d[..take])
+                })
             } else {
                 history.draft_min(limit, eff_min)
             };
@@ -2826,7 +2869,7 @@ fn scheduler(
                 };
                 if copy_v2 {
                     if let Some((drafts, mlen)) = history.draft_v2(limit, eff_min) {
-                        let p = copy_v2_prob(mlen, r.copy_ema, r.copy_verified_ema_n);
+                        let p = copy_v2_prob(mlen, r.copy_ema, r.copy_verified_ema_n, r.copy_streak);
                         copies.push(drafts.to_vec());
                         probs.push(p);
                         group_copy_slots.push(true);
@@ -3218,7 +3261,7 @@ fn is_known_switch(name: &str) -> bool {
         "commit_late", "sample_first", "first_call", "engram_prefetch", "group_len_few",
         "group_len_many", "boundary", "read_steps", "read_share_pct", "read_chunk_tokens",
         "copy_width", "group_copy_width", "copy_min_match", "short_first", "short_max",
-        "short_bypass", "moe_tops", "group_stats", "group_row_tie", "group_row_cap",
+        "short_bypass", "moe_tops", "group_stats", "group_row_tie", "lone_row_tie", "group_row_cap",
         "group_policy_v2", "moe_mapped", "dec_dense", "idx_nax", "attn_wide", "attn_fewest",
         "markov_sharded", "skip_draft_sync", "engram_decode_share", "engram_ram",
         "spec_ratio", "draft_temp_pm", "copy_prob_pm",
@@ -5090,6 +5133,29 @@ mod tests {
     }
 
     #[test]
+    fn copy_v2_scales_to_deep_span_on_32_token_match_and_optimal_len_gates_depth() {
+        let mut h = super::CopyHistory::default();
+        for t in (100..136).chain(500..516).chain(900..904) {
+            h.push(t);
+        }
+        for t in 100..136 {
+            h.push(t);
+        }
+        let (drafts, mlen) = h.draft_v2(14, 8).expect("deep v2 match");
+        assert_eq!(mlen, 36);
+        assert_eq!(drafts.len(), 14);
+        assert_eq!(drafts, &(500..514).collect::<Vec<_>>()[..]);
+        // Optimal copy length unlocks 14 rows at high verbatim survival, stays conservative at moderate p.
+        let (k_hi, r_hi) = super::optimal_lone_copy_len(0.97, 14, 10.7, 1.75);
+        let (k_mid, _) = super::optimal_lone_copy_len(0.86, 14, 10.7, 1.75);
+        let (_, r_low) = super::optimal_lone_copy_len(0.60, 4, 10.7, 1.75);
+        assert_eq!(k_hi, 14);
+        assert!(r_hi > 0.30, "expected >300 tok/s on verbatim copy, got {r_hi}");
+        assert!((5..=7).contains(&k_mid), "moderate p=0.86 should cap around 6 drafts, got {k_mid}");
+        assert!(r_low < 0.185, "short low-confidence copy should lose to DSpark gate, got {r_low}");
+    }
+
+    #[test]
     fn cache_prune_evicts_superseded_ancestors_before_leaves() {
         let mut s = sch(200, 10, &[(1, 80, 1), (2, 80, 5), (3, 40, 2)]);
         s.prune = true;
@@ -5109,7 +5175,7 @@ mod tests {
             "wq_b_nax", "in_proj_nax", "ced_extra",
             "skip_stable_logits", "group_len_4", "copy_v2", "cache_prune",
             "kv_disk", "kv_disk_flush", "kv_disk_nocache_read", "cache_budget",
-            "wo_b_nax", "moe_no_post", "moe_dedup", "topk_whole_bpt",
+            "wo_b_nax", "moe_no_post", "moe_dedup", "topk_whole_bpt", "lone_row_tie",
         ] {
             assert!(super::is_known_switch(name), "{name} missing from /x/set allowlist");
         }
@@ -5121,7 +5187,7 @@ mod tests {
             "skip_stable_logits", "group_len_4", "kv_disk", "kv_disk_nocache_read",
             "kv_disk_mb", "kv_disk_gb", "kv_disk_striped", "kv_ram_stripe", "kv_ram_stripe_mb",
             "kv_disk_threads", "kv_disk_prefetch", "kv_disk_evict_save",
-            "wo_b_nax", "moe_no_post", "moe_dedup", "topk_whole_bpt",
+            "wo_b_nax", "moe_no_post", "moe_dedup", "topk_whole_bpt", "lone_row_tie",
         ] {
             assert!(deepseek_v41_mlx::serve::set_switch(name, 1), "{name} missing from serve::set_switch");
             assert!(super::is_known_switch(name), "{name} missing from /x/set allowlist");

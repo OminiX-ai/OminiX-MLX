@@ -404,6 +404,7 @@ pub fn set_switch(name: &str, value: i64) -> bool {
         "group_row_us" => crate::policy::ROW_US.store(value.clamp(0, 100_000) as u32, Relaxed),
         "group_never_skip" => crate::policy::NEVER_SKIP.store(value != 0, Relaxed),
         "group_row_tie" => crate::policy::ROW_TIE_PM.store(value.clamp(0, 500) as u32, Relaxed),
+        "lone_row_tie" => crate::policy::LONE_ROW_TIE_PM.store(value.clamp(0, 500) as u32, Relaxed),
         "group_row_cap" => crate::policy::ROW_CAP.store(value.clamp(1, crate::policy::MAX_GROUP_ROWS as i64) as usize, Relaxed),
         "group_policy_v2" => crate::policy::POLICY_V2.store(value != 0, Relaxed),
         "noise_fused" => crate::noise::set_fused(value != 0),

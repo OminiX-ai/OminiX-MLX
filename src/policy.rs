@@ -202,6 +202,21 @@ pub static GROUP_POS: [[std::sync::atomic::AtomicU64; 3]; 4] = [const { [const {
 /// A row count within this share of the best rate loses to the cheaper one: per mille (default 20 = 0.02), or the
 /// server's `group_row_tie` switch (a reloadable policy parameter for the RSI loop, 2026-11-30).
 pub static ROW_TIE_PM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(20);
+/// Lone-round tie tolerance in per mille (`lone_row_tie` switch, `DSV41_LONE_ROW_TIE_PM`, default 5 = 0.5%):
+/// smaller than `ROW_TIE_PM` (20) so lone DSpark rounds keep a 4th/5th draft whenever verifying it strictly increases
+/// tokens/ms (sentinel `u32::MAX` = unread).
+pub static LONE_ROW_TIE_PM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+pub fn lone_row_tie_pm() -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let v = LONE_ROW_TIE_PM.load(Relaxed);
+    if v <= 500 {
+        return v;
+    }
+    let env_v = std::env::var("DSV41_LONE_ROW_TIE_PM").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(5).min(500);
+    LONE_ROW_TIE_PM.store(env_v, Relaxed);
+    env_v
+}
 /// The most rows a group verify buys (sessions + drafts): `MAX_GROUP_ROWS` (the arrays' size) or less, the server's
 /// `group_row_cap` switch (a reloadable policy parameter for the RSI loop, 2026-11-30).
 pub static ROW_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MAX_GROUP_ROWS);
@@ -245,14 +260,15 @@ pub fn choose_group_rows(p: &[&[f32]], cost: impl Fn(usize) -> f32) -> (Vec<u32>
     let mut picks: Vec<usize> = Vec::new();
     let mut tokens = vec![n as f32];
     let cap = row_cap();
-    let v2 = policy_v2();
+    let use_cal = policy_v2() && n >= 2;
     while n + picks.len() < cap {
-        // (k, the chained probability, its expected tokens: v2 scales the latter by the position's calibration)
+        // (k, the chained probability, its expected tokens: v2 scales group rounds by position calibration;
+        // lone rounds are already calibrated near 1.00 and must not inherit group-round calibration)
         let mut best: Option<(usize, f32, f32)> = None;
         for k in 0..n {
             if let Some(&pk) = p[k].get(next[k]) {
                 let g = alive[k] * if pk >= 0.0 { pk.min(1.0) } else { 0.0 }; // a NaN is no acceptance
-                let e = if v2 { g * calibration(next[k]) } else { g };
+                let e = if use_cal { g * calibration(next[k]) } else { g };
                 if e > best.map_or(0.0, |b| b.2) {
                     best = Some((k, g, e));
                 }
@@ -266,7 +282,7 @@ pub fn choose_group_rows(p: &[&[f32]], cost: impl Fn(usize) -> f32) -> (Vec<u32>
     }
     let rate = |i: usize| tokens[i] / cost(n + i);
     let best = (0..tokens.len()).map(rate).fold(0.0f32, f32::max);
-    let tie = ROW_TIE_PM.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
+    let tie = if n == 1 { lone_row_tie_pm() } else { ROW_TIE_PM.load(std::sync::atomic::Ordering::Relaxed) } as f32 / 1000.0;
     let chosen = (0..tokens.len()).find(|&i| rate(i) >= best * (1.0 - tie)).unwrap_or(0);
     let mut drafts = vec![0u32; n];
     for &k in &picks[..chosen] {

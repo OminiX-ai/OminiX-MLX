@@ -4,6 +4,8 @@
 
 use deepseek_v41_mlx::policy::{choose_group_rows, GroupCost, GroupDrafting, SlotDrafting, MAX_GROUP_ROWS};
 
+static GLOBAL_POLICY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Rng(u64);
 impl Rng {
     fn unit(&mut self) -> f32 {
@@ -100,6 +102,7 @@ fn eight_requests_a_drafting_group_rests_instead_of_losing() {
 
 #[test]
 fn rows_go_to_the_likeliest_drafts_and_stop_where_they_stop_paying() {
+    let _guard = GLOBAL_POLICY_LOCK.lock().unwrap();
     let cost = |r: usize| plain(2) + ROW * (r - 2) as f32;
     // Two requests, drafts at 0.7 each: the first draft of each pays (0.7 tokens for 2.0 ms against 6.7 ms a token).
     let p = [&[0.7f32, 0.7, 0.7][..], &[0.7f32, 0.7, 0.7][..]];
@@ -153,4 +156,28 @@ fn a_single_requests_row_cost_stands_in_until_the_group_has_rounds() {
         c.sample(2, 2, 13.4);
     }
     assert!((c.ms_learned(2, 5) - (13.4 + 3.0 * 2.0)).abs() < 1e-3);
+}
+
+#[test]
+fn lone_round_tie_keeps_paying_fifth_draft_without_group_calibration_drag() {
+    use deepseek_v41_mlx::policy::{GROUP_POS, LONE_ROW_TIE_PM, ROW_TIE_PM};
+    use std::sync::atomic::Ordering::Relaxed;
+    let _guard = GLOBAL_POLICY_LOCK.lock().unwrap();
+    // Simulate a realistic lone DSpark round: draft 2.4 ms, plain 10.7 ms, marginal row 1.76 ms.
+    let cost = |rows: usize| 2.4 + 10.7 + 1.76 * (rows - 1) as f32;
+    let p = [&[0.95f32, 0.92, 0.88, 0.80, 0.72][..]];
+    // Even if GROUP_POS holds pessimistic group-round calibration (~0.75), lone rounds must ignore it.
+    for slot in &GROUP_POS {
+        slot[1].store(750, Relaxed);
+        slot[2].store(1_000_000_000, Relaxed);
+    }
+    ROW_TIE_PM.store(20, Relaxed);
+    LONE_ROW_TIE_PM.store(5, Relaxed);
+    let (rows, _) = choose_group_rows(&p, cost);
+    assert_eq!(rows, vec![5], "5th draft strictly improves lone tok/s (212.4 vs 208.9) and must be kept");
+    // Reset GROUP_POS cleanly for any sibling tests in the same process.
+    for slot in &GROUP_POS {
+        slot[1].store(0, Relaxed);
+        slot[2].store(0, Relaxed);
+    }
 }
