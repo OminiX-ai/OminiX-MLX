@@ -42,6 +42,8 @@ pub struct SharedMlp {
     pub gate_proj: MaybeQuantized<nn::Linear>,
     #[param]
     pub up_proj: MaybeQuantized<nn::Linear>,
+    /// Optional load-time bit-exact super-fused `[gate_proj | up_proj]` (`[2 * inter, hidden]`).
+    pub gate_up_proj: Option<MaybeQuantized<nn::Linear>>,
     #[param]
     pub down_proj: MaybeQuantized<nn::Linear>,
 }
@@ -60,16 +62,59 @@ impl SharedMlp {
         Ok(Self {
             gate_proj: MaybeQuantized::Original(gate_proj),
             up_proj: MaybeQuantized::Original(up_proj),
+            gate_up_proj: None,
             down_proj: MaybeQuantized::Original(down_proj),
         })
     }
 
     pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
+        if let Some(ref mut gate_up) = self.gate_up_proj {
+            let gu = gate_up.forward(x)?;
+            let hidden = apply_swiglu_packed(&gu)?;
+            return self.down_proj.forward(&hidden);
+        }
         let gate = self.gate_proj.forward(x)?;
         let up = self.up_proj.forward(x)?;
         let hidden = nn::silu(gate)?.multiply(&up)?;
         self.down_proj.forward(&hidden)
     }
+}
+
+/// Apply Metal 4 fused SwiGLU `silu(gate) * up` directly on a packed `[..., 2 * I]` tensor -> `[..., I]`.
+pub(crate) fn apply_swiglu_packed(gu: &Array) -> Result<Array, Exception> {
+    let shape = gu.shape();
+    let last = *shape.last().ok_or_else(|| Exception::custom("empty swiglu shape"))?;
+    let inter = last / 2;
+    let dtype = gu.dtype();
+    let num_rows: i32 = shape[..shape.len() - 1].iter().product();
+    let mut out_shape = shape.to_vec();
+    *out_shape.last_mut().unwrap() = inter;
+
+    if num_rows > 0
+        && inter > 0
+        && matches!(dtype, Dtype::Bfloat16 | Dtype::Float16 | Dtype::Float32)
+    {
+        let tg_x = inter.min(256).max(1);
+        let grid_x = ((inter + tg_x - 1) / tg_x) * tg_x;
+        let kernels = crate::fastk::Qwen4Kernels::get();
+        let outs = kernels.swiglu_packed.apply(
+            &[gu],
+            &crate::fastk::Launch {
+                outputs: &[(&out_shape, dtype)],
+                grid: [grid_x, num_rows, 1],
+                threadgroup: [tg_x, 1, 1],
+                ints: &[("INTER", inter)],
+                dtypes: &[("T", dtype)],
+                bools: &[],
+            },
+        )?;
+        return Ok(outs.into_iter().next().unwrap());
+    }
+
+    let flat = gu.reshape(&[num_rows, 2, inter])?;
+    let gate = flat.index((.., 0, ..));
+    let up = flat.index((.., 1, ..));
+    nn::silu(gate)?.multiply(&up)?.reshape(&out_shape)
 }
 
 // ============================================================================
@@ -213,6 +258,8 @@ fn scatter_unsort(
 pub struct SwitchGlu {
     pub gate_proj: SwitchLinear,
     pub up_proj: SwitchLinear,
+    /// Optional load-time bit-exact super-fused `[gate_proj | up_proj]` along expert output axis.
+    pub gate_up_proj: Option<SwitchLinear>,
     pub down_proj: SwitchLinear,
 }
 
@@ -225,6 +272,7 @@ impl SwitchGlu {
         Ok(Self {
             gate_proj: SwitchLinear::new_dense(num_experts, hidden_size, intermediate_size)?,
             up_proj: SwitchLinear::new_dense(num_experts, hidden_size, intermediate_size)?,
+            gate_up_proj: None,
             down_proj: SwitchLinear::new_dense(num_experts, intermediate_size, hidden_size)?,
         })
     }
@@ -258,9 +306,14 @@ impl SwitchGlu {
         K: i32,
     ) -> Result<Array, Exception> {
         let (x_sorted, idx_sorted, inv_order) = gather_sort(x_exp, indices)?;
-        let gate = self.gate_proj.apply(&x_sorted, &idx_sorted, true)?;
-        let up = self.up_proj.apply(&x_sorted, &idx_sorted, true)?;
-        let hidden = nn::silu(gate)?.multiply(&up)?;
+        let hidden = if let Some(ref gate_up) = self.gate_up_proj {
+            let gu = gate_up.apply(&x_sorted, &idx_sorted, true)?;
+            apply_swiglu_packed(&gu)?
+        } else {
+            let gate = self.gate_proj.apply(&x_sorted, &idx_sorted, true)?;
+            let up = self.up_proj.apply(&x_sorted, &idx_sorted, true)?;
+            nn::silu(gate)?.multiply(&up)?
+        };
         let out_sorted = self.down_proj.apply(&hidden, &idx_sorted, true)?;
         let out_unsorted = scatter_unsort(&out_sorted, &inv_order, &[B, L, K])?;
         let d = *out_unsorted.shape().last().unwrap();
@@ -268,9 +321,14 @@ impl SwitchGlu {
     }
 
     fn forward_unsorted(&self, x_exp: &Array, indices: &Array) -> Result<Array, Exception> {
-        let gate = self.gate_proj.apply(x_exp, indices, false)?;
-        let up = self.up_proj.apply(x_exp, indices, false)?;
-        let hidden = nn::silu(gate)?.multiply(&up)?;
+        let hidden = if let Some(ref gate_up) = self.gate_up_proj {
+            let gu = gate_up.apply(x_exp, indices, false)?;
+            apply_swiglu_packed(&gu)?
+        } else {
+            let gate = self.gate_proj.apply(x_exp, indices, false)?;
+            let up = self.up_proj.apply(x_exp, indices, false)?;
+            nn::silu(gate)?.multiply(&up)?
+        };
         let out = self.down_proj.apply(&hidden, indices, false)?;
         let shape = out.shape();
         if shape.len() == 5 {
@@ -340,8 +398,19 @@ impl SparseMoeBlock {
         let L = shape[1];
         let input_dtype = x.dtype();
 
-        // 1. Router logits in Float32
+        // 1. Router logits (run native BF16/F16/F32 matmul when fused Metal router is active,
+        //    avoiding 40x per-step full weight BF16->FP32 recast copies!)
+        let use_metal_router = self.norm_topk_prob
+            && self.num_experts <= 256
+            && self.top_k > 0
+            && self.top_k <= 8
+            && B * L > 0
+            && matches!(input_dtype, Dtype::Float32 | Dtype::Bfloat16 | Dtype::Float16);
+
         let logits = match &mut self.gate {
+            MaybeQuantized::Original(lin) if use_metal_router && lin.weight.as_ref().dtype() == input_dtype => {
+                lin.forward(x)?
+            }
             MaybeQuantized::Original(lin) => {
                 let x_f32 = x.as_dtype(Dtype::Float32)?;
                 let w_f32 = lin.weight.as_ref().as_dtype(Dtype::Float32)?;
@@ -352,39 +421,89 @@ impl SparseMoeBlock {
                     out
                 }
             }
-            MaybeQuantized::Quantized(ql) => ql.forward(x)?.as_dtype(Dtype::Float32)?,
+            MaybeQuantized::Quantized(ql) => ql.forward(x)?,
         };
 
-        // 2. Top-k expert selection and softmax weighting
-        let indices = if self.top_k < self.num_experts {
-            let neg_logits = logits.negative()?;
-            argpartition_axis(&neg_logits, self.top_k - 1, -1)?.index((.., .., ..self.top_k))
+        // 2. Top-k expert selection and softmax weighting (Metal 4 fused router for E <= 256, K <= 8)
+        let (indices, weights) = if use_metal_router
+            && matches!(
+                logits.dtype(),
+                Dtype::Float32 | Dtype::Bfloat16 | Dtype::Float16
+            ) {
+            let kernels = crate::fastk::Qwen4Kernels::get();
+            let outs = kernels.moe_top8_router.apply(
+                &[&logits],
+                &crate::fastk::Launch {
+                    outputs: &[
+                        (&[B, L, self.top_k], Dtype::Int32),
+                        (&[B, L, self.top_k], Dtype::Float32),
+                    ],
+                    grid: [32, B * L, 1],
+                    threadgroup: [32, 1, 1],
+                    ints: &[("E", self.num_experts), ("K", self.top_k)],
+                    dtypes: &[("T", logits.dtype())],
+                    bools: &[],
+                },
+            )?;
+            let mut it = outs.into_iter();
+            (it.next().unwrap(), it.next().unwrap())
         } else {
-            let all = Array::arange::<_, i32>(0, self.num_experts, 1)?
-                .reshape(&[1, 1, self.num_experts])?;
-            broadcast_to(&all, &[B, L, self.num_experts])?
+            let logits_f32 = logits.as_dtype(Dtype::Float32)?;
+            let indices = if self.top_k < self.num_experts {
+                let neg_logits = logits_f32.negative()?;
+                argpartition_axis(&neg_logits, self.top_k - 1, -1)?.index((.., .., ..self.top_k))
+            } else {
+                let all = Array::arange::<_, i32>(0, self.num_experts, 1)?
+                    .reshape(&[1, 1, self.num_experts])?;
+                broadcast_to(&all, &[B, L, self.num_experts])?
+            };
+
+            let weights = if self.norm_topk_prob {
+                let top_logits = take_along_axis(&logits_f32, &indices, -1)?;
+                softmax_axis(&top_logits, -1, true)?
+            } else {
+                let probs = softmax_axis(&logits_f32, -1, true)?;
+                take_along_axis(&probs, &indices, -1)?
+            };
+            (indices, weights)
         };
 
-        let weights = if self.norm_topk_prob {
-            // Algebraically identical to softmax(logits)[top_k] / sum(softmax(logits)[top_k])
-            let top_logits = take_along_axis(&logits, &indices, -1)?;
-            softmax_axis(&top_logits, -1, true)?
-        } else {
-            let probs = softmax_axis(&logits, -1, true)?;
-            take_along_axis(&probs, &indices, -1)?
-        };
-
-        // 3. Evaluate routed SwitchGLU experts and weighted-sum across top_k
+        // 3. Evaluate routed SwitchGLU experts + shared expert
         let expert_out = self.switch_mlp.forward(x, &indices)?; // [B, L, k, D]
+        let shared_raw = self.shared_expert.forward(x)?;
+        let shared_gate_raw = self.shared_expert_gate.forward(x)?;
+
+        // 4. Fused weighted reduction of routed experts + sigmoid-gated shared expert addition
+        let D = shape[2];
+        if B * L > 0
+            && expert_out.dtype() == input_dtype
+            && shared_raw.dtype() == input_dtype
+            && shared_gate_raw.dtype() == input_dtype
+            && matches!(input_dtype, Dtype::Bfloat16 | Dtype::Float16 | Dtype::Float32)
+        {
+            let tg_x = D.min(256).max(1);
+            let grid_x = ((D + tg_x - 1) / tg_x) * tg_x;
+            let kernels = crate::fastk::Qwen4Kernels::get();
+            let outs = kernels.moe_combine_shared.apply(
+                &[&expert_out, &weights, &shared_raw, &shared_gate_raw],
+                &crate::fastk::Launch {
+                    outputs: &[(&[B, L, D], input_dtype)],
+                    grid: [grid_x, B * L, 1],
+                    threadgroup: [tg_x, 1, 1],
+                    ints: &[("K", self.top_k), ("D", D)],
+                    dtypes: &[("T", input_dtype)],
+                    bools: &[],
+                },
+            )?;
+            return Ok(outs.into_iter().next().unwrap());
+        }
+
         let routed = expert_out
             .as_dtype(Dtype::Float32)?
             .multiply(&weights.index((.., .., .., NewAxis)))?
             .sum_axis(-2, false)?
             .as_dtype(input_dtype)?;
-
-        // 4. Always-active shared expert gated by sigmoid(shared_expert_gate(x))
-        let shared_raw = self.shared_expert.forward(x)?;
-        let shared_gate = nn::sigmoid(self.shared_expert_gate.forward(x)?)?;
+        let shared_gate = nn::sigmoid(shared_gate_raw)?;
         let shared = shared_raw.multiply(&shared_gate)?;
 
         routed.add(&shared)
@@ -452,6 +571,7 @@ mod tests {
         let sw = SwitchGlu {
             gate_proj: SwitchLinear::from_dense_weight(g_w.clone()).unwrap(),
             up_proj: SwitchLinear::from_dense_weight(u_w.clone()).unwrap(),
+            gate_up_proj: None,
             down_proj: SwitchLinear::from_dense_weight(d_w.clone()).unwrap(),
         };
 
@@ -554,11 +674,13 @@ mod tests {
             let sw_q = SwitchGlu {
                 gate_proj: SwitchLinear::from_quantized(gq, gs, gb, 32, bits),
                 up_proj: SwitchLinear::from_quantized(uq, us, ub, 32, bits),
+                gate_up_proj: None,
                 down_proj: SwitchLinear::from_quantized(dq, ds, db, 32, bits),
             };
             let sw_f = SwitchGlu {
                 gate_proj: SwitchLinear::from_dense_weight(g_f).unwrap(),
                 up_proj: SwitchLinear::from_dense_weight(u_f).unwrap(),
+                gate_up_proj: None,
                 down_proj: SwitchLinear::from_dense_weight(d_f).unwrap(),
             };
 

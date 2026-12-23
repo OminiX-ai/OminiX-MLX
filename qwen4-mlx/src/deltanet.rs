@@ -75,6 +75,9 @@ pub struct GatedDeltaNet {
     pub in_proj_a: MaybeQuantized<nn::Linear>,
     #[param]
     pub in_proj_b: MaybeQuantized<nn::Linear>,
+    /// Optional load-time bit-exact super-fused `[in_proj_qkv | in_proj_z | in_proj_a | in_proj_b]`
+    /// projection (`[conv_dim + value_dim + 2 * num_v_heads, hidden_size]`).
+    pub in_proj_fused: Option<MaybeQuantized<nn::Linear>>,
     /// Depthwise causal conv1d weight normalized to `[conv_dim, conv_kernel_size]`.
     #[param]
     pub conv1d_weight: Param<Array>,
@@ -128,6 +131,7 @@ impl GatedDeltaNet {
             in_proj_z: MaybeQuantized::Original(in_proj_z),
             in_proj_a: MaybeQuantized::Original(in_proj_a),
             in_proj_b: MaybeQuantized::Original(in_proj_b),
+            in_proj_fused: None,
             conv1d_weight: Param::new(conv1d_weight),
             a_log: Param::new(a_log),
             dt_bias: Param::new(dt_bias),
@@ -145,8 +149,7 @@ impl GatedDeltaNet {
     }
 
     /// Run Gated DeltaNet forward pass for arbitrary sequence length `L >= 1`
-    /// (automatically dispatching to single-token decode when `L == 1` and
-    /// multi-token prefill/continuation when `L > 1`).
+    /// (automatically dispatching to Metal 4 fused decode, speculative verify, or Chunkwise WY prefill).
     #[allow(non_snake_case)]
     pub fn forward(&mut self, x: &Array, cache: &mut DeltaNetCache) -> Result<Array, Exception> {
         self.forward_with_snapshot(x, cache, false)
@@ -162,12 +165,273 @@ impl GatedDeltaNet {
         capture_snapshot: bool,
     ) -> Result<Array, Exception> {
         cache.speculative_snapshot = None;
+        let input_dtype = x.dtype();
+        let can_metal = self.conv_kernel_size == 4
+            && self.key_head_dim <= 128
+            && self.value_head_dim <= 128
+            && (self.norm.eps - 1e-6).abs() < 1e-9
+            && matches!(input_dtype, Dtype::Bfloat16 | Dtype::Float16 | Dtype::Float32)
+            && std::env::var("QWEN4_DISABLE_METAL_DELTANET").as_deref() != Ok("1");
+
+        if can_metal {
+            return self.forward_metal4(x, cache, capture_snapshot);
+        }
+
         let L = x.shape()[1];
         if L == 1 && !capture_snapshot {
             self.forward_step(x, cache)
         } else {
             self.forward_prefill_inner(x, cache, capture_snapshot)
         }
+    }
+
+    /// Unified Metal 4 accelerated DeltaNet forward pass:
+    /// - Single super-fused `in_proj_fused` Q8 matmul (when available)
+    /// - Zero-copy `qwen4_conv1d_silu`
+    /// - Chunkwise WY (`simdgroup_half8x8`) for `L >= QWEN4_WY_MIN_T` (default 64) when `!capture_snapshot`,
+    ///   or register-resident `qwen4_deltanet_step` / `qwen4_deltanet_step_snaps` for decode & MTP verify
+    /// - Zero-copy `qwen4_gated_rms_norm` reading `z` straight from the fused projection
+    #[allow(non_snake_case)]
+    fn forward_metal4(
+        &mut self,
+        x: &Array,
+        cache: &mut DeltaNetCache,
+        capture_snapshot: bool,
+    ) -> Result<Array, Exception> {
+        let shape = x.shape();
+        let B = shape[0];
+        let L = shape[1];
+        let input_dtype = x.dtype();
+        let prev_step = cache.step;
+        let kernels = crate::fastk::Qwen4Kernels::get();
+
+        // 1. Input projections (1 super-fused matmul when loaded from checkpoint, or 4 separate in synthetic tests)
+        let (qkv_src, proj_stride, z_src, z_stride, z_off, ab_src, ab_stride, a_off, b_off) =
+            if let Some(ref mut fused) = self.in_proj_fused {
+                let proj = fused.forward(x)?;
+                let stride = self.conv_dim + self.value_dim + 2 * self.num_v_heads;
+                let z_o = self.conv_dim;
+                let a_o = self.conv_dim + self.value_dim;
+                let b_o = a_o + self.num_v_heads;
+                (
+                    proj.clone(),
+                    stride,
+                    proj.clone(),
+                    stride,
+                    z_o,
+                    proj,
+                    stride,
+                    a_o,
+                    b_o,
+                )
+            } else {
+                let qkv = self.in_proj_qkv.forward(x)?;
+                let z = self.in_proj_z.forward(x)?;
+                let a = self.in_proj_a.forward(x)?;
+                let b = self.in_proj_b.forward(x)?;
+                let ab = concatenate_axis(&[&a, &b], -1)?;
+                (
+                    qkv,
+                    self.conv_dim,
+                    z,
+                    self.value_dim,
+                    0,
+                    ab,
+                    2 * self.num_v_heads,
+                    0,
+                    self.num_v_heads,
+                )
+            };
+
+        // 2. Fused causal depthwise Conv1d (K=4) + SiLU reading qkv directly from qkv_src
+        let state_len = self.conv_kernel_size - 1;
+        let prev_conv_state = match cache.conv_state.take() {
+            Some(s) if s.dtype() == input_dtype => s,
+            Some(s) => s.as_dtype(input_dtype)?,
+            None => zeros_dtype(&[B, self.conv_dim, state_len], input_dtype)?,
+        };
+
+        let w_conv = self.conv1d_weight.as_ref();
+        let tg_c = self.conv_dim.min(256).max(1);
+        let grid_c = ((self.conv_dim + tg_c - 1) / tg_c) * tg_c;
+        let conv_outs = kernels.conv1d_silu.apply(
+            &[&qkv_src, &prev_conv_state, w_conv],
+            &crate::fastk::Launch {
+                outputs: &[
+                    (&[B, L, self.conv_dim], input_dtype),
+                    (&[B, self.conv_dim, state_len], input_dtype),
+                ],
+                grid: [grid_c, B * L, 1],
+                threadgroup: [tg_c, 1, 1],
+                ints: &[("CONV_DIM", self.conv_dim), ("PROJ_STRIDE", proj_stride)],
+                dtypes: &[("T", input_dtype), ("W_T", w_conv.dtype())],
+                bools: &[],
+            },
+        )?;
+        let mut conv_it = conv_outs.into_iter();
+        let qkv_conv = conv_it.next().unwrap();
+        cache.conv_state = Some(conv_it.next().unwrap());
+
+        // 3. Delta-rule recurrence: Chunkwise WY (simdgroup_half8x8) for long prefill,
+        //    or single-launch register-resident Metal 4 step kernel for decode & MTP verify.
+        let H_k = self.num_k_heads;
+        let H_v = self.num_v_heads;
+        let K_dim = self.key_head_dim;
+        let V_dim = self.value_head_dim;
+
+        let init_state = match cache.state.take() {
+            Some(s) if s.dtype() == Dtype::Float32 => s,
+            Some(s) => s.as_dtype(Dtype::Float32)?,
+            None => zeros_dtype(&[B, H_v, K_dim, V_dim], Dtype::Float32)?,
+        };
+        let a_log_f32 = if self.a_log.as_ref().dtype() == Dtype::Float32 {
+            self.a_log.as_ref().clone()
+        } else {
+            self.a_log.as_ref().as_dtype(Dtype::Float32)?
+        };
+        let dt_bias_f32 = if self.dt_bias.as_ref().dtype() == Dtype::Float32 {
+            self.dt_bias.as_ref().clone()
+        } else {
+            self.dt_bias.as_ref().as_dtype(Dtype::Float32)?
+        };
+
+        let wy_min_t: i32 = std::env::var("QWEN4_WY_MIN_T")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64);
+
+        let out = if !capture_snapshot && L >= wy_min_t && K_dim == 128 && V_dim == 128 {
+            let n_chunks = (L + 31) / 32;
+            let prep_outs = kernels.deltanet_wy_prep.apply(
+                &[&qkv_conv, &ab_src, &a_log_f32, &dt_bias_f32],
+                &crate::fastk::Launch {
+                    outputs: &[
+                        (&[B, n_chunks, H_v, 32, 128], Dtype::Float16),
+                        (&[B, n_chunks, H_v, 32, 128], Dtype::Float16),
+                        (&[B, n_chunks, H_v, 128, 32], Dtype::Float16),
+                        (&[B, n_chunks, H_v, 32, 128], Dtype::Float16),
+                        (&[B, n_chunks, H_v, 32, 32], Dtype::Float16),
+                        (&[B, n_chunks, H_v], Dtype::Float32),
+                    ],
+                    grid: [32 * n_chunks, 4 * B * H_v, 1],
+                    threadgroup: [32, 4, 1],
+                    ints: &[
+                        ("H_K", H_k),
+                        ("H_V", H_v),
+                        ("AB_STRIDE", ab_stride),
+                        ("A_OFF", a_off),
+                        ("B_OFF", b_off),
+                    ],
+                    dtypes: &[("T", input_dtype), ("P_T", Dtype::Float32)],
+                    bools: &[],
+                },
+            )?;
+            let meta = Array::from_slice(&[L], &[1]);
+            let state_outs = kernels.deltanet_wy_state.apply(
+                &[
+                    &prep_outs[0],
+                    &prep_outs[1],
+                    &prep_outs[2],
+                    &prep_outs[3],
+                    &prep_outs[4],
+                    &prep_outs[5],
+                    &init_state,
+                    &meta,
+                ],
+                &crate::fastk::Launch {
+                    outputs: &[
+                        (&[B, L, H_v, 128], input_dtype),
+                        (&[B, H_v, 128, 128], Dtype::Float32),
+                    ],
+                    grid: [32 * B * H_v, 16 * 4, 1],
+                    threadgroup: [32, 4, 1],
+                    ints: &[],
+                    dtypes: &[("T", input_dtype)],
+                    bools: &[],
+                },
+            )?;
+            let mut st_it = state_outs.into_iter();
+            let wy_out = st_it.next().unwrap();
+            cache.state = Some(st_it.next().unwrap());
+            wy_out
+        } else {
+            let n_v_tiles = (V_dim + 15) / 16;
+            if capture_snapshot {
+                let outs = kernels.deltanet_step_snaps.apply(
+                    &[&qkv_conv, &ab_src, &a_log_f32, &dt_bias_f32, &init_state],
+                    &crate::fastk::Launch {
+                        outputs: &[
+                            (&[B, L, H_v, V_dim], input_dtype),
+                            (&[L, B, H_v, K_dim, V_dim], Dtype::Float32),
+                        ],
+                        grid: [32 * B * H_v, 4 * n_v_tiles, 1],
+                        threadgroup: [32, 4, 1],
+                        ints: &[
+                            ("H_K", H_k),
+                            ("H_V", H_v),
+                            ("K_DIM", K_dim),
+                            ("V_DIM", V_dim),
+                            ("AB_STRIDE", ab_stride),
+                            ("A_OFF", a_off),
+                            ("B_OFF", b_off),
+                        ],
+                        dtypes: &[("T", input_dtype), ("P_T", Dtype::Float32)],
+                        bools: &[],
+                    },
+                )?;
+                let mut it = outs.into_iter();
+                let step_out = it.next().unwrap();
+                let snap_tensor = it.next().unwrap();
+                let mut step_states = Vec::with_capacity(L as usize);
+                for t in 0..L {
+                    step_states.push(snap_tensor.index((t, .., .., .., ..)));
+                }
+                let final_state = step_states.last().cloned().expect("L >= 1");
+                cache.speculative_snapshot = Some(DeltaNetSpeculativeSnapshot {
+                    conv_combined: prev_conv_state.clone(),
+                    lazy_conv: Some((prev_conv_state, qkv_src.clone(), self.conv_dim)),
+                    conv_state_len: state_len,
+                    step_states,
+                    prev_step,
+                });
+                cache.state = Some(final_state);
+                step_out
+            } else {
+                let outs = kernels.deltanet_step.apply(
+                    &[&qkv_conv, &ab_src, &a_log_f32, &dt_bias_f32, &init_state],
+                    &crate::fastk::Launch {
+                        outputs: &[
+                            (&[B, L, H_v, V_dim], input_dtype),
+                            (&[B, H_v, K_dim, V_dim], Dtype::Float32),
+                        ],
+                        grid: [32 * B * H_v, 4 * n_v_tiles, 1],
+                        threadgroup: [32, 4, 1],
+                        ints: &[
+                            ("H_K", H_k),
+                            ("H_V", H_v),
+                            ("K_DIM", K_dim),
+                            ("V_DIM", V_dim),
+                            ("AB_STRIDE", ab_stride),
+                            ("A_OFF", a_off),
+                            ("B_OFF", b_off),
+                        ],
+                        dtypes: &[("T", input_dtype), ("P_T", Dtype::Float32)],
+                        bools: &[],
+                    },
+                )?;
+                let mut it = outs.into_iter();
+                let step_out = it.next().unwrap();
+                cache.state = Some(it.next().unwrap());
+                step_out
+            }
+        };
+        cache.step += L;
+
+        // 4. Zero-copy fused Gated RMSNorm (reading z straight from z_src at z_off) + out_proj
+        let flat = self
+            .norm
+            .forward_from_packed_flat(&out, &z_src, z_stride, z_off)?;
+        self.out_proj.forward(&flat)
     }
 
     /// Single-token decode step (`x`: `[B, 1, hidden_size]`).
@@ -355,6 +619,7 @@ impl GatedDeltaNet {
                 .expect("verify window L >= 1");
             cache.speculative_snapshot = Some(DeltaNetSpeculativeSnapshot {
                 conv_combined,
+                lazy_conv: None,
                 conv_state_len: self.conv_kernel_size - 1,
                 step_states,
                 prev_step,
@@ -620,5 +885,135 @@ mod tests {
         assert_eq!(n_hf.shape(), &[6, 4]);
         assert_eq!(n_mlx.shape(), &[6, 4]);
         assert_eq!(n_hf.as_slice::<f32>(), n_mlx.as_slice::<f32>());
+    }
+
+    #[test]
+    fn metal4_deltanet_step_snaps_and_wy_match_reference() {
+        let _lock = crate::test_mlx_lock();
+        mlx_rs::random::seed(123).unwrap();
+
+        // Full Qwen4 head geometry: H_K=16, H_V=32, K=128, V=128 (hidden=256 for fast test init)
+        let cfg: Qwen4TextConfig = serde_json::from_str(
+            r#"{
+                "hidden_size": 256,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "vocab_size": 32,
+                "hc_count": 4,
+                "hc_lowrank": 32,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "output_gate_type": "sigmoid",
+                "indexer_n_heads": 4,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": 128,
+                "indexer_budget": 16,
+                "indexer_compress_ratio": 4,
+                "num_experts": 8,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 32,
+                "shared_expert_intermediate_size": 32,
+                "rms_norm_eps": 1e-6
+            }"#,
+        )
+        .unwrap();
+
+        let mut dn = GatedDeltaNet::new(&cfg).unwrap();
+
+        // 1. Test L=137 (non-multiple of 32) Chunkwise WY vs Metal step vs pure-MLX reference!
+        let x = mlx_rs::random::normal::<f32>(&[1, 137, 256], None, None, None)
+            .unwrap()
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        mlx_rs::transforms::eval([&x]).unwrap();
+
+        let mut c_ref = DeltaNetCache::new(false);
+        let y_ref = dn.forward_prefill_inner(&x, &mut c_ref, false).unwrap();
+        mlx_rs::transforms::eval([&y_ref, c_ref.state.as_ref().unwrap()]).unwrap();
+
+        let mut c_wy = DeltaNetCache::new(false);
+        let y_wy = dn.forward_metal4(&x, &mut c_wy, false).unwrap();
+        mlx_rs::transforms::eval([&y_wy, c_wy.state.as_ref().unwrap()]).unwrap();
+
+        let out_diff = y_ref
+            .as_dtype(Dtype::Float32)
+            .unwrap()
+            .subtract(&y_wy.as_dtype(Dtype::Float32).unwrap())
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max(None)
+            .unwrap()
+            .item::<f32>();
+        let st_diff = c_ref
+            .state
+            .as_ref()
+            .unwrap()
+            .subtract(c_wy.state.as_ref().unwrap())
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max(None)
+            .unwrap()
+            .item::<f32>();
+        eprintln!("[qwen4 deltanet WY L=137 parity] out_max_abs={out_diff:.6} state_max_abs={st_diff:.6}");
+        assert!(out_diff < 2e-2, "WY out_diff too large: {out_diff}");
+        assert!(st_diff < 2e-2, "WY state_diff too large: {st_diff}");
+
+        // 2. Test L=4 MTP verify snapshot + rollback to accepted=1 vs sequential step-by-step
+        let x_ver = mlx_rs::random::normal::<f32>(&[1, 4, 256], None, None, None)
+            .unwrap()
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        mlx_rs::transforms::eval([&x_ver]).unwrap();
+
+        let mut c_snap = c_wy.clone();
+        let y_snap = dn.forward_metal4(&x_ver, &mut c_snap, true).unwrap();
+        mlx_rs::transforms::eval([&y_snap]).unwrap();
+        c_snap.rollback(1).unwrap(); // retain 2 tokens (0, 1)
+        assert_eq!(c_snap.step, 139);
+
+        let mut c_seq = c_wy.clone();
+        let _ = dn
+            .forward_metal4(&x_ver.index((.., 0..1, ..)), &mut c_seq, false)
+            .unwrap();
+        let _ = dn
+            .forward_metal4(&x_ver.index((.., 1..2, ..)), &mut c_seq, false)
+            .unwrap();
+        assert_eq!(c_seq.step, 139);
+
+        let rb_st_diff = c_snap
+            .state
+            .as_ref()
+            .unwrap()
+            .subtract(c_seq.state.as_ref().unwrap())
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max(None)
+            .unwrap()
+            .item::<f32>();
+        let rb_conv_diff = c_snap
+            .conv_state
+            .as_ref()
+            .unwrap()
+            .as_dtype(Dtype::Float32)
+            .unwrap()
+            .subtract(&c_seq.conv_state.as_ref().unwrap().as_dtype(Dtype::Float32).unwrap())
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max(None)
+            .unwrap()
+            .item::<f32>();
+        eprintln!("[qwen4 deltanet rollback] state_diff={rb_st_diff:.6} conv_diff={rb_conv_diff:.6}");
+        assert!(rb_st_diff < 2e-3, "rollback state diff: {rb_st_diff}");
+        // BF16 GEMM (L=4) vs GEMV (L=1) can differ by 1 BF16 ULP (~0.0078 around 1.0)
+        assert!(rb_conv_diff < 1.5e-2, "rollback conv diff: {rb_conv_diff}");
     }
 }

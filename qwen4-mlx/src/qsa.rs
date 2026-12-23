@@ -258,14 +258,28 @@ impl QsaIndexer {
         rope_pos_delta: i32,
         capture_snapshot: bool,
     ) -> Result<Option<QsaSelection>, Exception> {
-        let shape = x.shape();
+        let qk = self.index_qk_proj.forward(x)?; // [B, S, (n_heads + 1) * head_dim]
+        self.forward_with_precomputed_qk(&qk, cache, rope_input, rope_pos_delta, capture_snapshot)
+    }
+
+    /// Run MQA Lightning Indexer from precomputed `qk` (`[B, S, (n_heads + 1) * head_dim]`)
+    /// sliced out of a super-fused QSA Q+K+V+index_qk projection.
+    #[allow(non_snake_case)]
+    pub fn forward_with_precomputed_qk(
+        &mut self,
+        qk: &Array,
+        cache: &mut QsaIndexerCache,
+        rope_input: QsaRopeInput<'_>,
+        rope_pos_delta: i32,
+        capture_snapshot: bool,
+    ) -> Result<Option<QsaSelection>, Exception> {
+        let shape = qk.shape();
         let B = shape[0];
         let S = shape[1];
         let r = self.compress_ratio;
         cache.speculative_snapshot = None;
 
-        // 1. Project fused indexer Q and K
-        let qk = self.index_qk_proj.forward(x)?; // [B, S, (n_heads + 1) * head_dim]
+        // 1. Split fused indexer Q and K
         let split = self.n_heads * self.head_dim;
         let q_raw = qk
             .index((.., .., ..split))
@@ -411,6 +425,8 @@ pub struct QsaAttention {
     pub k_proj: MaybeQuantized<nn::Linear>,
     #[param]
     pub v_proj: MaybeQuantized<nn::Linear>,
+    /// Optional load-time bit-exact super-fused `[q_proj | k_proj | v_proj | indexer.index_qk_proj]`.
+    pub qkv_idx_proj: Option<MaybeQuantized<nn::Linear>>,
     #[param]
     pub o_proj: MaybeQuantized<nn::Linear>,
     #[param]
@@ -459,6 +475,7 @@ impl QsaAttention {
             q_proj: MaybeQuantized::Original(q_proj),
             k_proj: MaybeQuantized::Original(k_proj),
             v_proj: MaybeQuantized::Original(v_proj),
+            qkv_idx_proj: None,
             o_proj: MaybeQuantized::Original(o_proj),
             q_norm,
             k_norm,
@@ -490,25 +507,44 @@ impl QsaAttention {
         let S = shape[1];
         let offset = cache.kv.offset();
 
-        // 1. Q (+ output gate), K, V projections
-        let q_and_gate = self
-            .q_proj
-            .forward(x)?
-            .reshape(&[B, S, self.n_heads, self.head_dim * 2])?;
+        // 1. Q (+ output gate), K, V (+ optional fused indexer QK) projections
+        let (q_and_gate, k_raw, v_raw, precomputed_idx_qk) =
+            if let Some(ref mut fused) = self.qkv_idx_proj {
+                let all = fused.forward(x)?;
+                let q_w = self.n_heads * self.head_dim * 2;
+                let kv_w = self.n_kv_heads * self.head_dim;
+                let q_slice = all
+                    .index((.., .., ..q_w))
+                    .reshape(&[B, S, self.n_heads, self.head_dim * 2])?;
+                let k_slice = all
+                    .index((.., .., q_w..(q_w + kv_w)))
+                    .reshape(&[B, S, self.n_kv_heads, self.head_dim])?;
+                let v_slice = all
+                    .index((.., .., (q_w + kv_w)..(q_w + kv_w * 2)))
+                    .reshape(&[B, S, self.n_kv_heads, self.head_dim])?;
+                let idx_slice = all.index((.., .., (q_w + kv_w * 2)..));
+                (q_slice, k_slice, v_slice, Some(idx_slice))
+            } else {
+                let q_s = self
+                    .q_proj
+                    .forward(x)?
+                    .reshape(&[B, S, self.n_heads, self.head_dim * 2])?;
+                let k_s = self
+                    .k_proj
+                    .forward(x)?
+                    .reshape(&[B, S, self.n_kv_heads, self.head_dim])?;
+                let v_s = self
+                    .v_proj
+                    .forward(x)?
+                    .reshape(&[B, S, self.n_kv_heads, self.head_dim])?;
+                (q_s, k_s, v_s, None)
+            };
+
         let q_raw = q_and_gate.index((.., .., .., ..self.head_dim));
         let gate = q_and_gate
             .index((.., .., .., self.head_dim..))
             .reshape(&[B, S, self.n_heads * self.head_dim])?;
-
-        let k_raw = self
-            .k_proj
-            .forward(x)?
-            .reshape(&[B, S, self.n_kv_heads, self.head_dim])?;
-        let v = self
-            .v_proj
-            .forward(x)?
-            .reshape(&[B, S, self.n_kv_heads, self.head_dim])?
-            .transpose_axes(&[0, 2, 1, 3])?; // [B, n_kv_heads, S, D]
+        let v = v_raw.transpose_axes(&[0, 2, 1, 3])?; // [B, n_kv_heads, S, D]
 
         // 2. Per-head Q/K RMSNorm and transpose to [B, H, S, D]
         let q = self.q_norm.forward(&q_raw)?.transpose_axes(&[0, 2, 1, 3])?;
@@ -533,13 +569,22 @@ impl QsaAttention {
         let kv_len = keys.shape()[2];
 
         // 5. Run MQA Lightning Indexer
-        let selection = self.indexer.forward_with_options(
-            x,
-            &mut cache.indexer,
-            rope_input,
-            rope_pos_delta,
-            capture_snapshot,
-        )?;
+        let selection = match precomputed_idx_qk {
+            Some(ref idx_qk) => self.indexer.forward_with_precomputed_qk(
+                idx_qk,
+                &mut cache.indexer,
+                rope_input,
+                rope_pos_delta,
+                capture_snapshot,
+            )?,
+            None => self.indexer.forward_with_options(
+                x,
+                &mut cache.indexer,
+                rope_input,
+                rope_pos_delta,
+                capture_snapshot,
+            )?,
+        };
 
         // 6. Execute sparse or dense causal attention
         let attn_out = match selection {

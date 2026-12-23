@@ -67,6 +67,32 @@ pub fn inject_residual(
     let L = shape[1];
     let D = shape[2];
     let hc = injection_weights.shape()[2];
+    let dtype = hyper_input.dtype();
+
+    if B * L > 0
+        && block_output.dtype() == dtype
+        && injection_weights.dtype() == dtype
+        && matches!(
+            dtype,
+            mlx_rs::Dtype::Bfloat16 | mlx_rs::Dtype::Float16 | mlx_rs::Dtype::Float32
+        )
+    {
+        let tg_x = D.min(256).max(1);
+        let grid_x = ((D + tg_x - 1) / tg_x) * tg_x;
+        let kernels = crate::fastk::Qwen4Kernels::get();
+        let outs = kernels.hc_inject_residual.apply(
+            &[hyper_input, block_output, injection_weights],
+            &crate::fastk::Launch {
+                outputs: &[(&[B, L, hc * D], dtype)],
+                grid: [grid_x, B * L, 1],
+                threadgroup: [tg_x, 1, 1],
+                ints: &[("HC", hc), ("D", D)],
+                dtypes: &[("T", dtype)],
+                bools: &[],
+            },
+        )?;
+        return Ok(outs.into_iter().next().unwrap());
+    }
 
     let out_4d = block_output.index((.., .., NewAxis, ..)); // [B, L, 1, D]
     let w_4d = injection_weights.index((.., .., .., NewAxis)); // [B, L, hc, 1]
@@ -185,46 +211,99 @@ impl GatedResidual {
         // 1. Per-stream grouped RMSNorm
         let normed = self.hc_norm.forward(hyper_input)?; // [B, L, hc * D]
         let dtype = normed.dtype();
-        let inv_hc = array!(1.0f32 / self.hc_count as f32).as_dtype(dtype)?;
+        let can_metal = B * L > 0
+            && matches!(
+                dtype,
+                mlx_rs::Dtype::Bfloat16 | mlx_rs::Dtype::Float16 | mlx_rs::Dtype::Float32
+            );
 
-        // 2. Low-rank bottleneck for dynamic stream mixing weights
+        // 2. Low-rank bottleneck for dynamic stream mixing weights (+ fused inject when combined)
         let down_out = self.input_mix_weight_down.forward(&normed)?;
-        let (mix_down, fused_inject_raw) =
+        let (mix_hidden, fused_inject_w) =
             if self.use_combine && self.block_inject_weight.is_none() {
-                // Fused layout: down_out has width hc_lowrank + hc_count
-                let mix = down_out.index((.., .., ..self.hc_lowrank));
-                let inj = down_out.index((.., .., self.hc_lowrank..));
-                (mix, Some(inj))
+                if can_metal && down_out.dtype() == dtype {
+                    let total_w = self.hc_lowrank + self.hc_count;
+                    let tg_x = total_w.min(256).max(1);
+                    let grid_x = ((total_w + tg_x - 1) / tg_x) * tg_x;
+                    let kernels = crate::fastk::Qwen4Kernels::get();
+                    let outs = kernels.hc_silu_inject.apply(
+                        &[&down_out],
+                        &crate::fastk::Launch {
+                            outputs: &[
+                                (&[B, L, self.hc_lowrank], dtype),
+                                (&[B, L, self.hc_count], dtype),
+                            ],
+                            grid: [grid_x, B * L, 1],
+                            threadgroup: [tg_x, 1, 1],
+                            ints: &[("LOWRANK", self.hc_lowrank), ("HC", self.hc_count)],
+                            dtypes: &[("T", dtype)],
+                            bools: &[],
+                        },
+                    )?;
+                    let mut it = outs.into_iter();
+                    (it.next().unwrap(), Some(it.next().unwrap()))
+                } else {
+                    let inv_hc = array!(1.0f32 / self.hc_count as f32).as_dtype(dtype)?;
+                    let mix = down_out.index((.., .., ..self.hc_lowrank));
+                    let inj_raw = down_out.index((.., .., self.hc_lowrank..));
+                    let two = array!(2.0f32).as_dtype(inj_raw.dtype())?;
+                    let inv_hc_inj =
+                        array!(1.0f32 / self.hc_count as f32).as_dtype(inj_raw.dtype())?;
+                    let inj = nn::sigmoid(inj_raw.multiply(&inv_hc_inj)?)?.multiply(&two)?;
+                    (nn::silu(mix.multiply(&inv_hc)?)?, Some(inj))
+                }
             } else {
-                (down_out, None)
+                let inv_hc = array!(1.0f32 / self.hc_count as f32).as_dtype(dtype)?;
+                (nn::silu(down_out.multiply(&inv_hc)?)?, None)
             };
 
-        let mix_hidden = nn::silu(mix_down.multiply(&inv_hc)?)?; // [B, L, hc_lowrank]
-        let mix_weights = nn::sigmoid(self.input_mix_weight_up.forward(&mix_hidden)?)?; // [B, L, hc * D]
+        let up_out = self.input_mix_weight_up.forward(&mix_hidden)?; // [B, L, hc * D]
 
-        // 3. Mean-pool weighted normalized streams across hc_count axis
-        let mix_4d = mix_weights.reshape(&[B, L, self.hc_count, self.hidden_size])?;
-        let normed_4d = normed.reshape(&[B, L, self.hc_count, self.hidden_size])?;
-        let mixed_input = mix_4d.multiply(&normed_4d)?.mean_axes(&[-2], false)?; // [B, L, D]
+        // 3. Fused sigmoid + weighted mean-pool across hc_count streams
+        let mixed_input = if can_metal && up_out.dtype() == dtype {
+            let tg_x = self.hidden_size.min(256).max(1);
+            let grid_x = ((self.hidden_size + tg_x - 1) / tg_x) * tg_x;
+            let kernels = crate::fastk::Qwen4Kernels::get();
+            let outs = kernels.hc_sigmoid_mean.apply(
+                &[&up_out, &normed],
+                &crate::fastk::Launch {
+                    outputs: &[(&[B, L, self.hidden_size], dtype)],
+                    grid: [grid_x, B * L, 1],
+                    threadgroup: [tg_x, 1, 1],
+                    ints: &[("HC", self.hc_count), ("D", self.hidden_size)],
+                    dtypes: &[("T", dtype)],
+                    bools: &[],
+                },
+            )?;
+            outs.into_iter().next().unwrap()
+        } else {
+            let mix_weights = nn::sigmoid(up_out)?;
+            let mix_4d = mix_weights.reshape(&[B, L, self.hc_count, self.hidden_size])?;
+            let normed_4d = normed.reshape(&[B, L, self.hc_count, self.hidden_size])?;
+            mix_4d.multiply(&normed_4d)?.mean_axes(&[-2], false)?
+        };
 
         if !self.use_combine {
             return Ok((mixed_input, None));
         }
 
         // 4. Per-stream injection weights: 2 * sigmoid(block_inject_weight(normed) / hc_count)
-        let inject_raw = match fused_inject_raw {
+        let injection_weights = match fused_inject_w {
             Some(inj) => inj,
-            None => self
-                .block_inject_weight
-                .as_mut()
-                .ok_or_else(|| {
-                    Exception::custom("Missing block_inject_weight in GatedResidual")
-                })?
-                .forward(&normed)?,
+            None => {
+                let inject_raw = self
+                    .block_inject_weight
+                    .as_mut()
+                    .ok_or_else(|| {
+                        Exception::custom("Missing block_inject_weight in GatedResidual")
+                    })?
+                    .forward(&normed)?;
+                let two = array!(2.0f32).as_dtype(inject_raw.dtype())?;
+                let inv_hc_inj =
+                    array!(1.0f32 / self.hc_count as f32).as_dtype(inject_raw.dtype())?;
+                nn::sigmoid(inject_raw.multiply(&inv_hc_inj)?)?.multiply(&two)?
+            }
         };
-        let two = array!(2.0f32).as_dtype(inject_raw.dtype())?;
-        let inv_hc_inj = array!(1.0f32 / self.hc_count as f32).as_dtype(inject_raw.dtype())?;
-        let injection_weights = nn::sigmoid(inject_raw.multiply(&inv_hc_inj)?)?.multiply(&two)?;
 
         Ok((mixed_input, Some(injection_weights)))
     }

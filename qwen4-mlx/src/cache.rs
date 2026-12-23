@@ -63,8 +63,12 @@ impl PleLayerCache {
 /// cleanly to any accepted draft count `accepted in 0..window` (retaining `accepted + 1` tokens).
 #[derive(Debug, Clone)]
 pub struct DeltaNetSpeculativeSnapshot {
-    /// Concatenated `[prev_conv_state, new_qkv_cf]` (`[B, conv_dim, state_len + window]`).
+    /// Concatenated `[prev_conv_state, new_qkv_cf]` (`[B, conv_dim, state_len + window]`),
+    /// populated by the fallback path (unused when `lazy_conv` is `Some`).
     pub conv_combined: Array,
+    /// Deferred conv rollback inputs `(prev_conv_state [B, C, state_len], qkv_src [B, L, stride], conv_dim)`
+    /// avoiding 30x upfront slice+transpose+concat on every verify round (and 0 ops when all drafts accept!).
+    pub lazy_conv: Option<(Array, Array, i32)>,
     pub conv_state_len: i32,
     /// Per-step recurrent state `[B, num_v_heads, K, V]` after each token `0..window`.
     pub step_states: Vec<Array>,
@@ -130,11 +134,24 @@ impl DeltaNetCache {
             )));
         }
         let retained = (accepted + 1) as i32;
-        self.state = Some(snap.step_states[accepted].clone());
-        self.conv_state = Some(
-            snap.conv_combined
-                .index((.., .., retained..(retained + snap.conv_state_len))),
-        );
+        let window = snap.step_states.len() as i32;
+        if retained < window {
+            self.state = Some(snap.step_states[accepted].clone());
+            if let Some((prev_conv, qkv_src, conv_dim)) = snap.lazy_conv {
+                let qkv_ret = qkv_src
+                    .index((.., ..retained, ..conv_dim))
+                    .transpose_axes(&[0, 2, 1])?;
+                let combined = concatenate_axis(&[&prev_conv, &qkv_ret], -1)?;
+                self.conv_state = Some(combined.index((.., .., retained..(retained + snap.conv_state_len))));
+            } else {
+                self.conv_state = Some(
+                    snap.conv_combined
+                        .index((.., .., retained..(retained + snap.conv_state_len))),
+                );
+            }
+        }
+        // When retained == window (all drafts accepted), `self.state` and `self.conv_state`
+        // already hold the exact post-window state (zero extra ops!).
         self.step = snap.prev_step + retained;
         Ok(())
     }
@@ -494,5 +511,54 @@ impl Qwen4Cache {
             layer.reset();
         }
         self.mrope_position_delta = 0;
+    }
+
+    /// Materialize all live cache state tensors and drop speculative rollback snapshots so this
+    /// cache can be safely stored in a multi-turn prefix cache without retaining lazy graphs.
+    pub fn materialize_for_snapshot(&mut self) -> Result<(), Exception> {
+        let mut to_eval: Vec<&Array> = Vec::new();
+        for layer in &mut self.layers {
+            match layer {
+                LayerCache::Linear(dn) => {
+                    dn.speculative_snapshot = None;
+                    if let Some(ref s) = dn.state {
+                        to_eval.push(s);
+                    }
+                    if let Some(ref c) = dn.conv_state {
+                        to_eval.push(c);
+                    }
+                    if let Some(ref mut ple) = dn.ple {
+                        if let Some(ref c) = ple.conv_state {
+                            to_eval.push(c);
+                        }
+                        if let Some(ref mut st) = ple.ple_state {
+                            st.speculative_snapshot = None;
+                            if let Some(ref c) = st.conv_state {
+                                to_eval.push(c);
+                            }
+                        }
+                    }
+                }
+                LayerCache::Full(qsa) => {
+                    qsa.indexer.speculative_snapshot = None;
+                    if let Some(ref k) = qsa.kv.keys {
+                        to_eval.push(k);
+                    }
+                    if let Some(ref v) = qsa.kv.values {
+                        to_eval.push(v);
+                    }
+                    if let Some(ref b) = qsa.indexer.block_keys_buf {
+                        to_eval.push(b);
+                    }
+                    if let Some(ref t) = qsa.indexer.tail {
+                        to_eval.push(t);
+                    }
+                }
+            }
+        }
+        if !to_eval.is_empty() {
+            mlx_rs::transforms::eval(to_eval)?;
+        }
+        Ok(())
     }
 }

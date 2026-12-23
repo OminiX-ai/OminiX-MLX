@@ -19,6 +19,7 @@
 pub mod cache;
 pub mod config;
 pub mod deltanet;
+pub mod fastk;
 pub mod hc;
 pub mod integration;
 pub mod model;
@@ -57,10 +58,10 @@ pub use qsa::{QsaAttention, QsaIndexer, QsaRopeInput, QsaSelection};
 pub use qwen4_ple_mtp::tokenizer::{IMAGE_PAD_ID, VIDEO_PAD_ID, VISION_END_ID, VISION_START_ID};
 pub use qwen4_ple_mtp::{
     parse_assistant_response_ids, parse_assistant_response_text, stop_token_ids, ChatMessage,
-    ChatOptions, ChatRole, ContentPart, MessageContent, MtpSpeculativeDecoder, MtpTargetModel,
-    ParsedAssistantResponse, ParsedToolCall, PleCache, PleConfig, PleLoadMode, Qwen4ChatEncoder,
-    Qwen4MtpModule, Qwen4PleLayer, Qwen4Tokenizer, Qwen4TokenizerProtocol, ReasoningEffort,
-    SpeculativeConfig, SpeculativeRoundResult, SpeculativeStats, StreamingDelta,
+    ChatOptions, ChatRole, ContentPart, MessageContent, MtpDecoderSnapshot, MtpSpeculativeDecoder,
+    MtpTargetModel, ParsedAssistantResponse, ParsedToolCall, PleCache, PleConfig, PleLoadMode,
+    Qwen4ChatEncoder, Qwen4MtpModule, Qwen4PleLayer, Qwen4Tokenizer, Qwen4TokenizerProtocol,
+    ReasoningEffort, SpeculativeConfig, SpeculativeRoundResult, SpeculativeStats, StreamingDelta,
     StreamingResponseParser, ToolArguments, ToolCall, ToolDefinition, ENDOFTEXT_ID, IM_END_ID,
     IM_START_ID, THINK_END_ID, THINK_START_ID,
 };

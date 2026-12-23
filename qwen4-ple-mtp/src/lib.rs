@@ -28,9 +28,10 @@ pub use chat::{
 pub use config::{MtpConfig, QuantConfig, QuantSpec, Qwen4Config, Qwen4TextConfig, RopeParameters};
 pub use error::{Error, Result};
 pub use mtp::{
-    MtpSpeculativeDecoder, MtpTargetModel, Qwen4GatedResidual, Qwen4MtpAttention, Qwen4MtpLayer,
-    Qwen4MtpModule, Qwen4QsaIndexer, Qwen4SparseMoeBlock, Qwen4SwitchLinear, SpeculativeConfig,
-    SpeculativeRoundResult, SpeculativeStats, TargetForwardOutput, TrimmableKvCache,
+    MtpDecoderSnapshot, MtpSpeculativeDecoder, MtpTargetModel, Qwen4GatedResidual,
+    Qwen4MtpAttention, Qwen4MtpLayer, Qwen4MtpModule, Qwen4QsaIndexer, Qwen4SparseMoeBlock,
+    Qwen4SwitchLinear, SpeculativeConfig, SpeculativeRoundResult, SpeculativeStats,
+    TargetForwardOutput, TrimmableKvCache,
 };
 pub use norm::Qwen4RmsNorm;
 pub use ple::{

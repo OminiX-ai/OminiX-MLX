@@ -9,7 +9,7 @@ use mlx_rs::{
     error::Exception,
     module::{Module, ModuleParameters as ModuleParametersTrait, Param},
     nn,
-    ops::{indexing::IndexOp, stack_axis},
+    ops::stack_axis,
     quantization::MaybeQuantized,
     Array,
 };
@@ -891,6 +891,159 @@ pub fn load_rms_norm(
     Ok(norm)
 }
 
+/// Tiny 4-byte placeholder linear used to free duplicate weights once a module's
+/// projections have been bit-exactly super-fused into a single combined matrix.
+fn dummy_empty_linear() -> MaybeQuantized<nn::Linear> {
+    let w = Array::zeros::<f32>(&[1, 1]).expect("dummy 1x1 array");
+    MaybeQuantized::Original(nn::Linear {
+        weight: Param::new(w),
+        bias: Param::new(None),
+    })
+}
+
+/// Tiny 4-byte placeholder `SwitchLinear` used once `gate_proj + up_proj` are super-fused.
+fn dummy_empty_switch_linear() -> SwitchLinear {
+    let w = Array::zeros::<f32>(&[1, 1, 1]).expect("dummy 1x1x1 array");
+    SwitchLinear::Dense {
+        weight_t: Param::new(w),
+    }
+}
+
+/// Bit-exact load-time super-fusion of identically parameterized bias-free linears along axis 0.
+///
+/// Works for both `Quantized` (matching `bits`, `group_size`, packed input width, and `scales`/`biases`
+/// dtype) and `Original` dense linears (matching dtype and input width). Evaluates the concatenated
+/// arrays immediately so caller can drop the originals and avoid peak RAM bloat.
+fn try_fuse_linears(
+    linears: &[&MaybeQuantized<nn::Linear>],
+) -> CoreResult<Option<MaybeQuantized<nn::Linear>>> {
+    if linears.len() < 2 {
+        return Ok(None);
+    }
+    match linears[0] {
+        MaybeQuantized::Quantized(first) => {
+            if first.inner.bias.as_ref().is_some() {
+                return Ok(None);
+            }
+            let bits = first.bits;
+            let group_size = first.group_size;
+            let in_packed = first.inner.weight.as_ref().shape()[1];
+            let s_dtype = first.scales.as_ref().dtype();
+            let mut ws = Vec::with_capacity(linears.len());
+            let mut ss = Vec::with_capacity(linears.len());
+            let mut bs = Vec::with_capacity(linears.len());
+            for lin in linears {
+                match lin {
+                    MaybeQuantized::Quantized(ql)
+                        if ql.bits == bits
+                            && ql.group_size == group_size
+                            && ql.inner.bias.as_ref().is_none()
+                            && ql.inner.weight.as_ref().shape()[1] == in_packed
+                            && ql.scales.as_ref().dtype() == s_dtype =>
+                    {
+                        ws.push(ql.inner.weight.as_ref());
+                        ss.push(ql.scales.as_ref());
+                        bs.push(ql.biases.as_ref());
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            let w = mlx_rs::ops::concatenate_axis(&ws, 0)?;
+            let s = mlx_rs::ops::concatenate_axis(&ss, 0)?;
+            let b = mlx_rs::ops::concatenate_axis(&bs, 0)?;
+            mlx_rs::transforms::eval([&w, &s, &b])?;
+            let mut ql = nn::QuantizedLinear {
+                group_size,
+                bits,
+                scales: Param::new(s),
+                biases: Param::new(b),
+                inner: nn::Linear {
+                    weight: Param::new(w),
+                    bias: Param::new(None),
+                },
+            };
+            ql.freeze_parameters(true);
+            Ok(Some(MaybeQuantized::Quantized(ql)))
+        }
+        MaybeQuantized::Original(first) => {
+            if first.bias.as_ref().is_some() {
+                return Ok(None);
+            }
+            let in_w = first.weight.as_ref().shape()[1];
+            let dt = first.weight.as_ref().dtype();
+            let mut ws = Vec::with_capacity(linears.len());
+            for lin in linears {
+                match lin {
+                    MaybeQuantized::Original(l)
+                        if l.bias.as_ref().is_none()
+                            && l.weight.as_ref().shape()[1] == in_w
+                            && l.weight.as_ref().dtype() == dt =>
+                    {
+                        ws.push(l.weight.as_ref());
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            let w = mlx_rs::ops::concatenate_axis(&ws, 0)?;
+            mlx_rs::transforms::eval([&w])?;
+            Ok(Some(MaybeQuantized::Original(nn::Linear {
+                weight: Param::new(w),
+                bias: Param::new(None),
+            })))
+        }
+    }
+}
+
+/// Bit-exact load-time super-fusion of `SwitchLinear` `gate_proj` and `up_proj` along output dim.
+fn try_fuse_switch_linears(
+    a: &SwitchLinear,
+    b: &SwitchLinear,
+) -> CoreResult<Option<SwitchLinear>> {
+    match (a, b) {
+        (
+            SwitchLinear::Quantized {
+                weight: wa,
+                scales: sa,
+                biases: ba,
+                group_size: gsa,
+                bits: bitsa,
+            },
+            SwitchLinear::Quantized {
+                weight: wb,
+                scales: sb,
+                biases: bb,
+                group_size: gsb,
+                bits: bitsb,
+            },
+        ) if gsa == gsb
+            && bitsa == bitsb
+            && wa.as_ref().shape()[0] == wb.as_ref().shape()[0]
+            && wa.as_ref().shape()[2] == wb.as_ref().shape()[2]
+            && sa.as_ref().dtype() == sb.as_ref().dtype() =>
+        {
+            let w = mlx_rs::ops::concatenate_axis(&[wa.as_ref(), wb.as_ref()], 1)?;
+            let s = mlx_rs::ops::concatenate_axis(&[sa.as_ref(), sb.as_ref()], 1)?;
+            let bi = mlx_rs::ops::concatenate_axis(&[ba.as_ref(), bb.as_ref()], 1)?;
+            mlx_rs::transforms::eval([&w, &s, &bi])?;
+            Ok(Some(SwitchLinear::from_quantized(w, s, bi, *gsa, *bitsa)))
+        }
+        (
+            SwitchLinear::Dense { weight_t: wta },
+            SwitchLinear::Dense { weight_t: wtb },
+        ) if wta.as_ref().shape()[0] == wtb.as_ref().shape()[0]
+            && wta.as_ref().shape()[1] == wtb.as_ref().shape()[1]
+            && wta.as_ref().dtype() == wtb.as_ref().dtype() =>
+        {
+            let wt = mlx_rs::ops::concatenate_axis(&[wta.as_ref(), wtb.as_ref()], 2)?;
+            mlx_rs::transforms::eval([&wt])?;
+            Ok(Some(SwitchLinear::Dense {
+                weight_t: Param::new(wt),
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Load a [`GatedResidual`] hyper-connection module (`attn_hyper_connection`,
 /// `mlp_hyper_connection`, or `hyper_connection_mixer`).
 pub fn load_gated_residual(
@@ -909,7 +1062,7 @@ pub fn load_gated_residual(
         tc.rms_norm_eps,
         fold_one,
     )?;
-    let input_mix_weight_down = load_linear(
+    let mut input_mix_weight_down = load_linear(
         weights,
         &format!("{prefix}.input_mix_weight_down"),
         hc_dim,
@@ -921,7 +1074,7 @@ pub fn load_gated_residual(
         tc.hc_lowrank,
         quant_config,
     )?;
-    let block_inject_weight = if use_combine {
+    let mut block_inject_weight = if use_combine {
         let inject_prefix = format!("{prefix}.block_inject_weight");
         if weights.contains_key(&format!("{inject_prefix}.weight")) {
             Some(load_linear(weights, &inject_prefix, hc_dim, quant_config)?)
@@ -932,6 +1085,17 @@ pub fn load_gated_residual(
     } else {
         None
     };
+
+    // Bit-exact super-fusion: fuse input_mix_weight_down [256, 8192] + block_inject_weight [4, 8192]
+    // into a single [260, 8192] Q8 matmul (eliminates 80 QMM launches/tok and halves 8192-wide input reads!).
+    if use_combine {
+        if let Some(ref inj) = block_inject_weight {
+            if let Some(fused) = try_fuse_linears(&[&input_mix_weight_down, inj])? {
+                input_mix_weight_down = fused;
+                block_inject_weight = None;
+            }
+        }
+    }
 
     Ok(GatedResidual {
         hc_count: tc.hc_count,
@@ -972,34 +1136,53 @@ pub fn load_deltanet(
         act,
     );
 
+    let a_log = get_weight(weights, &format!("{p}.A_log"))?.as_dtype(mlx_rs::Dtype::Float32)?;
+    let dt_bias = get_weight(weights, &format!("{p}.dt_bias"))?.as_dtype(mlx_rs::Dtype::Float32)?;
+    mlx_rs::transforms::eval([&a_log, &dt_bias])?;
+
+    let mut in_proj_qkv = load_linear(
+        weights,
+        &format!("{p}.in_proj_qkv"),
+        tc.hidden_size,
+        quant_config,
+    )?;
+    let mut in_proj_z = load_linear(
+        weights,
+        &format!("{p}.in_proj_z"),
+        tc.hidden_size,
+        quant_config,
+    )?;
+    let mut in_proj_a = load_linear(
+        weights,
+        &format!("{p}.in_proj_a"),
+        tc.hidden_size,
+        quant_config,
+    )?;
+    let mut in_proj_b = load_linear(
+        weights,
+        &format!("{p}.in_proj_b"),
+        tc.hidden_size,
+        quant_config,
+    )?;
+
+    // Bit-exact super-fusion: fuse [qkv(8192) | z(4096) | a(32) | b(32)] -> 1 [12352, 2048] Q8 matmul!
+    let in_proj_fused = try_fuse_linears(&[&in_proj_qkv, &in_proj_z, &in_proj_a, &in_proj_b])?;
+    if in_proj_fused.is_some() {
+        in_proj_qkv = dummy_empty_linear();
+        in_proj_z = dummy_empty_linear();
+        in_proj_a = dummy_empty_linear();
+        in_proj_b = dummy_empty_linear();
+    }
+
     Ok(GatedDeltaNet {
-        in_proj_qkv: load_linear(
-            weights,
-            &format!("{p}.in_proj_qkv"),
-            tc.hidden_size,
-            quant_config,
-        )?,
-        in_proj_z: load_linear(
-            weights,
-            &format!("{p}.in_proj_z"),
-            tc.hidden_size,
-            quant_config,
-        )?,
-        in_proj_a: load_linear(
-            weights,
-            &format!("{p}.in_proj_a"),
-            tc.hidden_size,
-            quant_config,
-        )?,
-        in_proj_b: load_linear(
-            weights,
-            &format!("{p}.in_proj_b"),
-            tc.hidden_size,
-            quant_config,
-        )?,
+        in_proj_qkv,
+        in_proj_z,
+        in_proj_a,
+        in_proj_b,
+        in_proj_fused,
         conv1d_weight: Param::new(conv1d_weight),
-        a_log: Param::new(get_weight(weights, &format!("{p}.A_log"))?),
-        dt_bias: Param::new(get_weight(weights, &format!("{p}.dt_bias"))?),
+        a_log: Param::new(a_log),
+        dt_bias: Param::new(dt_bias),
         norm,
         out_proj: load_linear(weights, &format!("{p}.out_proj"), value_dim, quant_config)?,
         num_k_heads,
@@ -1025,6 +1208,25 @@ pub fn load_qsa_attention(
     let ip = format!("{p}.indexer");
     let rotary_dim = tc.rotary_dim();
 
+    let mut q_proj = load_linear(weights, &format!("{p}.q_proj"), tc.hidden_size, quant_config)?;
+    let mut k_proj = load_linear(weights, &format!("{p}.k_proj"), tc.hidden_size, quant_config)?;
+    let mut v_proj = load_linear(weights, &format!("{p}.v_proj"), tc.hidden_size, quant_config)?;
+    let mut index_qk_proj = load_linear(
+        weights,
+        &format!("{ip}.index_qk_proj"),
+        tc.hidden_size,
+        quant_config,
+    )?;
+
+    // Bit-exact super-fusion: fuse [q(8192) | k(512) | v(512) | index_qk(640)] -> 1 [9856, 2048] Q8 matmul!
+    let qkv_idx_proj = try_fuse_linears(&[&q_proj, &k_proj, &v_proj, &index_qk_proj])?;
+    if qkv_idx_proj.is_some() {
+        q_proj = dummy_empty_linear();
+        k_proj = dummy_empty_linear();
+        v_proj = dummy_empty_linear();
+        index_qk_proj = dummy_empty_linear();
+    }
+
     let indexer = QsaIndexer {
         n_heads: tc.indexer_n_heads,
         kv_heads: tc.indexer_kv_heads,
@@ -1032,12 +1234,7 @@ pub fn load_qsa_attention(
         token_budget: tc.indexer_budget,
         compress_ratio: tc.indexer_compress_ratio,
         block_topk: tc.indexer_budget / tc.indexer_compress_ratio,
-        index_qk_proj: load_linear(
-            weights,
-            &format!("{ip}.index_qk_proj"),
-            tc.hidden_size,
-            quant_config,
-        )?,
+        index_qk_proj,
         q_layernorm: load_rms_norm(
             weights,
             &format!("{ip}.q_layernorm.weight"),
@@ -1066,9 +1263,10 @@ pub fn load_qsa_attention(
         head_dim: tc.head_dim,
         scale: (tc.head_dim as f32).sqrt().recip(),
         sparse_prefill_min_context: 32_768,
-        q_proj: load_linear(weights, &format!("{p}.q_proj"), tc.hidden_size, quant_config)?,
-        k_proj: load_linear(weights, &format!("{p}.k_proj"), tc.hidden_size, quant_config)?,
-        v_proj: load_linear(weights, &format!("{p}.v_proj"), tc.hidden_size, quant_config)?,
+        q_proj,
+        k_proj,
+        v_proj,
+        qkv_idx_proj,
         o_proj: load_linear(
             weights,
             &format!("{p}.o_proj"),
@@ -1128,19 +1326,27 @@ pub fn load_sparse_moe(
     let gate = load_linear(weights, &format!("{p}.gate"), tc.hidden_size, quant_config)?;
 
     let switch_mlp = if weights.contains_key(&format!("{p}.switch_mlp.gate_proj.weight")) {
+        let mut gate_proj = load_switch_linear(
+            weights,
+            &format!("{p}.switch_mlp.gate_proj"),
+            tc.hidden_size,
+            quant_config,
+        )?;
+        let mut up_proj = load_switch_linear(
+            weights,
+            &format!("{p}.switch_mlp.up_proj"),
+            tc.hidden_size,
+            quant_config,
+        )?;
+        let gate_up_proj = try_fuse_switch_linears(&gate_proj, &up_proj)?;
+        if gate_up_proj.is_some() {
+            gate_proj = dummy_empty_switch_linear();
+            up_proj = dummy_empty_switch_linear();
+        }
         SwitchGlu {
-            gate_proj: load_switch_linear(
-                weights,
-                &format!("{p}.switch_mlp.gate_proj"),
-                tc.hidden_size,
-                quant_config,
-            )?,
-            up_proj: load_switch_linear(
-                weights,
-                &format!("{p}.switch_mlp.up_proj"),
-                tc.hidden_size,
-                quant_config,
-            )?,
+            gate_proj,
+            up_proj,
+            gate_up_proj,
             down_proj: load_switch_linear(
                 weights,
                 &format!("{p}.switch_mlp.down_proj"),
@@ -1149,14 +1355,12 @@ pub fn load_sparse_moe(
             )?,
         }
     } else if let Some(gate_up) = weights.get(&format!("{p}.experts.gate_up_proj")) {
-        // HuggingFace Qwen4MoeTextExperts: [E, 2 * inter, hidden] -> split into gate and up
-        let mid = gate_up.shape()[1] / 2;
-        let gate_w = gate_up.index((.., ..mid, ..));
-        let up_w = gate_up.index((.., mid.., ..));
+        // HuggingFace Qwen4MoeTextExperts: [E, 2 * inter, hidden] -> keep super-fused directly!
         let down_w = get_weight(weights, &format!("{p}.experts.down_proj"))?;
         SwitchGlu {
-            gate_proj: SwitchLinear::from_dense_weight(gate_w)?,
-            up_proj: SwitchLinear::from_dense_weight(up_w)?,
+            gate_proj: dummy_empty_switch_linear(),
+            up_proj: dummy_empty_switch_linear(),
+            gate_up_proj: Some(SwitchLinear::from_dense_weight(gate_up.clone())?),
             down_proj: SwitchLinear::from_dense_weight(down_w)?,
         }
     } else {
@@ -1178,27 +1382,44 @@ pub fn load_sparse_moe(
                 &format!("{p}.experts.{e}.down_proj.weight"),
             )?);
         }
+        let gp = SwitchLinear::from_dense_weight(stack_axis(&gates, 0)?)?;
+        let up = SwitchLinear::from_dense_weight(stack_axis(&ups, 0)?)?;
+        let gate_up_proj = try_fuse_switch_linears(&gp, &up)?;
+        let (gate_proj, up_proj) = if gate_up_proj.is_some() {
+            (dummy_empty_switch_linear(), dummy_empty_switch_linear())
+        } else {
+            (gp, up)
+        };
         SwitchGlu {
-            gate_proj: SwitchLinear::from_dense_weight(stack_axis(&gates, 0)?)?,
-            up_proj: SwitchLinear::from_dense_weight(stack_axis(&ups, 0)?)?,
+            gate_proj,
+            up_proj,
+            gate_up_proj,
             down_proj: SwitchLinear::from_dense_weight(stack_axis(&downs, 0)?)?,
         }
     };
 
     let sp = format!("{p}.shared_expert");
+    let mut shared_gate_proj = load_linear(
+        weights,
+        &format!("{sp}.gate_proj"),
+        tc.hidden_size,
+        quant_config,
+    )?;
+    let mut shared_up_proj = load_linear(
+        weights,
+        &format!("{sp}.up_proj"),
+        tc.hidden_size,
+        quant_config,
+    )?;
+    let shared_gate_up_proj = try_fuse_linears(&[&shared_gate_proj, &shared_up_proj])?;
+    if shared_gate_up_proj.is_some() {
+        shared_gate_proj = dummy_empty_linear();
+        shared_up_proj = dummy_empty_linear();
+    }
     let shared_expert = SharedMlp {
-        gate_proj: load_linear(
-            weights,
-            &format!("{sp}.gate_proj"),
-            tc.hidden_size,
-            quant_config,
-        )?,
-        up_proj: load_linear(
-            weights,
-            &format!("{sp}.up_proj"),
-            tc.hidden_size,
-            quant_config,
-        )?,
+        gate_proj: shared_gate_proj,
+        up_proj: shared_up_proj,
+        gate_up_proj: shared_gate_up_proj,
         down_proj: load_linear(
             weights,
             &format!("{sp}.down_proj"),
@@ -1346,6 +1567,85 @@ pub fn load_model_from_weights(
     })
 }
 
+/// Memory-efficient version of [`load_model_from_weights`] that removes each layer's core
+/// unfused weight tensors from `weights` immediately after constructing and super-fusing that
+/// layer (preventing transient 2x peak RAM spikes during super-fusion on constrained nodes).
+pub fn load_model_from_weights_mut(
+    config: Qwen4MoeConfig,
+    weights: &mut HashMap<String, Array>,
+) -> CoreResult<Qwen4Model> {
+    config.text_config.validate()?;
+    let tc = &config.text_config;
+    let qc = config.quantization.as_ref();
+    let (model_prefix, lm_head_prefix) = detect_weight_prefixes(weights);
+    let fold_one = should_fold_one_rms_norm(weights);
+    let layer_types = tc.effective_layer_types();
+
+    let mut layers = Vec::with_capacity(tc.num_hidden_layers as usize);
+    for (i, &lt) in layer_types.iter().enumerate() {
+        let layer_prefix = format!("{model_prefix}.layers.{i}");
+        layers.push(load_decoder_layer(
+            weights,
+            &layer_prefix,
+            i,
+            lt,
+            tc,
+            fold_one,
+            qc,
+        )?);
+        let dot_prefix = format!("{layer_prefix}.");
+        // Drop consumed core weights for this layer immediately (keep any `.ple.` keys for PLE wiring)
+        weights.retain(|k, _| !k.starts_with(&dot_prefix) || k.contains(".ple."));
+        if (i + 1) % 4 == 0 {
+            mlx_rs_core::memory::clear_cache();
+        }
+    }
+
+    let embed_tokens = load_embedding(
+        weights,
+        &format!("{model_prefix}.embed_tokens"),
+        tc.hidden_size,
+        qc,
+    )?;
+    let hyper_connection_mixer = load_gated_residual(
+        weights,
+        &format!("{model_prefix}.hyper_connection_mixer"),
+        tc,
+        false,
+        fold_one,
+        qc,
+    )?;
+    let lm_head = if !config.tie_word_embeddings {
+        Some(load_linear(weights, lm_head_prefix, tc.hidden_size, qc)?)
+    } else {
+        None
+    };
+
+    let hc_count = tc.hc_count;
+    let mtp_hidden_layer_idx = tc
+        .mtp
+        .as_ref()
+        .and_then(|m| m.mtp_use_hidden_state_from_layer)
+        .map(|idx| idx as usize);
+
+    Ok(Qwen4Model {
+        config,
+        text_model: Qwen4TextModel {
+            embed_tokens,
+            layers,
+            hyper_connection_mixer,
+            hc_count,
+            mtp_hidden_layer_idx,
+        },
+        lm_head,
+        ple_hook: None,
+        mtp_hook: None,
+        mtp_module: None,
+        vision_tower: None,
+        preprocessor_config: None,
+    })
+}
+
 /// Load a [`Qwen4Model`] from a HuggingFace / MLX checkpoint directory with default options:
 /// - Core mixed-precision affine 4/6/8-bit + BF16 text backbone
 /// - Automatic **SSD-offloaded PLE** whenever `ple_layer_ids` is configured (keeps ~11.9 GiB
@@ -1365,7 +1665,10 @@ pub fn load_model(model_dir: impl AsRef<Path>) -> CoreResult<Qwen4Model> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mlx_rs::{array, ops::{concatenate_axis, quantize}};
+    use mlx_rs::{
+        array,
+        ops::{concatenate_axis, indexing::IndexOp, quantize},
+    };
 
     fn tiny_4layer_config() -> Qwen4MoeConfig {
         let json = r#"{

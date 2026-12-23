@@ -134,6 +134,36 @@ impl Qwen4RmsNorm {
                     )));
                 }
                 let num_groups = last_dim / g;
+
+                // Fast Metal 4 fused grouped RMSNorm path for 3D [B, L, HC * D] with standard eps=1e-6
+                if orig_shape.len() == 3
+                    && (self.eps - 1e-6).abs() < 1e-9
+                    && matches!(
+                        input_dtype,
+                        Dtype::Bfloat16 | Dtype::Float16 | Dtype::Float32
+                    )
+                {
+                    let b = orig_shape[0];
+                    let l = orig_shape[1];
+                    let bl = b * l;
+                    if bl > 0 {
+                        let w = self.weight.as_ref();
+                        let kernels = crate::fastk::Qwen4Kernels::get();
+                        let outs = kernels.hc_grouped_rms_norm.apply(
+                            &[x, w],
+                            &crate::fastk::Launch {
+                                outputs: &[(&[b, l, last_dim], input_dtype)],
+                                grid: [256 * num_groups, bl, 1],
+                                threadgroup: [256, 1, 1],
+                                ints: &[("HC", num_groups), ("D", g)],
+                                dtypes: &[("T", input_dtype), ("W_T", w.dtype())],
+                                bools: &[],
+                            },
+                        )?;
+                        return Ok(outs.into_iter().next().unwrap());
+                    }
+                }
+
                 let mut grouped_shape = Vec::with_capacity(orig_shape.len() + 1);
                 grouped_shape.extend_from_slice(&orig_shape[..orig_shape.len() - 1]);
                 grouped_shape.push(num_groups);
@@ -183,6 +213,24 @@ impl RmsNormGated {
 
     pub fn forward(&self, x: &Array, gate: &Array) -> Result<Array, Exception> {
         let input_dtype = x.dtype();
+        let x_shape = x.shape();
+        if x_shape.len() == 4
+            && gate.shape() == x_shape
+            && (self.eps - 1e-6).abs() < 1e-9
+            && matches!(
+                input_dtype,
+                Dtype::Bfloat16 | Dtype::Float16 | Dtype::Float32
+            )
+            && gate.dtype() == input_dtype
+        {
+            let b = x_shape[0];
+            let l = x_shape[1];
+            let h_v = x_shape[2];
+            let d = x_shape[3];
+            let flat = self.forward_from_packed_flat(x, gate, h_v * d, 0)?;
+            return flat.reshape(&[b, l, h_v, d]);
+        }
+
         let normed = if self.weight.as_ref().dtype() == input_dtype {
             fast::rms_norm(x, self.weight.as_ref(), self.eps)?
         } else {
@@ -198,6 +246,47 @@ impl RmsNormGated {
             .as_dtype(Dtype::Float32)?
             .multiply(&act_gate)?
             .as_dtype(input_dtype)
+    }
+
+    /// Zero-copy Metal 4 fused gated RMSNorm reading `z` directly from a packed projection
+    /// tensor `z_src` (`[B, L, z_stride]` at offset `z_off`) and returning flat `[B, L, H_V * D]`.
+    pub fn forward_from_packed_flat(
+        &self,
+        x: &Array,
+        z_src: &Array,
+        z_stride: i32,
+        z_off: i32,
+    ) -> Result<Array, Exception> {
+        let input_dtype = x.dtype();
+        let x_shape = x.shape();
+        let b = x_shape[0];
+        let l = x_shape[1];
+        let h_v = x_shape[2];
+        let d = x_shape[3];
+        let use_silu = match self.activation {
+            OutputGateAct::Sigmoid => 0,
+            OutputGateAct::Silu => 1,
+        };
+        let w = self.weight.as_ref();
+        let kernels = crate::fastk::Qwen4Kernels::get();
+        let outs = kernels.gated_rms_norm.apply(
+            &[x, z_src, w],
+            &crate::fastk::Launch {
+                outputs: &[(&[b, l, h_v * d], input_dtype)],
+                grid: [32 * h_v, b * l, 1],
+                threadgroup: [32, 1, 1],
+                ints: &[
+                    ("H_V", h_v),
+                    ("D", d),
+                    ("Z_STRIDE", z_stride),
+                    ("Z_OFF", z_off),
+                    ("USE_SILU", use_silu),
+                ],
+                dtypes: &[("T", input_dtype), ("W_T", w.dtype())],
+                bools: &[],
+            },
+        )?;
+        Ok(outs.into_iter().next().unwrap())
     }
 }
 
