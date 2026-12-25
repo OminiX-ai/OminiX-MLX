@@ -33,6 +33,11 @@ pub const N_HEADS: i32 = 32;
 pub const HD: i32 = 128;
 pub const INTER: i32 = 12288;
 pub const IN_CH: i32 = 64;
+
+fn qimg21_sage_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QIMG21_SAGE").map(|v| v == "1").unwrap_or(false))
+}
 pub const EPS: f32 = 1e-6;
 
 struct DitLayer {
@@ -665,13 +670,17 @@ impl QwenImage21DiT {
                 let k_all = concatenate_axis(&[&prep.k_cache[il], &k_img], 2)?;
                 let v_all = concatenate_axis(&[&prep.v_cache[il], &v_img], 2)?;
 
-                let attn = mlx_rs::fast::scaled_dot_product_attention(
-                    q_img,
-                    k_all,
-                    v_all,
-                    attn_scale,
-                    None::<ScaledDotProductAttentionMask>,
-                )?;
+                let attn = if qimg21_sage_enabled() {
+                    ominix_ops::nax_sage::sage2_attention(&q_img, &k_all, &v_all, attn_scale, None)?
+                } else {
+                    mlx_rs::fast::scaled_dot_product_attention(
+                        q_img,
+                        k_all,
+                        v_all,
+                        attn_scale,
+                        None::<ScaledDotProductAttentionMask>,
+                    )?
+                };
 
                 let tx2 =
                     fused_ulysses_pack_out_i8(&attn, world, prep.sl_img, prep.s_img, h_per_rank)?;
@@ -692,13 +701,17 @@ impl QwenImage21DiT {
                 let k_all = concatenate_axis(&[&prep.k_cache[il], &k_r], 2)?;
                 let v_all = concatenate_axis(&[&prep.v_cache[il], &v_r], 2)?;
 
-                let attn = mlx_rs::fast::scaled_dot_product_attention(
-                    q_r,
-                    k_all,
-                    v_all,
-                    attn_scale,
-                    None::<ScaledDotProductAttentionMask>,
-                )?
+                let attn = if qimg21_sage_enabled() {
+                    ominix_ops::nax_sage::sage2_attention(&q_r, &k_all, &v_all, attn_scale, None)?
+                } else {
+                    mlx_rs::fast::scaled_dot_product_attention(
+                        q_r,
+                        k_all,
+                        v_all,
+                        attn_scale,
+                        None::<ScaledDotProductAttentionMask>,
+                    )?
+                }
                 .transpose_axes(&[0, 2, 1, 3])?
                 .reshape(&[prep.s_img, D])?;
                 let attn_pad = if pad_img > 0 {

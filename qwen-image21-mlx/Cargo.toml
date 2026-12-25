@@ -9,7 +9,7 @@ rust-version.workspace = true
 description = "4-Mac Apple Silicon Qwen-Image-2.1 (Metal 4 NAX W8A8 + Prefix KV Cache + Ulysses SP INT8 A2A + Parallel Spatial-Strip VAE)"
 
 [dependencies]
-jaccl-a2a = { path = "../jaccl-a2a" }
+ominix-ops = { path = "../ominix-ops" }
 mlx-rs = { path = "../mlx-rs", features = ["metal", "accelerate", "safetensors"] }
 mlx-sys = { path = "../mlx-rs/mlx-sys" }
 mlx-rs-core = { path = "../mlx-rs-core" }
