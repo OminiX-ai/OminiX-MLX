@@ -8,7 +8,7 @@ IBV_FILE="/Users/Shared/dsv41-bench/ibv_devices_double.json"
 COORD_IP="10.145.201.210"
 COORD_PORT="${QIMG21_COORD_PORT:-61720}"
 HTTP_HOST="${QIMG21_HOST:-127.0.0.1}"
-HTTP_PORT="${QIMG21_PORT:-8023}"
+HTTP_PORT="${QIMG21_PORT:-8025}"
 VAE_HALO="${QIMG21_VAE_HALO:-4}"
 MODEL_DIR="${QIMG21_MODEL_DIR:-/Users/Shared/models/Qwen-Image-2.1-Turbo}"
 
@@ -52,12 +52,9 @@ if [[ $SYNC -eq 1 ]]; then
 fi
 
 HOSTS=(ms001 ms002 ms003 ms004)
-for r in 1 2 3; do
-  h="${HOSTS[$r]}"
-  ssh -o BatchMode=yes -o ConnectTimeout=8 "$h" \
-    "nohup env DYLD_LIBRARY_PATH=$REMOTE_DIR MLX_RANK=$r MLX_IBV_DEVICES=$IBV_FILE MLX_JACCL_COORDINATOR=$COORD_IP:$COORD_PORT MLX_METAL_FAST_SYNCH=1 $REMOTE_DIR/qwen-image21-daemon --model-dir $MODEL_DIR --vae-halo $VAE_HALO > $LOG_DIR/daemon_r${r}.log 2>&1 < /dev/null &"
-done
-
+# Launch Rank 0 FIRST so the TCP coordinator socket is listening before workers connect.
+# Keep ssh sessions alive (matching dsv41-serve) so macOS sshd Local Network Privacy
+# context is preserved on all worker Macs!
 nohup env DYLD_LIBRARY_PATH="$REMOTE_DIR" \
   MLX_RANK=0 \
   MLX_IBV_DEVICES="$IBV_FILE" \
@@ -69,6 +66,15 @@ nohup env DYLD_LIBRARY_PATH="$REMOTE_DIR" \
   --port "$HTTP_PORT" \
   --vae-halo "$VAE_HALO" \
   > "$LOG_DIR/daemon_r0.log" 2>&1 < /dev/null &
+RANK0_PID=$!
+sleep 0.5
 
-echo "Launched 4-Mac qwen-image21-daemon (rank0 PID=$!) on http://$HTTP_HOST:$HTTP_PORT"
+for r in 1 2 3; do
+  h="${HOSTS[$r]}"
+  nohup ssh -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$h" \
+    "env DYLD_LIBRARY_PATH=$REMOTE_DIR MLX_RANK=$r MLX_IBV_DEVICES=$IBV_FILE MLX_JACCL_COORDINATOR=$COORD_IP:$COORD_PORT MLX_METAL_FAST_SYNCH=1 $REMOTE_DIR/qwen-image21-daemon --model-dir $MODEL_DIR --vae-halo $VAE_HALO" \
+    > "$LOG_DIR/daemon_r${r}.log" 2>&1 < /dev/null &
+done
+
+echo "Launched 4-Mac qwen-image21-daemon (rank0 PID=$RANK0_PID) on http://$HTTP_HOST:$HTTP_PORT"
 echo "Logs: $LOG_DIR/daemon_r{0..3}.log"
