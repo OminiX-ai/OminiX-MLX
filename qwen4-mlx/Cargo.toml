@@ -6,6 +6,7 @@ description = "Qwen4-35B-A3B (qwen4_moe) hybrid Gated DeltaNet + QSA + 4-branch 
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+ominix-ops = { path = "../ominix-ops" }
 mlx-rs = { path = "../mlx-rs", features = ["metal", "accelerate"] }
 mlx-sys = { path = "../mlx-rs/mlx-sys" }
 mlx-rs-core = { path = "../mlx-rs-core" }

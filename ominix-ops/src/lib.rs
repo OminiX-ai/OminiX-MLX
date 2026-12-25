@@ -21,6 +21,7 @@ pub mod metal_headers;
 pub mod metal_kernels;
 pub mod nax_sage;
 pub mod nax_w8a8;
+pub mod oasp_ws;
 pub mod sol_attn;
 
 pub use fastk::{Launch, MetalKernel};
