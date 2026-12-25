@@ -10,6 +10,7 @@ default = []
 convert = ["candle-core", "safetensors"]
 
 [dependencies]
+ominix-ops = { path = "../ominix-ops", default-features = false }
 mlx-rs = { path = "../mlx-rs", features = ["metal", "accelerate"] }
 mlx-sys = { path = "../mlx-rs/mlx-sys" }
 thiserror = "2"

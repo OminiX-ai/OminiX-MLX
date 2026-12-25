@@ -14,7 +14,7 @@ use mlx_rs::{error::Exception, Array, Dtype};
 
 use crate::fastk::{Launch, MetalKernel};
 
-const HEADER: &str = include_str!("kernels/mpp_tensor_ops.metal");
+const HEADER: &str = ominix_ops::metal_headers::MPP_TENSOR_OPS;
 const SOURCE: &str = include_str!("kernels/dec_attn_rows.metal");
 const MERGE_SOURCE: &str = include_str!("kernels/attn_merge_rows.metal");
 const MERGE_HEADER: &str = include_str!("kernels/unrope_header.metal");

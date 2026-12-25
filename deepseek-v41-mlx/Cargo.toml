@@ -6,6 +6,7 @@ description = "DeepSeek-V4.1-Flash building blocks on MLX: MoE layer on the rele
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+ominix-ops = { path = "../ominix-ops", default-features = false }
 mlx-rs = { path = "../mlx-rs", features = ["metal", "accelerate"] }
 mlx-sys = { path = "../mlx-rs/mlx-sys" }
 lmkdn = { path = "../../LMKDN" }

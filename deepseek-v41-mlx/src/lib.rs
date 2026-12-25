@@ -13,7 +13,7 @@ pub mod dist;
 pub mod ends;
 pub mod engram;
 pub mod engram_store;
-pub mod fastk;
+pub use ominix_ops::fastk;
 pub mod ffi;
 pub mod gather_nax;
 pub mod gather_tops;
