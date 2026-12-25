@@ -6,6 +6,7 @@ description = "Cluster-distributed MiniMax-H3 (Hailuo 3.0) 33B joint video+audio
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+jaccl-a2a = { path = "../jaccl-a2a" }
 mlx-rs = { path = "../mlx-rs", features = ["metal", "accelerate"] }
 mlx-sys = { path = "../mlx-rs/mlx-sys" }
 serde = { version = "1", features = ["derive"] }

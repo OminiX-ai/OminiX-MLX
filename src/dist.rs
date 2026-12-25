@@ -1,9 +1,11 @@
 //! Thunderbolt 5 RDMA distributed collectives over MLX JACCL.
 //!
 //! Exposes full-mesh dual-wire `all_sum`, `all_gather`, `sum_scatter`, `send`, `recv`,
-//! `recv_like`, barrier, and Ulysses XOR-round `all_to_all`.
+//! `recv_like`, barrier, and native C++ concurrent dual-wire `all_to_all` + `broadcast`
+//! (with automatic fallback to XOR-round `send`/`recv` when `H3_FAST_A2A=0`).
 
-use std::ffi::CString;
+use std::ffi::{c_void, CString};
+use std::sync::Mutex;
 
 use mlx_rs::{
     error::Exception,
@@ -11,8 +13,46 @@ use mlx_rs::{
     Array, Dtype, Stream,
 };
 
+fn array_raw_ptr_and_elem_size(arr: &Array) -> Result<(*const u8, usize), Exception> {
+    let ptr = arr.as_ptr();
+    unsafe {
+        match arr.dtype() {
+            Dtype::Bool => Ok((mlx_sys::mlx_array_data_bool(ptr) as *const u8, 1)),
+            Dtype::Uint8 => Ok((mlx_sys::mlx_array_data_uint8(ptr), 1)),
+            Dtype::Int8 => Ok((mlx_sys::mlx_array_data_int8(ptr) as *const u8, 1)),
+            Dtype::Uint16 => Ok((mlx_sys::mlx_array_data_uint16(ptr) as *const u8, 2)),
+            Dtype::Int16 => Ok((mlx_sys::mlx_array_data_int16(ptr) as *const u8, 2)),
+            Dtype::Float16 => Ok((mlx_sys::mlx_array_data_float16(ptr) as *const u8, 2)),
+            Dtype::Bfloat16 => Ok((mlx_sys::mlx_array_data_bfloat16(ptr) as *const u8, 2)),
+            Dtype::Uint32 => Ok((mlx_sys::mlx_array_data_uint32(ptr) as *const u8, 4)),
+            Dtype::Int32 => Ok((mlx_sys::mlx_array_data_int32(ptr) as *const u8, 4)),
+            Dtype::Float32 => Ok((mlx_sys::mlx_array_data_float32(ptr) as *const u8, 4)),
+            Dtype::Uint64 => Ok((mlx_sys::mlx_array_data_uint64(ptr) as *const u8, 8)),
+            Dtype::Int64 => Ok((mlx_sys::mlx_array_data_int64(ptr) as *const u8, 8)),
+            Dtype::Float64 => Ok((mlx_sys::mlx_array_data_float64(ptr) as *const u8, 8)),
+            other => Err(Exception::custom(format!(
+                "unsupported dtype for native jaccl_a2a: {other:?}"
+            ))),
+        }
+    }
+}
+
+fn dtype_elem_size(dt: Dtype) -> Result<usize, Exception> {
+    match dt {
+        Dtype::Bool | Dtype::Uint8 | Dtype::Int8 => Ok(1),
+        Dtype::Uint16 | Dtype::Int16 | Dtype::Float16 | Dtype::Bfloat16 => Ok(2),
+        Dtype::Uint32 | Dtype::Int32 | Dtype::Float32 => Ok(4),
+        Dtype::Uint64 | Dtype::Int64 | Dtype::Float64 => Ok(8),
+        other => Err(Exception::custom(format!(
+            "unsupported dtype for native jaccl_a2a: {other:?}"
+        ))),
+    }
+}
+
 pub struct Group {
     raw: mlx_sys::mlx_distributed_group,
+    a2a: Option<jaccl_a2a::JacclA2A>,
+    a2a_scratch: Mutex<Vec<u8>>,
 }
 
 unsafe impl Send for Group {}
@@ -25,7 +65,26 @@ impl Group {
         if raw.ctx.is_null() {
             return Err(Exception::custom(format!("could not join the {backend} group")));
         }
-        Ok(Self { raw })
+        let world = unsafe { mlx_sys::mlx_distributed_group_size(raw) };
+        let want_fast = std::env::var("H3_FAST_A2A")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let a2a = if want_fast && backend == "jaccl" && world > 1 {
+            match jaccl_a2a::JacclA2A::from_env(1) {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    eprintln!("[dist] jaccl_a2a init skipped ({e}); falling back to XOR all_to_all");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Self {
+            raw,
+            a2a,
+            a2a_scratch: Mutex::new(Vec::new()),
+        })
     }
 
     pub fn rank(&self) -> i32 {
@@ -150,9 +209,43 @@ impl Group {
         if world == 1 {
             return Ok(input.clone());
         }
+
+        // Fast path: native C++ dual-wire concurrent RDMA all_to_all driving all
+        // (world - 1) * n_wires TB5 links simultaneously (up to 90 GB/s, 4-5x faster than XOR).
+        if let Some(a2a) = &self.a2a {
+            let input_c = input.contiguous()?;
+            input_c.eval()?;
+            let shape = input_c.shape();
+            if shape.is_empty() || shape[0] as usize != world {
+                return Err(Exception::custom(format!(
+                    "all_to_all expects leading dim == world ({world}), got shape {shape:?}"
+                )));
+            }
+            let (in_ptr, elem_bytes) = array_raw_ptr_and_elem_size(&input_c)?;
+            let total_elems: usize = shape.iter().map(|&d| d as usize).product();
+            let total_bytes = total_elems * elem_bytes;
+            let chunk_bytes = total_bytes / world;
+
+            let mut scratch = self.a2a_scratch.lock().unwrap();
+            if scratch.len() < total_bytes {
+                scratch.resize(total_bytes, 0);
+            }
+            unsafe {
+                a2a.all_to_all_raw(in_ptr, scratch.as_mut_ptr(), chunk_bytes)
+                    .map_err(Exception::custom)?;
+                let raw_out = mlx_sys::mlx_array_new_data(
+                    scratch.as_ptr() as *const c_void,
+                    shape.as_ptr(),
+                    shape.len() as i32,
+                    input_c.dtype().into(),
+                );
+                return Ok(Array::from_ptr(raw_out));
+            }
+        }
+
         assert!(
             world.is_power_of_two(),
-            "all_to_all requires power-of-two world size, got {world}"
+            "XOR fallback all_to_all requires power-of-two world size, got {world}"
         );
 
         // Deadlock-free XOR pair scheduling across JACCL dual-wire RDMA.
@@ -294,6 +387,39 @@ impl Dist {
         if w <= 1 {
             return Ok(x_opt.expect("rank 0 array required").clone());
         }
+        if let Some(a2a) = &g.a2a {
+            let elem_bytes = dtype_elem_size(dtype)?;
+            let total_elems: usize = shape.iter().map(|&d| d as usize).product();
+            let total_bytes = total_elems * elem_bytes;
+            let mut scratch = g.a2a_scratch.lock().unwrap();
+            if scratch.len() < total_bytes {
+                scratch.resize(total_bytes, 0);
+            }
+            if g.rank() == 0 {
+                let x = x_opt.expect("rank 0 array required").as_dtype(dtype)?.contiguous()?;
+                x.eval()?;
+                let (in_ptr, _) = array_raw_ptr_and_elem_size(&x)?;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(in_ptr, scratch.as_mut_ptr(), total_bytes);
+                }
+                a2a.broadcast(&mut scratch[..total_bytes], 0)
+                    .map_err(Exception::custom)?;
+                return Ok(x);
+            } else {
+                a2a.broadcast(&mut scratch[..total_bytes], 0)
+                    .map_err(Exception::custom)?;
+                unsafe {
+                    let raw_out = mlx_sys::mlx_array_new_data(
+                        scratch.as_ptr() as *const c_void,
+                        shape.as_ptr(),
+                        shape.len() as i32,
+                        dtype.into(),
+                    );
+                    return Ok(Array::from_ptr(raw_out));
+                }
+            }
+        }
+
         if g.rank() == 0 {
             let x = x_opt.expect("rank 0 array required").as_dtype(dtype)?.contiguous()?;
             x.eval()?;
