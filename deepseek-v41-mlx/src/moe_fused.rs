@@ -256,7 +256,7 @@ impl FusedMoe {
             &["x", "w"],
             &["logits"],
             include_str!("kernels/gate_nax_sk.metal"),
-            include_str!("kernels/mpp_tensor_ops.metal"),
+            ominix_ops::metal_headers::MPP_TENSOR_OPS,
         )?;
         // DSV41_ROUTE_SOURCE=<file>: another body for the route kernel with the same inputs (the lab's variants).
         let route_source = match std::env::var("DSV41_ROUTE_SOURCE") {

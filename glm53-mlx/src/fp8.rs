@@ -4,8 +4,7 @@ use mlx_rs::{error::Exception, Array, Dtype};
 
 use crate::fastk::{Launch, MetalKernel};
 
-const FP8_COMMON_HDR: &str = include_str!("kernels/fp8_common.metal");
-const FP8_NAX_HDR: &str = include_str!("kernels/fp8_nax_header.metal");
+use ominix_ops::metal_headers::{FP8_COMMON_HDR, FP8_NAX_HDR};
 
 /// A quantized FP8 E4M3 [128, 128] linear weight pair (`U8 [N, K]`, `F32 [ceil(N/128), ceil(K/128)]`).
 pub struct Fp8Linear {

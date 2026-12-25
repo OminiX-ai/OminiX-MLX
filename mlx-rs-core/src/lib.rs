@@ -22,7 +22,7 @@ pub mod cache;
 pub mod error;
 pub mod generate;
 pub mod memory;
-pub mod metal_kernels;
+pub use ominix_ops::metal_kernels;
 pub mod sampler;
 pub mod speculative;
 pub mod utils;

@@ -63,7 +63,7 @@ pub fn head_nax_kernel() -> Result<crate::fastk::MetalKernel, Exception> {
         &["x", "w"],
         &["logits"],
         include_str!("kernels/head_rows_nax.metal"),
-        include_str!("kernels/mpp_tensor_ops.metal"),
+        ominix_ops::metal_headers::MPP_TENSOR_OPS,
     )
 }
 
@@ -73,7 +73,7 @@ pub fn head_nax_sk_kernel() -> Result<crate::fastk::MetalKernel, Exception> {
         &["x", "w"],
         &["logits"],
         include_str!("kernels/head_rows_nax_sk.metal"),
-        include_str!("kernels/mpp_tensor_ops.metal"),
+        ominix_ops::metal_headers::MPP_TENSOR_OPS,
     )
 }
 
