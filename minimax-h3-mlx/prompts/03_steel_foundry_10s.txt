@@ -1,0 +1,9 @@
+integrated_multimodal_description: [Shot 1] Live-action, gritty anamorphic 2.39:1 widescreen cinema, low-angle wide tracking shot inside an abandoned steel foundry lit by blazing orange furnace glow and cool blue skylight shafts slicing through drifting dust. A stunt fighter in a worn matte-black tactical jacket and dark cargo pants sprints diagonally from left to right across the oil-stained concrete floor while the camera trucks rapidly parallel to his stride. Heavy boots kick up fine grit as he plants his left foot, drops his shoulder, and slides cleanly beneath a low rusted steel I-beam.
+
+[Shot 2] At 00:03.800, the camera cuts to a dynamic medium arc shot orbiting clockwise at medium speed as he springs smoothly back onto both feet, draws a weathered steel baton from his belt loop with a crisp metallic snap, and swings horizontally to deflect a flying shower of bright welding sparks cascading from an overhead gantry. Sparks bounce realistically off the baton and concrete floor without warping his jacket or posture.
+
+[Shot 3] At 00:07.200, the camera cuts to a tight handheld close-up with slight natural shake on his dust-streaked face as he catches his breath, chest rising and falling, eyes locked forward toward the glowing furnace light, lips staying closed. No on-screen text appears anywhere. Every hand in the shot is bare, with no rings or jewellery on any finger.
+
+overall_soundscape: Heavy rhythmic boot sprints on grit and concrete, sliding fabric scrape across rough floor, metallic click of a steel baton locking open, sharp sizzling hiss and crackle of showering sparks, heavy breathing, and deep reverberant industrial hall ambience.
+
+non_diegetic_music: Driving low taiko percussion pulse paired with tense staccato string ostinato, building sharply into Shot 2 and cutting cleanly to a deep resonant sub-bass tail on Shot 3.
