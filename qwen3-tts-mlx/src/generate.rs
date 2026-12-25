@@ -161,7 +161,7 @@ fn run_generation_loop(
         None
     };
 
-    let mut all_codes: Vec<[u32; 16]> = Vec::new();
+    let mut pending_frames: Vec<(u32, Array)> = Vec::new();
     let mut mem_guard = mlx_rs_core::memory::MemoryGuard::default_guard();
 
     // Repetition loop detection: if the same token0 repeats too many times
@@ -234,22 +234,16 @@ fn run_generation_loop(
             }
         }
 
-        // Generate codebooks 1-15 via code predictor
+        // Generate codebooks 1-15 ENTIRELY ON GPU (ZERO CPU syncs!) and reuse embed sum directly!
         let hidden_slice = hidden.index((.., -1.., ..));
         let code0_arr = Array::from_slice(&[token0 as i32], &[1, 1]);
         let code0_embed = talker.codec_embedding.forward(&code0_arr)?;
-        let sub_codes = talker
+        let (sub_codes_gpu, embed_sum) = talker
             .code_predictor
-            .generate_codes(&hidden_slice, &code0_embed)?;
+            .generate_codes_and_embed_sum(&hidden_slice, &code0_embed)?;
+        pending_frames.push((token0, sub_codes_gpu.as_dtype(mlx_rs::Dtype::Uint32)?));
 
-        let mut frame = [params.pad_id; 16];
-        frame[0] = token0;
-        for (g, &code) in sub_codes.iter().enumerate() {
-            frame[g + 1] = code;
-        }
-        all_codes.push(frame);
-
-        // Build next input: codec_embed(prev_codes) + trailing_text or tts_pad
+        // Build next input directly on GPU: code0_embed + embed_sum + trailing_text/tts_pad
         let text_embed_indexed;
         let text_embed: &Array = if step < params.trailing_len {
             let s = step as i32;
@@ -259,12 +253,26 @@ fn run_generation_loop(
             tts_pad_embed
         };
 
-        let input_embed = talker.build_generation_embedding_with_text(&frame, text_embed)?;
+        let input_embed = code0_embed.add(&embed_sum)?.add(text_embed)?;
         let result = talker.forward_step(input_embed)?;
         logits = result.0;
         hidden = result.1;
 
         mem_guard.step();
+    }
+
+    // Batch-materialize all sub-codebook tensors in a single eval (most are already evaluated
+    // as dependencies of next-step Talker logits!)
+    let mut all_codes: Vec<[u32; 16]> = Vec::with_capacity(pending_frames.len());
+    if !pending_frames.is_empty() {
+        eval(pending_frames.iter().map(|(_, c)| c))?;
+        for (token0, sub_gpu) in &pending_frames {
+            let mut frame = [params.pad_id; 16];
+            frame[0] = *token0;
+            let sub = sub_gpu.as_slice::<u32>();
+            frame[1..16].copy_from_slice(&sub[..15]);
+            all_codes.push(frame);
+        }
     }
 
     Ok(all_codes)
@@ -947,7 +955,7 @@ impl GenerationState {
             return Ok(None);
         }
 
-        let mut frames = Vec::with_capacity(chunk_frames);
+        let mut pending: Vec<(u32, Array)> = Vec::with_capacity(chunk_frames);
 
         for _ in 0..chunk_frames {
             if self.step >= self.max_steps {
@@ -1018,22 +1026,16 @@ impl GenerationState {
                 }
             }
 
-            // Code predictor: codebooks 1-15
+            // Code predictor: codebooks 1-15 entirely on GPU (zero per-substep syncs)
             let hidden_slice = self.hidden.index((.., -1.., ..));
             let code0_arr = Array::from_slice(&[token0 as i32], &[1, 1]);
             let code0_embed = talker.codec_embedding.forward(&code0_arr)?;
-            let sub_codes = talker
+            let (sub_codes_gpu, embed_sum) = talker
                 .code_predictor
-                .generate_codes(&hidden_slice, &code0_embed)?;
+                .generate_codes_and_embed_sum(&hidden_slice, &code0_embed)?;
+            pending.push((token0, sub_codes_gpu.as_dtype(mlx_rs::Dtype::Uint32)?));
 
-            let mut frame = [self.pad_id; 16];
-            frame[0] = token0;
-            for (g, &code) in sub_codes.iter().enumerate() {
-                frame[g + 1] = code;
-            }
-            frames.push(frame);
-
-            // Build next input
+            // Build next input directly on GPU
             let text_embed_indexed;
             let text_embed: &Array = if self.step < self.trailing_len {
                 let s = self.step as i32;
@@ -1043,7 +1045,7 @@ impl GenerationState {
                 &self.tts_pad_embed
             };
 
-            let input_embed = talker.build_generation_embedding_with_text(&frame, text_embed)?;
+            let input_embed = code0_embed.add(&embed_sum)?.add(text_embed)?;
             let result = talker.forward_step(input_embed)?;
             self.logits = result.0;
             self.hidden = result.1;
@@ -1054,9 +1056,18 @@ impl GenerationState {
             self.mem_guard.step();
         }
 
-        if frames.is_empty() {
+        if pending.is_empty() {
             Ok(None)
         } else {
+            eval(pending.iter().map(|(_, c)| c))?;
+            let mut frames = Vec::with_capacity(pending.len());
+            for (token0, sub_gpu) in &pending {
+                let mut frame = [self.pad_id; 16];
+                frame[0] = *token0;
+                let sub = sub_gpu.as_slice::<u32>();
+                frame[1..16].copy_from_slice(&sub[..15]);
+                frames.push(frame);
+            }
             Ok(Some(frames))
         }
     }

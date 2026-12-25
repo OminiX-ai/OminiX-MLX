@@ -70,19 +70,17 @@ impl CausalConvTranspose1d {
 }
 
 // ============================================================================
-// SnakeBeta activation: x + (1/beta) * sin^2(alpha * x)
+// SnakeBeta activation: x + sin^2(alpha * x) * inv_beta
 // ============================================================================
 
 pub struct SnakeBeta {
     pub alpha_exp: Array, // [1, 1, C] — pre-exponentiated at load time
-    pub beta_exp: Array,  // [1, 1, C] — pre-exponentiated at load time
+    pub inv_beta: Array,  // [1, 1, C] — precomputed 1 / (exp(beta) + 1e-9) at load time
 }
 
 impl SnakeBeta {
     pub fn forward(&self, x: &Array) -> Result<Array> {
-        // x: [B, T, C], alpha_exp/beta_exp: [1, 1, C] (exp already applied at load)
-        // Formula: x + sin^2(alpha_exp * x) / (beta_exp + 1e-9)
-        crate::metal_kernels::fused_snake_beta(x, &self.alpha_exp, &self.beta_exp)
+        crate::metal_kernels::fused_snake_beta_inv(x, &self.alpha_exp, &self.inv_beta)
             .map_err(|e| crate::error::Error::Model(format!("SnakeBeta kernel: {e}")))
     }
 }
@@ -144,9 +142,9 @@ pub struct ConvNeXtBlock {
     pub dwconv: CausalConv1d,
     pub norm_weight: Array,
     pub norm_bias: Array,
-    pub pwconv1_weight: Array,
+    pub pwconv1_weight_t: Array,
     pub pwconv1_bias: Array,
-    pub pwconv2_weight: Array,
+    pub pwconv2_weight_t: Array,
     pub pwconv2_bias: Array,
     pub gamma: Array,
 }
@@ -156,56 +154,40 @@ impl ConvNeXtBlock {
         let residual = x.clone();
 
         // Depthwise conv
-        let mut h = self.dwconv.forward(x)?;
+        let h = self.dwconv.forward(x)?;
 
-        // Layer norm along last dim
-        let mean = h.mean_axis(-1, true)?;
-        let var = h.var_axis(-1, true, None)?;
-        let norm_weight = self.norm_weight.reshape(&[1, 1, -1])?;
-        let norm_bias = self.norm_bias.reshape(&[1, 1, -1])?;
-        let inv_std = var.add(array!(1e-5f32))?.rsqrt()?;
-        h = h
-            .subtract(&mean)?
-            .multiply(&inv_std)?
-            .multiply(&norm_weight)?
-            .add(&norm_bias)?;
+        // Fused hardware LayerNorm (replaces 10 separate ops)
+        let mut h = mlx_rs::fast::layer_norm(&h, Some(&self.norm_weight), Some(&self.norm_bias), 1e-5)?;
 
-        // Pointwise MLP (implemented as matmul since these are Linear weights)
-        h = h
-            .matmul(&self.pwconv1_weight.t())?
-            .add(&self.pwconv1_bias)?;
+        // Pointwise MLP using pre-transposed weights
+        h = h.matmul(&self.pwconv1_weight_t)?.add(&self.pwconv1_bias)?;
         h = nn::gelu(h)?;
-        h = h
-            .matmul(&self.pwconv2_weight.t())?
-            .add(&self.pwconv2_bias)?;
+        h = h.matmul(&self.pwconv2_weight_t)?.add(&self.pwconv2_bias)?;
 
-        // Layer scale
-        let gamma = self.gamma.reshape(&[1, 1, -1])?;
-        h = h.multiply(&gamma)?;
+        // Layer scale (gamma pre-reshaped to [1, 1, C])
+        h = h.multiply(&self.gamma)?;
 
         Ok(residual.add(h)?)
     }
 }
 
 // ============================================================================
-// Decoder Transformer Layer (with LayerScale)
+// Decoder Transformer Layer (merged QKV + merged GateUp + fused Metal kernels)
 // ============================================================================
 
 pub struct DecoderTransformerLayer {
     pub input_layernorm: nn::RmsNorm,
-    pub q_proj: nn::Linear,
-    pub k_proj: nn::Linear,
-    pub v_proj: nn::Linear,
+    pub qkv_proj: nn::Linear,
     pub o_proj: nn::Linear,
     pub attn_layer_scale: Array,
     pub post_attention_layernorm: nn::RmsNorm,
-    pub gate_proj: nn::Linear,
-    pub up_proj: nn::Linear,
+    pub gate_up_proj: nn::Linear,
     pub down_proj: nn::Linear,
     pub mlp_layer_scale: Array,
 
     pub n_heads: i32,
     pub head_dim: i32,
+    pub rope_theta: f32,
     pub rope: nn::Rope,
 }
 
@@ -217,18 +199,14 @@ impl DecoderTransformerLayer {
         let scale = (self.head_dim as f32).sqrt().recip();
 
         let normed = self.input_layernorm.forward(x)?;
-        let q = self.q_proj.forward(&normed)?
-            .reshape(&[B, L, self.n_heads, self.head_dim])?
-            .transpose_axes(&[0, 2, 1, 3])?;
-        let k = self.k_proj.forward(&normed)?
-            .reshape(&[B, L, self.n_heads, self.head_dim])?
-            .transpose_axes(&[0, 2, 1, 3])?;
-        let v = self.v_proj.forward(&normed)?
-            .reshape(&[B, L, self.n_heads, self.head_dim])?
-            .transpose_axes(&[0, 2, 1, 3])?;
-
-        let q = self.rope.forward(nn::RopeInputBuilder::new(&q).offset(offset).build().unwrap())?;
-        let k = self.rope.forward(nn::RopeInputBuilder::new(&k).offset(offset).build().unwrap())?;
+        let qkv = self.qkv_proj.forward(&normed)?;
+        let (q, k, v) = mlx_rs_core::fused_qkv_split_transpose(
+            &qkv,
+            self.n_heads,
+            self.head_dim,
+            offset,
+            Some(self.rope_theta),
+        )?;
 
         let attn_out = mlx_rs::fast::scaled_dot_product_attention(
             q, k, v, scale,
@@ -237,20 +215,20 @@ impl DecoderTransformerLayer {
         .transpose_axes(&[0, 2, 1, 3])?
         .reshape(&[B, L, -1])?;
 
-        let attn_out = self.o_proj.forward(&attn_out)?;
-        let attn_scale = self.attn_layer_scale.reshape(&[1, 1, -1])?;
-        let attn_out = attn_out.multiply(&attn_scale)?;
+        let attn_out = self.o_proj.forward(&attn_out)?.multiply(&self.attn_layer_scale)?;
         // Fused: h = x + attn_out, normed = rmsnorm(h, weight)
-        let (h, normed) = crate::metal_kernels::fused_residual_rmsnorm(
-            &attn_out, x, &self.post_attention_layernorm.weight,
-        ).map_err(|e| crate::error::Error::Model(format!("fused_residual_rmsnorm: {e}")))?;
-        let gate_raw = self.gate_proj.forward(&normed)?;
-        let up = self.up_proj.forward(&normed)?;
-        let activated = mlx_rs_core::fused_swiglu(&up, &gate_raw)
-            .map_err(|e| crate::error::Error::Model(format!("fused_swiglu: {e}")))?;
-        let mlp_out = self.down_proj.forward(&activated)?;
-        let mlp_scale = self.mlp_layer_scale.reshape(&[1, 1, -1])?;
-        let mlp_out = mlp_out.multiply(&mlp_scale)?;
+        let (h, normed) = mlx_rs_core::fused_residual_rmsnorm(
+            &attn_out,
+            x,
+            &self.post_attention_layernorm.weight,
+            self.post_attention_layernorm.eps,
+        )
+        .map_err(|e| crate::error::Error::Model(format!("fused_residual_rmsnorm: {e}")))?;
+
+        let gate_up = self.gate_up_proj.forward(&normed)?;
+        let activated = mlx_rs_core::fused_swiglu_split(&gate_up)
+            .map_err(|e| crate::error::Error::Model(format!("fused_swiglu_split: {e}")))?;
+        let mlp_out = self.down_proj.forward(&activated)?.multiply(&self.mlp_layer_scale)?;
 
         Ok(h.add(mlp_out)?)
     }
@@ -263,6 +241,9 @@ impl DecoderTransformerLayer {
 pub struct SpeechTokenizerDecoder {
     pub semantic_codebook: Array,
     pub acoustic_codebooks: Vec<Array>,
+    /// Stacked acoustic codebooks `[15 * V, D]` for single-op batched gather+sum.
+    pub stacked_acoustic_codebooks: Array,
+    pub acoustic_vocab_size: i32,
     pub rvq_first_output_proj: nn::Conv1d,
     pub rvq_rest_output_proj: nn::Conv1d,
 
@@ -368,19 +349,25 @@ impl SpeechTokenizerDecoder {
         // Semantic codebook (first quantizer)
         let semantic_indices: Vec<i32> = codes.iter().map(|c| c[0] as i32).collect();
         let semantic_idx = Array::from_slice(&semantic_indices, &[1, num_frames]);
-        // Gather embeddings: [codebook_size, dim] indexed by [1, num_frames] → [1, num_frames, dim]
         let semantic_embed = gather_embeddings(&self.semantic_codebook, &semantic_idx)?;
         let semantic_out = self.rvq_first_output_proj.forward(&semantic_embed)?;
 
-        // Acoustic codebooks (15 codebooks)
-        let codebook_dim = self.acoustic_codebooks[0].dim(1) as i32;
-        let mut acoustic_sum = zeros::<f32>(&[1, num_frames, codebook_dim])?;
-        for g in 0..15 {
-            let indices: Vec<i32> = codes.iter().map(|c| c[g + 1] as i32).collect();
-            let idx = Array::from_slice(&indices, &[1, num_frames]);
-            let embed = gather_embeddings(&self.acoustic_codebooks[g], &idx)?;
-            acoustic_sum = acoustic_sum.add(embed)?;
+        // Acoustic codebooks (15 codebooks): single batched gather + sum_axis
+        let vocab = self.acoustic_vocab_size;
+        let mut all_indices = Vec::with_capacity(codes.len() * 15);
+        for c in codes {
+            for g in 0..15 {
+                all_indices.push(c[g + 1] as i32 + (g as i32) * vocab);
+            }
         }
+        let idx_arr = Array::from_slice(&all_indices, &[(codes.len() * 15) as i32]);
+        let gathered = self.stacked_acoustic_codebooks.index(&idx_arr);
+        let codebook_dim = self.stacked_acoustic_codebooks.dim(1) as i32;
+        let acoustic_sum = mlx_rs::ops::sum_axis(
+            &gathered.reshape(&[1, num_frames, 15, codebook_dim])?,
+            2,
+            None,
+        )?;
         let acoustic_out = self.rvq_rest_output_proj.forward(&acoustic_sum)?;
 
         Ok(semantic_out.add(acoustic_out)?)
@@ -498,11 +485,12 @@ fn load_causal_conv_transpose1d(
 fn load_snake_beta(weights: &HashMap<String, Array>, prefix: &str) -> Result<SnakeBeta> {
     let alpha = get_weight(weights, &format!("{prefix}.alpha"))?;
     let beta = get_weight(weights, &format!("{prefix}.beta"))?;
-    // Precompute exp() at load time — alpha/beta are stored in log space
+    // Precompute exp(alpha) and 1 / (exp(beta) + 1e-9) at load time (zero runtime division!)
     let alpha_exp = alpha.reshape(&[1, 1, -1])?.exp()?;
     let beta_exp = beta.reshape(&[1, 1, -1])?.exp()?;
-    eval([&alpha_exp, &beta_exp])?;
-    Ok(SnakeBeta { alpha_exp, beta_exp })
+    let inv_beta = beta_exp.add(array!(1e-9f32))?.reciprocal()?;
+    eval([&alpha_exp, &inv_beta])?;
+    Ok(SnakeBeta { alpha_exp, inv_beta })
 }
 
 fn load_residual_unit(
@@ -527,6 +515,32 @@ fn load_linear(weights: &HashMap<String, Array>, prefix: &str) -> Result<nn::Lin
     })
 }
 
+fn merge_plain_linears(
+    weights: &HashMap<String, Array>,
+    prefixes: &[String],
+) -> Result<nn::Linear> {
+    let mut ws = Vec::with_capacity(prefixes.len());
+    let mut bs = Vec::new();
+    for p in prefixes {
+        ws.push(get_weight(weights, &format!("{p}.weight"))?);
+        if let Some(b) = weights.get(&format!("{p}.bias")) {
+            bs.push(b.clone());
+        }
+    }
+    let w_refs: Vec<&Array> = ws.iter().collect();
+    let w = concatenate_axis(&w_refs, 0)?;
+    let b = if bs.len() == prefixes.len() {
+        let b_refs: Vec<&Array> = bs.iter().collect();
+        Some(concatenate_axis(&b_refs, 0)?)
+    } else {
+        None
+    };
+    Ok(nn::Linear {
+        weight: Param::new(w),
+        bias: Param::new(b),
+    })
+}
+
 fn load_decoder_transformer_layer(
     weights: &HashMap<String, Array>,
     prefix: &str,
@@ -537,26 +551,46 @@ fn load_decoder_transformer_layer(
         .build()
         .map_err(|e| Error::Model(format!("RoPE build: {e}")))?;
 
+    let qkv_proj = merge_plain_linears(
+        weights,
+        &[
+            format!("{prefix}.self_attn.q_proj"),
+            format!("{prefix}.self_attn.k_proj"),
+            format!("{prefix}.self_attn.v_proj"),
+        ],
+    )?;
+    let gate_up_proj = merge_plain_linears(
+        weights,
+        &[
+            format!("{prefix}.mlp.gate_proj"),
+            format!("{prefix}.mlp.up_proj"),
+        ],
+    )?;
+    let attn_layer_scale =
+        get_weight(weights, &format!("{prefix}.self_attn_layer_scale.scale"))?
+            .reshape(&[1, 1, -1])?;
+    let mlp_layer_scale =
+        get_weight(weights, &format!("{prefix}.mlp_layer_scale.scale"))?
+            .reshape(&[1, 1, -1])?;
+
     Ok(DecoderTransformerLayer {
         input_layernorm: nn::RmsNorm {
             weight: Param::new(get_weight(weights, &format!("{prefix}.input_layernorm.weight"))?),
             eps: config.rms_norm_eps,
         },
-        q_proj: load_linear(weights, &format!("{prefix}.self_attn.q_proj"))?,
-        k_proj: load_linear(weights, &format!("{prefix}.self_attn.k_proj"))?,
-        v_proj: load_linear(weights, &format!("{prefix}.self_attn.v_proj"))?,
+        qkv_proj,
         o_proj: load_linear(weights, &format!("{prefix}.self_attn.o_proj"))?,
-        attn_layer_scale: get_weight(weights, &format!("{prefix}.self_attn_layer_scale.scale"))?,
+        attn_layer_scale,
         post_attention_layernorm: nn::RmsNorm {
             weight: Param::new(get_weight(weights, &format!("{prefix}.post_attention_layernorm.weight"))?),
             eps: config.rms_norm_eps,
         },
-        gate_proj: load_linear(weights, &format!("{prefix}.mlp.gate_proj"))?,
-        up_proj: load_linear(weights, &format!("{prefix}.mlp.up_proj"))?,
+        gate_up_proj,
         down_proj: load_linear(weights, &format!("{prefix}.mlp.down_proj"))?,
-        mlp_layer_scale: get_weight(weights, &format!("{prefix}.mlp_layer_scale.scale"))?,
+        mlp_layer_scale,
         n_heads: config.num_attention_heads,
         head_dim: config.head_dim,
+        rope_theta: config.rope_theta,
         rope,
     })
 }
@@ -623,17 +657,25 @@ pub fn load_speech_tokenizer(model_dir: &Path, config: &DecoderConfig) -> Result
     for (i, &ratio) in config.upsampling_ratios.iter().enumerate() {
         upsample_convs.push(load_causal_conv_transpose1d(&weights, &format!("decoder.upsample.{i}.0"), ratio)?);
         let prefix = format!("decoder.upsample.{i}.1");
+        let pw1_t = get_weight(&weights, &format!("{prefix}.pwconv1.weight"))?.t().contiguous()?;
+        let pw2_t = get_weight(&weights, &format!("{prefix}.pwconv2.weight"))?.t().contiguous()?;
+        let gamma = get_weight(&weights, &format!("{prefix}.gamma"))?.reshape(&[1, 1, -1])?;
         upsample_convnext.push(ConvNeXtBlock {
             dwconv: load_causal_conv1d(&weights, &format!("{prefix}.dwconv"), 1)?,
             norm_weight: get_weight(&weights, &format!("{prefix}.norm.weight"))?,
             norm_bias: get_weight(&weights, &format!("{prefix}.norm.bias"))?,
-            pwconv1_weight: get_weight(&weights, &format!("{prefix}.pwconv1.weight"))?,
+            pwconv1_weight_t: pw1_t,
             pwconv1_bias: get_weight(&weights, &format!("{prefix}.pwconv1.bias"))?,
-            pwconv2_weight: get_weight(&weights, &format!("{prefix}.pwconv2.weight"))?,
+            pwconv2_weight_t: pw2_t,
             pwconv2_bias: get_weight(&weights, &format!("{prefix}.pwconv2.bias"))?,
-            gamma: get_weight(&weights, &format!("{prefix}.gamma"))?,
+            gamma,
         });
     }
+
+    // Stack 15 acoustic codebooks into [15 * V, D] for single-op batched gather
+    let acoustic_vocab_size = acoustic_codebooks[0].dim(0) as i32;
+    let ac_refs: Vec<&Array> = acoustic_codebooks.iter().collect();
+    let stacked_acoustic_codebooks = concatenate_axis(&ac_refs, 0)?;
 
     // Audio decoder
     let initial_conv = load_causal_conv1d(&weights, "decoder.decoder.0", 1)?;
@@ -657,6 +699,8 @@ pub fn load_speech_tokenizer(model_dir: &Path, config: &DecoderConfig) -> Result
     Ok(SpeechTokenizerDecoder {
         semantic_codebook,
         acoustic_codebooks,
+        stacked_acoustic_codebooks,
+        acoustic_vocab_size,
         rvq_first_output_proj,
         rvq_rest_output_proj,
         pre_conv,

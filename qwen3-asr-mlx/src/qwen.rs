@@ -75,7 +75,7 @@ pub fn convert_rope_scaling(
     })
 }
 
-/// Qwen attention with GQA and Q/K RMSNorm.
+/// Qwen attention with GQA, Q/K RMSNorm, and fused QKV + Metal QK-Norm/RoPE fast path.
 #[derive(Debug, ModuleParameters)]
 pub struct QwenAttention {
     #[param]
@@ -92,6 +92,12 @@ pub struct QwenAttention {
     pub k_norm: nn::RmsNorm,
     #[param]
     pub rope: nn::Rope,
+
+    /// Merged Q+K+V projection populated at load time (1 matmul instead of 3).
+    pub fused_qkv_proj: Option<MaybeQuantized<nn::Linear>>,
+    pub rope_theta: f32,
+    pub qk_norm_eps: f32,
+    pub has_rope_scaling: bool,
 
     pub n_heads: i32,
     pub n_kv_heads: i32,
@@ -131,6 +137,10 @@ impl QwenAttention {
             q_norm: nn::RmsNormBuilder::new(head_dim).eps(config.rms_norm_eps).build()?,
             k_norm: nn::RmsNormBuilder::new(head_dim).eps(config.rms_norm_eps).build()?,
             rope,
+            fused_qkv_proj: None,
+            rope_theta: config.rope_theta,
+            qk_norm_eps: config.rms_norm_eps,
+            has_rope_scaling: config.rope_scaling.is_some(),
             n_heads,
             n_kv_heads,
             head_dim,
@@ -147,35 +157,57 @@ impl QwenAttention {
         let shape = x.shape();
         let (batch, seq_len, _) = (shape[0], shape[1], shape[2]);
 
-        let q = self.q_proj.forward(x)?;
-        let k = self.k_proj.forward(x)?;
-        let v = self.v_proj.forward(x)?;
-
-        let q = q.reshape(&[batch, seq_len, self.n_heads, self.head_dim])?;
-        let k = k.reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim])?;
-        let v = v.reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim])?;
-
-        let q = self.q_norm.forward(&q)?;
-        let k = self.k_norm.forward(&k)?;
-
-        let q = q.transpose_axes(&[0, 2, 1, 3])?;
-        let k = k.transpose_axes(&[0, 2, 1, 3])?;
-        let v = v.transpose_axes(&[0, 2, 1, 3])?;
-
-        let (q, k, v) = if let Some(cache) = cache.as_mut() {
-            let offset = cache.offset();
-            let q = self.rope.forward(
-                nn::RopeInputBuilder::new(&q).offset(offset).build()?,
+        let (q, k, v) = if let (Some(qkv_proj), false) = (&mut self.fused_qkv_proj, self.has_rope_scaling) {
+            let qkv = qkv_proj.forward(x)?;
+            let offset = cache.as_ref().map(|c| c.offset()).unwrap_or(0);
+            let (q, k, v) = mlx_rs_core::fused_qkv_qknorm_rope(
+                &qkv,
+                &self.q_norm.weight,
+                &self.k_norm.weight,
+                self.n_heads,
+                self.n_kv_heads,
+                self.head_dim,
+                offset,
+                self.rope_theta,
+                self.qk_norm_eps,
             )?;
-            let k = self.rope.forward(
-                nn::RopeInputBuilder::new(&k).offset(offset).build()?,
-            )?;
-            let (k, v) = cache.update_and_fetch(k, v)?;
+            let (k, v) = if let Some(cache) = cache.as_mut() {
+                cache.update_and_fetch(k, v)?
+            } else {
+                (k, v)
+            };
             (q, k, v)
         } else {
-            let q = self.rope.forward(nn::RopeInput::new(&q))?;
-            let k = self.rope.forward(nn::RopeInput::new(&k))?;
-            (q, k, v)
+            let q = self.q_proj.forward(x)?;
+            let k = self.k_proj.forward(x)?;
+            let v = self.v_proj.forward(x)?;
+
+            let q = q.reshape(&[batch, seq_len, self.n_heads, self.head_dim])?;
+            let k = k.reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim])?;
+            let v = v.reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim])?;
+
+            let q = self.q_norm.forward(&q)?;
+            let k = self.k_norm.forward(&k)?;
+
+            let q = q.transpose_axes(&[0, 2, 1, 3])?;
+            let k = k.transpose_axes(&[0, 2, 1, 3])?;
+            let v = v.transpose_axes(&[0, 2, 1, 3])?;
+
+            if let Some(cache) = cache.as_mut() {
+                let offset = cache.offset();
+                let q = self.rope.forward(
+                    nn::RopeInputBuilder::new(&q).offset(offset).build()?,
+                )?;
+                let k = self.rope.forward(
+                    nn::RopeInputBuilder::new(&k).offset(offset).build()?,
+                )?;
+                let (k, v) = cache.update_and_fetch(k, v)?;
+                (q, k, v)
+            } else {
+                let q = self.rope.forward(nn::RopeInput::new(&q))?;
+                let k = self.rope.forward(nn::RopeInput::new(&k))?;
+                (q, k, v)
+            }
         };
 
         let attn_out = match mask {
@@ -198,7 +230,7 @@ impl QwenAttention {
     }
 }
 
-/// Qwen MLP with SwiGLU.
+/// Qwen MLP with SwiGLU and fused gate_up fast path.
 #[derive(Debug, ModuleParameters)]
 pub struct QwenMLP {
     #[param]
@@ -207,6 +239,9 @@ pub struct QwenMLP {
     pub up_proj: MaybeQuantized<nn::Linear>,
     #[param]
     pub down_proj: MaybeQuantized<nn::Linear>,
+
+    /// Merged gate+up projection populated at load time (1 matmul + fused_swiglu_split).
+    pub fused_gate_up_proj: Option<MaybeQuantized<nn::Linear>>,
 }
 
 impl QwenMLP {
@@ -224,6 +259,7 @@ impl QwenMLP {
             down_proj: MaybeQuantized::Original(
                 nn::LinearBuilder::new(hidden_dim, dim).bias(false).build()?
             ),
+            fused_gate_up_proj: None,
         })
     }
 }
@@ -235,9 +271,14 @@ impl Module<&Array> for QwenMLP {
     fn training_mode(&mut self, _mode: bool) {}
 
     fn forward(&mut self, x: &Array) -> std::result::Result<Array, Self::Error> {
+        if let Some(gate_up_proj) = &mut self.fused_gate_up_proj {
+            let gate_up = gate_up_proj.forward(x)?;
+            let activated = mlx_rs_core::fused_swiglu_split(&gate_up)?;
+            return self.down_proj.forward(&activated);
+        }
         let gate = self.gate_proj.forward(x)?;
         let up = self.up_proj.forward(x)?;
-        let activated = nn::silu(&gate)?.multiply(&up)?;
+        let activated = mlx_rs_core::fused_swiglu(&up, &gate)?;
         self.down_proj.forward(&activated)
     }
 }
@@ -275,15 +316,27 @@ impl QwenBlock {
         cache: &mut Option<KVCache>,
         mask: Option<&Array>,
     ) -> std::result::Result<Array, mlx_rs::error::Exception> {
-        let residual = x.clone();
-        let x = self.input_layernorm.forward(x)?;
-        let x = self.self_attn.forward_with_cache(&x, cache, mask)?;
-        let x = residual.add(&x)?;
+        let normed = self.input_layernorm.forward(x)?;
+        let (h, mlp_out) = self.forward_prenormed(x, &normed, cache, mask)?;
+        h.add(&mlp_out)
+    }
 
-        let residual = x.clone();
-        let x = self.post_attention_layernorm.forward(&x)?;
-        let x = self.mlp.forward(&x)?;
-        residual.add(&x)
+    pub fn forward_prenormed(
+        &mut self,
+        x: &Array,
+        normed: &Array,
+        cache: &mut Option<KVCache>,
+        mask: Option<&Array>,
+    ) -> std::result::Result<(Array, Array), mlx_rs::error::Exception> {
+        let attn_out = self.self_attn.forward_with_cache(normed, cache, mask)?;
+        let (h, post_normed) = mlx_rs_core::fused_residual_rmsnorm(
+            &attn_out,
+            x,
+            &self.post_attention_layernorm.weight,
+            self.post_attention_layernorm.eps,
+        )?;
+        let mlp_out = self.mlp.forward(&post_normed)?;
+        Ok((h, mlp_out))
     }
 }
 
@@ -347,13 +400,36 @@ impl QwenModel {
             cache.resize_with(self.layers.len(), || Some(KVCache::new()));
         }
 
-        let mut h = embeddings.clone();
-
-        for (layer, layer_cache) in self.layers.iter_mut().zip(cache.iter_mut()) {
-            h = layer.forward_with_cache(&h, layer_cache, mask)?;
+        let n = self.layers.len();
+        if n == 0 {
+            return self.norm.forward(embeddings);
         }
 
-        self.norm.forward(&h)
+        // Inter-block chained fused residual + rmsnorm across all 28 layers + final norm
+        let mut h = embeddings.clone();
+        let mut normed = self.layers[0].input_layernorm.forward(&h)?;
+        for i in 0..n {
+            let (h_mid, mlp_out) =
+                self.layers[i].forward_prenormed(&h, &normed, &mut cache[i], mask)?;
+            let (next_h, next_normed) = if i + 1 < n {
+                mlx_rs_core::fused_residual_rmsnorm(
+                    &mlp_out,
+                    &h_mid,
+                    &self.layers[i + 1].input_layernorm.weight,
+                    self.layers[i + 1].input_layernorm.eps,
+                )?
+            } else {
+                mlx_rs_core::fused_residual_rmsnorm(
+                    &mlp_out,
+                    &h_mid,
+                    &self.norm.weight,
+                    self.norm.eps,
+                )?
+            };
+            h = next_h;
+            normed = next_normed;
+        }
+        Ok(normed)
     }
 
     /// Get token embeddings.

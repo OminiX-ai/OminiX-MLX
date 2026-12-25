@@ -579,9 +579,650 @@ pub fn flash_attention(
     }
 }
 
+// ============================================================================
+// High-throughput Metal 4 / simd_sum Fused Kernels for TTS / ASR / LLM
+// ============================================================================
+
+// 1. Fused residual add + RMSNorm using simd_sum (1 barrier instead of 8).
+// Computes: h = x + residual, normed = h * weight * rsqrt(mean(h^2) + eps).
+const RESIDUAL_RMSNORM_SIMD_SOURCE: &str = r#"
+    uint row = threadgroup_position_in_grid.x;
+    uint tid = thread_position_in_threadgroup.x;
+    uint sg_id = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    constexpr uint THREADS = 256;
+    constexpr uint NSG = 8;
+
+    int _eb = eps_bits;
+    float eps = as_type<float>(_eb);
+
+    float local_sq = 0.0f;
+    uint base = row * (uint)dim;
+    for (uint i = tid; i < (uint)dim; i += THREADS) {
+        float hv = float(x[base + i]) + float(residual[base + i]);
+        h_out[base + i] = T(hv);
+        local_sq += hv * hv;
+    }
+
+    float sg_sq = simd_sum(local_sq);
+    threadgroup float shared_sg[NSG];
+    if (lane == 0) {
+        shared_sg[sg_id] = sg_sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total_sq = 0.0f;
+    if (sg_id == 0) {
+        float v = (lane < NSG) ? shared_sg[lane] : 0.0f;
+        total_sq = simd_sum(v);
+        if (lane == 0) shared_sg[0] = total_sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_rms = metal::rsqrt(shared_sg[0] / float(dim) + eps);
+    for (uint i = tid; i < (uint)dim; i += THREADS) {
+        normed_out[base + i] = T(float(h_out[base + i]) * float(weight[i]) * inv_rms);
+    }
+"#;
+
+// 2. Fused SwiGLU split from merged gate_up projection [..., 2*inter] -> [..., inter].
+// Computes silu(gate) * up in FP32 with zero intermediate slice views.
+const SWIGLU_SPLIT_SOURCE: &str = r#"
+    uint idx = thread_position_in_grid.x;
+    uint row = idx / (uint)inter;
+    uint col = idx % (uint)inter;
+    uint base = row * (uint)(2 * inter);
+    float g = float(gate_up[base + col]);
+    float u = float(gate_up[base + (uint)inter + col]);
+    float silu_g = g / (1.0f + metal::exp(-g));
+    out[idx] = T(silu_g * u);
+"#;
+
+// 3. Fused QKV split + Q/K RMSNorm + non-traditional RoPE + [B, H, L, D] transpose.
+// Replaces 13 MLX ops (3 slices + 3 reshapes + 3 transposes + 2 rmsnorms + 2 ropes)
+// with a SINGLE zero-barrier Metal kernel (1 simdgroup = 32 threads per head).
+// Runtime scalars `params = [L, rope_offset]` avoid shader recompilation across steps.
+const QKV_QKNORM_ROPE_SOURCE: &str = r#"
+    uint tg = threadgroup_position_in_grid.x;
+    uint lane = thread_index_in_simdgroup;
+
+    int L = params[0];
+    int rope_off = params[1];
+    int _tb = theta_bits;
+    float theta = as_type<float>(_tb);
+    int _eb = eps_bits;
+    float eps = as_type<float>(_eb);
+    float log2_theta = metal::log2(theta);
+
+    constexpr uint TOTAL_H = (uint)(n_heads + 2 * n_kv_heads);
+    constexpr uint HALF_D = (uint)(head_dim / 2);
+
+    uint h_idx = tg % TOTAL_H;
+    uint bl = tg / TOTAL_H;
+    uint l = bl % (uint)L;
+    uint b = bl / (uint)L;
+
+    uint in_base = (bl * TOTAL_H + h_idx) * (uint)head_dim;
+
+    if (h_idx < (uint)n_heads) {
+        // Q head: RMSNorm + RoPE + transpose to [B, n_heads, L, head_dim]
+        float sq = 0.0f;
+        for (uint d = lane; d < HALF_D; d += 32) {
+            float x0 = float(qkv[in_base + d]);
+            float x1 = float(qkv[in_base + d + HALF_D]);
+            sq += x0 * x0 + x1 * x1;
+        }
+        float inv_rms = metal::rsqrt(simd_sum(sq) / float(head_dim) + eps);
+        uint out_base = ((b * (uint)n_heads + h_idx) * (uint)L + l) * (uint)head_dim;
+        float pos = float(rope_off + (int)l);
+        for (uint d = lane; d < HALF_D; d += 32) {
+            float r0 = float(qkv[in_base + d]) * inv_rms * float(q_norm_w[d]);
+            float r1 = float(qkv[in_base + d + HALF_D]) * inv_rms * float(q_norm_w[d + HALF_D]);
+            float inv_freq = metal::exp2(-log2_theta * (2.0f * float(d) / float(head_dim)));
+            float angle = pos * inv_freq;
+            float c = metal::cos(angle);
+            float s = metal::sin(angle);
+            q_out[out_base + d] = T(r0 * c - r1 * s);
+            q_out[out_base + d + HALF_D] = T(r1 * c + r0 * s);
+        }
+    } else if (h_idx < (uint)(n_heads + n_kv_heads)) {
+        // K head: RMSNorm + RoPE + transpose to [B, n_kv_heads, L, head_dim]
+        uint hk = h_idx - (uint)n_heads;
+        float sq = 0.0f;
+        for (uint d = lane; d < HALF_D; d += 32) {
+            float x0 = float(qkv[in_base + d]);
+            float x1 = float(qkv[in_base + d + HALF_D]);
+            sq += x0 * x0 + x1 * x1;
+        }
+        float inv_rms = metal::rsqrt(simd_sum(sq) / float(head_dim) + eps);
+        uint out_base = ((b * (uint)n_kv_heads + hk) * (uint)L + l) * (uint)head_dim;
+        float pos = float(rope_off + (int)l);
+        for (uint d = lane; d < HALF_D; d += 32) {
+            float r0 = float(qkv[in_base + d]) * inv_rms * float(k_norm_w[d]);
+            float r1 = float(qkv[in_base + d + HALF_D]) * inv_rms * float(k_norm_w[d + HALF_D]);
+            float inv_freq = metal::exp2(-log2_theta * (2.0f * float(d) / float(head_dim)));
+            float angle = pos * inv_freq;
+            float c = metal::cos(angle);
+            float s = metal::sin(angle);
+            k_out[out_base + d] = T(r0 * c - r1 * s);
+            k_out[out_base + d + HALF_D] = T(r1 * c + r0 * s);
+        }
+    } else {
+        // V head: direct transpose to [B, n_kv_heads, L, head_dim]
+        uint hv = h_idx - (uint)(n_heads + n_kv_heads);
+        uint out_base = ((b * (uint)n_kv_heads + hv) * (uint)L + l) * (uint)head_dim;
+        for (uint d = lane; d < HALF_D; d += 32) {
+            v_out[out_base + d] = qkv[in_base + d];
+            v_out[out_base + d + HALF_D] = qkv[in_base + d + HALF_D];
+        }
+    }
+"#;
+
+// 4. Fused QKV split + transpose (no QK-norm, optional RoPE for AudioEncoder / DecoderTransformer).
+// Input qkv: [B, L, 3 * n_heads * head_dim] -> q_out, k_out, v_out: [B, n_heads, L, head_dim].
+// params = [L, rope_offset, apply_rope (0 or 1)].
+const QKV_SPLIT_TRANSPOSE_SOURCE: &str = r#"
+    uint tg = threadgroup_position_in_grid.x;
+    uint lane = thread_index_in_simdgroup;
+
+    int L = params[0];
+    int rope_off = params[1];
+    int do_rope = params[2];
+    int _tb = theta_bits;
+    float theta = as_type<float>(_tb);
+    float log2_theta = metal::log2(theta);
+
+    constexpr uint TOTAL_H = (uint)(3 * n_heads);
+    constexpr uint HALF_D = (uint)(head_dim / 2);
+
+    uint h_idx = tg % TOTAL_H;
+    uint bl = tg / TOTAL_H;
+    uint l = bl % (uint)L;
+    uint b = bl / (uint)L;
+
+    uint in_base = (bl * TOTAL_H + h_idx) * (uint)head_dim;
+    uint which = h_idx / (uint)n_heads;
+    uint h = h_idx % (uint)n_heads;
+    uint out_base = ((b * (uint)n_heads + h) * (uint)L + l) * (uint)head_dim;
+
+    if (do_rope != 0 && which < 2) {
+        float pos = float(rope_off + (int)l);
+        for (uint d = lane; d < HALF_D; d += 32) {
+            float r0 = float(qkv[in_base + d]);
+            float r1 = float(qkv[in_base + d + HALF_D]);
+            float inv_freq = metal::exp2(-log2_theta * (2.0f * float(d) / float(head_dim)));
+            float angle = pos * inv_freq;
+            float c = metal::cos(angle);
+            float s = metal::sin(angle);
+            T o0 = T(r0 * c - r1 * s);
+            T o1 = T(r1 * c + r0 * s);
+            if (which == 0) {
+                q_out[out_base + d] = o0;
+                q_out[out_base + d + HALF_D] = o1;
+            } else {
+                k_out[out_base + d] = o0;
+                k_out[out_base + d + HALF_D] = o1;
+            }
+        }
+    } else {
+        for (uint d = lane; d < HALF_D; d += 32) {
+            T v0 = qkv[in_base + d];
+            T v1 = qkv[in_base + d + HALF_D];
+            if (which == 0) {
+                q_out[out_base + d] = v0;
+                q_out[out_base + d + HALF_D] = v1;
+            } else if (which == 1) {
+                k_out[out_base + d] = v0;
+                k_out[out_base + d + HALF_D] = v1;
+            } else {
+                v_out[out_base + d] = v0;
+                v_out[out_base + d + HALF_D] = v1;
+            }
+        }
+    }
+"#;
+
+static RESIDUAL_RMSNORM_SIMD_KERNEL: OnceLock<MetalKernel> = OnceLock::new();
+static SWIGLU_SPLIT_KERNEL: OnceLock<MetalKernel> = OnceLock::new();
+static QKV_QKNORM_ROPE_KERNEL: OnceLock<MetalKernel> = OnceLock::new();
+static QKV_SPLIT_TRANSPOSE_KERNEL: OnceLock<MetalKernel> = OnceLock::new();
+
+fn build_metal_kernel(name: &str, inputs: &[&str], outputs: &[&str], source: &str) -> MetalKernel {
+    unsafe {
+        let in_vec = mlx_sys::mlx_vector_string_new();
+        for &n in inputs {
+            let cs = CString::new(n).unwrap();
+            mlx_sys::mlx_vector_string_append_value(in_vec, cs.as_ptr());
+        }
+        let out_vec = mlx_sys::mlx_vector_string_new();
+        for &n in outputs {
+            let cs = CString::new(n).unwrap();
+            mlx_sys::mlx_vector_string_append_value(out_vec, cs.as_ptr());
+        }
+        let src_cs = CString::new(source).unwrap();
+        let hdr_cs = CString::new("").unwrap();
+        let name_cs = CString::new(name).unwrap();
+        let kernel = mlx_sys::mlx_fast_metal_kernel_new(
+            name_cs.as_ptr(),
+            in_vec,
+            out_vec,
+            src_cs.as_ptr(),
+            hdr_cs.as_ptr(),
+            true,
+            false,
+        );
+        MetalKernel {
+            kernel,
+            input_names: in_vec,
+            output_names: out_vec,
+        }
+    }
+}
+
+/// Fused residual add + RMSNorm using `simd_sum` (1 TG barrier).
+/// Returns `(h = x + residual, normed = rmsnorm(h, weight, eps))`.
+pub fn fused_residual_rmsnorm(
+    x: &Array,
+    residual: &Array,
+    weight: &Array,
+    eps: f32,
+) -> Result<(Array, Array), Exception> {
+    let kernel = RESIDUAL_RMSNORM_SIMD_KERNEL.get_or_init(|| {
+        build_metal_kernel(
+            "fused_residual_rmsnorm_simd",
+            &["x", "residual", "weight"],
+            &["h_out", "normed_out"],
+            RESIDUAL_RMSNORM_SIMD_SOURCE,
+        )
+    });
+
+    let shape = residual.shape();
+    if shape.len() < 2 {
+        return Err(Exception::custom("fused_residual_rmsnorm requires >= 2D input"));
+    }
+    let dim = shape[shape.len() - 1] as i32;
+    let num_rows: i32 = shape.iter().take(shape.len() - 1).map(|&s| s as i32).product();
+    let dtype: u32 = residual.dtype().into();
+    let weight_flat = weight.flatten(None, None)?;
+
+    unsafe {
+        let stream = mlx_sys::mlx_default_gpu_stream_new();
+        let config = mlx_sys::mlx_fast_metal_kernel_config_new();
+
+        let t_name = CString::new("T").unwrap();
+        mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_dtype(config, t_name.as_ptr(), dtype);
+        let d_name = CString::new("dim").unwrap();
+        mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_int(config, d_name.as_ptr(), dim);
+        let e_name = CString::new("eps_bits").unwrap();
+        mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_int(
+            config,
+            e_name.as_ptr(),
+            eps.to_bits() as i32,
+        );
+
+        mlx_sys::mlx_fast_metal_kernel_config_set_grid(config, num_rows * 256, 1, 1);
+        mlx_sys::mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1);
+
+        let shape_i32: Vec<i32> = shape.iter().map(|&s| s as i32).collect();
+        mlx_sys::mlx_fast_metal_kernel_config_add_output_arg(
+            config, shape_i32.as_ptr(), shape.len(), dtype,
+        );
+        mlx_sys::mlx_fast_metal_kernel_config_add_output_arg(
+            config, shape_i32.as_ptr(), shape.len(), dtype,
+        );
+
+        let inputs = mlx_sys::mlx_vector_array_new();
+        mlx_sys::mlx_vector_array_append_value(inputs, x.as_ptr());
+        mlx_sys::mlx_vector_array_append_value(inputs, residual.as_ptr());
+        mlx_sys::mlx_vector_array_append_value(inputs, weight_flat.as_ptr());
+
+        let mut outputs = mlx_sys::mlx_vector_array_new();
+        let ret = mlx_sys::mlx_fast_metal_kernel_apply(
+            &mut outputs, kernel.kernel, inputs, config, stream,
+        );
+        if ret != 0 {
+            mlx_sys::mlx_fast_metal_kernel_config_free(config);
+            mlx_sys::mlx_vector_array_free(inputs);
+            mlx_sys::mlx_vector_array_free(outputs);
+            mlx_sys::mlx_stream_free(stream);
+            return Err(Exception::custom("fused_residual_rmsnorm kernel failed"));
+        }
+
+        let mut h_res = mlx_sys::mlx_array_new();
+        let mut n_res = mlx_sys::mlx_array_new();
+        mlx_sys::mlx_vector_array_get(&mut h_res, outputs, 0);
+        mlx_sys::mlx_vector_array_get(&mut n_res, outputs, 1);
+
+        mlx_sys::mlx_fast_metal_kernel_config_free(config);
+        mlx_sys::mlx_vector_array_free(inputs);
+        mlx_sys::mlx_vector_array_free(outputs);
+        mlx_sys::mlx_stream_free(stream);
+
+        Ok((Array::from_ptr(h_res), Array::from_ptr(n_res)))
+    }
+}
+
+/// Fused SwiGLU on a merged `[..., 2 * inter]` gate_up projection output -> `[..., inter]`.
+pub fn fused_swiglu_split(gate_up: &Array) -> Result<Array, Exception> {
+    let kernel = SWIGLU_SPLIT_KERNEL.get_or_init(|| {
+        build_metal_kernel(
+            "fused_swiglu_split",
+            &["gate_up"],
+            &["out"],
+            SWIGLU_SPLIT_SOURCE,
+        )
+    });
+
+    let shape = gate_up.shape();
+    if shape.is_empty() || shape[shape.len() - 1] % 2 != 0 {
+        return Err(Exception::custom("fused_swiglu_split expects even last dim"));
+    }
+    let inter = (shape[shape.len() - 1] / 2) as i32;
+    let mut out_shape: Vec<i32> = shape.iter().map(|&s| s as i32).collect();
+    *out_shape.last_mut().unwrap() = inter;
+    let total_out: i32 = out_shape.iter().product();
+    let dtype: u32 = gate_up.dtype().into();
+
+    unsafe {
+        let stream = mlx_sys::mlx_default_gpu_stream_new();
+        let config = mlx_sys::mlx_fast_metal_kernel_config_new();
+
+        let t_name = CString::new("T").unwrap();
+        mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_dtype(config, t_name.as_ptr(), dtype);
+        let i_name = CString::new("inter").unwrap();
+        mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_int(config, i_name.as_ptr(), inter);
+
+        mlx_sys::mlx_fast_metal_kernel_config_set_grid(config, total_out, 1, 1);
+        mlx_sys::mlx_fast_metal_kernel_config_set_thread_group(config, 256.min(total_out.max(1)), 1, 1);
+        mlx_sys::mlx_fast_metal_kernel_config_add_output_arg(
+            config, out_shape.as_ptr(), out_shape.len(), dtype,
+        );
+
+        let inputs = mlx_sys::mlx_vector_array_new();
+        mlx_sys::mlx_vector_array_append_value(inputs, gate_up.as_ptr());
+
+        let mut outputs = mlx_sys::mlx_vector_array_new();
+        let ret = mlx_sys::mlx_fast_metal_kernel_apply(
+            &mut outputs, kernel.kernel, inputs, config, stream,
+        );
+        if ret != 0 {
+            mlx_sys::mlx_fast_metal_kernel_config_free(config);
+            mlx_sys::mlx_vector_array_free(inputs);
+            mlx_sys::mlx_vector_array_free(outputs);
+            mlx_sys::mlx_stream_free(stream);
+            return Err(Exception::custom("fused_swiglu_split kernel failed"));
+        }
+
+        let mut res = mlx_sys::mlx_array_new();
+        mlx_sys::mlx_vector_array_get(&mut res, outputs, 0);
+
+        mlx_sys::mlx_fast_metal_kernel_config_free(config);
+        mlx_sys::mlx_vector_array_free(inputs);
+        mlx_sys::mlx_vector_array_free(outputs);
+        mlx_sys::mlx_stream_free(stream);
+
+        Ok(Array::from_ptr(res))
+    }
+}
+
+/// Fused QKV split + Q/K RMSNorm + non-traditional RoPE + transpose to `[B, H, L, D]`.
+///
+/// Replaces 13 MLX ops per attention layer with 1 zero-barrier Metal dispatch.
+pub fn fused_qkv_qknorm_rope(
+    qkv: &Array,
+    q_norm_w: &Array,
+    k_norm_w: &Array,
+    n_heads: i32,
+    n_kv_heads: i32,
+    head_dim: i32,
+    rope_offset: i32,
+    rope_theta: f32,
+    eps: f32,
+) -> Result<(Array, Array, Array), Exception> {
+    let kernel = QKV_QKNORM_ROPE_KERNEL.get_or_init(|| {
+        build_metal_kernel(
+            "fused_qkv_qknorm_rope",
+            &["qkv", "q_norm_w", "k_norm_w", "params"],
+            &["q_out", "k_out", "v_out"],
+            QKV_QKNORM_ROPE_SOURCE,
+        )
+    });
+
+    let shape = qkv.shape();
+    if shape.len() != 3 {
+        return Err(Exception::custom("fused_qkv_qknorm_rope expects 3D [B, L, D_qkv]"));
+    }
+    let b = shape[0];
+    let l = shape[1];
+    let total_heads = n_heads + 2 * n_kv_heads;
+    let dtype: u32 = qkv.dtype().into();
+    let params = Array::from_slice(&[l, rope_offset], &[2]);
+
+    unsafe {
+        let stream = mlx_sys::mlx_default_gpu_stream_new();
+        let config = mlx_sys::mlx_fast_metal_kernel_config_new();
+
+        let t_name = CString::new("T").unwrap();
+        mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_dtype(config, t_name.as_ptr(), dtype);
+        let nh_name = CString::new("n_heads").unwrap();
+        mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_int(config, nh_name.as_ptr(), n_heads);
+        let nk_name = CString::new("n_kv_heads").unwrap();
+        mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_int(config, nk_name.as_ptr(), n_kv_heads);
+        let hd_name = CString::new("head_dim").unwrap();
+        mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_int(config, hd_name.as_ptr(), head_dim);
+        let th_name = CString::new("theta_bits").unwrap();
+        mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_int(
+            config, th_name.as_ptr(), rope_theta.to_bits() as i32,
+        );
+        let ep_name = CString::new("eps_bits").unwrap();
+        mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_int(
+            config, ep_name.as_ptr(), eps.to_bits() as i32,
+        );
+
+        let num_tgs = b * l * total_heads;
+        mlx_sys::mlx_fast_metal_kernel_config_set_grid(config, num_tgs * 32, 1, 1);
+        mlx_sys::mlx_fast_metal_kernel_config_set_thread_group(config, 32, 1, 1);
+
+        let q_shape = [b, n_heads, l, head_dim];
+        let kv_shape = [b, n_kv_heads, l, head_dim];
+        mlx_sys::mlx_fast_metal_kernel_config_add_output_arg(config, q_shape.as_ptr(), 4, dtype);
+        mlx_sys::mlx_fast_metal_kernel_config_add_output_arg(config, kv_shape.as_ptr(), 4, dtype);
+        mlx_sys::mlx_fast_metal_kernel_config_add_output_arg(config, kv_shape.as_ptr(), 4, dtype);
+
+        let inputs = mlx_sys::mlx_vector_array_new();
+        mlx_sys::mlx_vector_array_append_value(inputs, qkv.as_ptr());
+        mlx_sys::mlx_vector_array_append_value(inputs, q_norm_w.as_ptr());
+        mlx_sys::mlx_vector_array_append_value(inputs, k_norm_w.as_ptr());
+        mlx_sys::mlx_vector_array_append_value(inputs, params.as_ptr());
+
+        let mut outputs = mlx_sys::mlx_vector_array_new();
+        let ret = mlx_sys::mlx_fast_metal_kernel_apply(
+            &mut outputs, kernel.kernel, inputs, config, stream,
+        );
+        if ret != 0 {
+            mlx_sys::mlx_fast_metal_kernel_config_free(config);
+            mlx_sys::mlx_vector_array_free(inputs);
+            mlx_sys::mlx_vector_array_free(outputs);
+            mlx_sys::mlx_stream_free(stream);
+            return Err(Exception::custom("fused_qkv_qknorm_rope kernel failed"));
+        }
+
+        let mut q_res = mlx_sys::mlx_array_new();
+        let mut k_res = mlx_sys::mlx_array_new();
+        let mut v_res = mlx_sys::mlx_array_new();
+        mlx_sys::mlx_vector_array_get(&mut q_res, outputs, 0);
+        mlx_sys::mlx_vector_array_get(&mut k_res, outputs, 1);
+        mlx_sys::mlx_vector_array_get(&mut v_res, outputs, 2);
+
+        mlx_sys::mlx_fast_metal_kernel_config_free(config);
+        mlx_sys::mlx_vector_array_free(inputs);
+        mlx_sys::mlx_vector_array_free(outputs);
+        mlx_sys::mlx_stream_free(stream);
+
+        Ok((
+            Array::from_ptr(q_res),
+            Array::from_ptr(k_res),
+            Array::from_ptr(v_res),
+        ))
+    }
+}
+
+/// Fused QKV split + optional non-traditional RoPE + transpose to `[B, n_heads, L, head_dim]`.
+pub fn fused_qkv_split_transpose(
+    qkv: &Array,
+    n_heads: i32,
+    head_dim: i32,
+    rope_offset: i32,
+    rope_theta: Option<f32>,
+) -> Result<(Array, Array, Array), Exception> {
+    let kernel = QKV_SPLIT_TRANSPOSE_KERNEL.get_or_init(|| {
+        build_metal_kernel(
+            "fused_qkv_split_transpose",
+            &["qkv", "params"],
+            &["q_out", "k_out", "v_out"],
+            QKV_SPLIT_TRANSPOSE_SOURCE,
+        )
+    });
+
+    let shape = qkv.shape();
+    if shape.len() != 3 {
+        return Err(Exception::custom("fused_qkv_split_transpose expects 3D [B, L, 3*H*D]"));
+    }
+    let b = shape[0];
+    let l = shape[1];
+    let dtype: u32 = qkv.dtype().into();
+    let (do_rope, theta) = match rope_theta {
+        Some(t) => (1i32, t),
+        None => (0i32, 10000.0f32),
+    };
+    let params = Array::from_slice(&[l, rope_offset, do_rope], &[3]);
+
+    unsafe {
+        let stream = mlx_sys::mlx_default_gpu_stream_new();
+        let config = mlx_sys::mlx_fast_metal_kernel_config_new();
+
+        let t_name = CString::new("T").unwrap();
+        mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_dtype(config, t_name.as_ptr(), dtype);
+        let nh_name = CString::new("n_heads").unwrap();
+        mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_int(config, nh_name.as_ptr(), n_heads);
+        let hd_name = CString::new("head_dim").unwrap();
+        mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_int(config, hd_name.as_ptr(), head_dim);
+        let th_name = CString::new("theta_bits").unwrap();
+        mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_int(
+            config, th_name.as_ptr(), theta.to_bits() as i32,
+        );
+
+        let num_tgs = b * l * 3 * n_heads;
+        mlx_sys::mlx_fast_metal_kernel_config_set_grid(config, num_tgs * 32, 1, 1);
+        mlx_sys::mlx_fast_metal_kernel_config_set_thread_group(config, 32, 1, 1);
+
+        let out_shape = [b, n_heads, l, head_dim];
+        mlx_sys::mlx_fast_metal_kernel_config_add_output_arg(config, out_shape.as_ptr(), 4, dtype);
+        mlx_sys::mlx_fast_metal_kernel_config_add_output_arg(config, out_shape.as_ptr(), 4, dtype);
+        mlx_sys::mlx_fast_metal_kernel_config_add_output_arg(config, out_shape.as_ptr(), 4, dtype);
+
+        let inputs = mlx_sys::mlx_vector_array_new();
+        mlx_sys::mlx_vector_array_append_value(inputs, qkv.as_ptr());
+        mlx_sys::mlx_vector_array_append_value(inputs, params.as_ptr());
+
+        let mut outputs = mlx_sys::mlx_vector_array_new();
+        let ret = mlx_sys::mlx_fast_metal_kernel_apply(
+            &mut outputs, kernel.kernel, inputs, config, stream,
+        );
+        if ret != 0 {
+            mlx_sys::mlx_fast_metal_kernel_config_free(config);
+            mlx_sys::mlx_vector_array_free(inputs);
+            mlx_sys::mlx_vector_array_free(outputs);
+            mlx_sys::mlx_stream_free(stream);
+            return Err(Exception::custom("fused_qkv_split_transpose kernel failed"));
+        }
+
+        let mut q_res = mlx_sys::mlx_array_new();
+        let mut k_res = mlx_sys::mlx_array_new();
+        let mut v_res = mlx_sys::mlx_array_new();
+        mlx_sys::mlx_vector_array_get(&mut q_res, outputs, 0);
+        mlx_sys::mlx_vector_array_get(&mut k_res, outputs, 1);
+        mlx_sys::mlx_vector_array_get(&mut v_res, outputs, 2);
+
+        mlx_sys::mlx_fast_metal_kernel_config_free(config);
+        mlx_sys::mlx_vector_array_free(inputs);
+        mlx_sys::mlx_vector_array_free(outputs);
+        mlx_sys::mlx_stream_free(stream);
+
+        Ok((
+            Array::from_ptr(q_res),
+            Array::from_ptr(k_res),
+            Array::from_ptr(v_res),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlx_rs::{builder::Builder, module::Module, nn, ops::indexing::IndexOp};
+
+    #[test]
+    fn test_fused_residual_rmsnorm_parity() {
+        mlx_rs::random::seed(11).unwrap();
+        let x = mlx_rs::random::normal::<f32>(&[2, 5, 1024], None, None, None).unwrap();
+        let res = mlx_rs::random::normal::<f32>(&[2, 5, 1024], None, None, None).unwrap();
+        let w = mlx_rs::random::normal::<f32>(&[1024], None, None, None).unwrap();
+        let (h, n) = fused_residual_rmsnorm(&x, &res, &w, 1e-6).unwrap();
+        let h_ref = x.add(&res).unwrap();
+        let n_ref = mlx_rs::fast::rms_norm(&h_ref, &w, 1e-6).unwrap();
+        let err_h = h.subtract(&h_ref).unwrap().abs().unwrap().max(None).unwrap();
+        let err_n = n.subtract(&n_ref).unwrap().abs().unwrap().max(None).unwrap();
+        mlx_rs::transforms::eval([&err_h, &err_n]).unwrap();
+        assert!(err_h.item::<f32>() < 1e-5);
+        assert!(err_n.item::<f32>() < 1e-4);
+    }
+
+    #[test]
+    fn test_fused_swiglu_split_parity() {
+        mlx_rs::random::seed(12).unwrap();
+        let gu = mlx_rs::random::normal::<f32>(&[2, 4, 2048], None, None, None).unwrap();
+        let out = fused_swiglu_split(&gu).unwrap();
+        let g = gu.index((.., .., ..1024));
+        let u = gu.index((.., .., 1024..));
+        let out_ref = nn::silu(&g).unwrap().multiply(&u).unwrap();
+        let err = out.subtract(&out_ref).unwrap().abs().unwrap().max(None).unwrap();
+        err.eval().unwrap();
+        assert!(err.item::<f32>() < 1e-5);
+    }
+
+    #[test]
+    fn test_fused_qkv_qknorm_rope_parity() {
+        mlx_rs::random::seed(13).unwrap();
+        let (b, l, nh, nkv, hd) = (2i32, 4i32, 16i32, 8i32, 128i32);
+        let qkv = mlx_rs::random::normal::<f32>(&[b, l, (nh + 2 * nkv) * hd], None, None, None).unwrap();
+        let qw = mlx_rs::random::normal::<f32>(&[hd], None, None, None).unwrap();
+        let kw = mlx_rs::random::normal::<f32>(&[hd], None, None, None).unwrap();
+        let (q, k, v) = fused_qkv_qknorm_rope(&qkv, &qw, &kw, nh, nkv, hd, 7, 1_000_000.0, 1e-6).unwrap();
+
+        let qd = nh * hd;
+        let kvd = nkv * hd;
+        let mut rope = nn::RopeBuilder::new(hd).base(1_000_000.0_f32).build().unwrap();
+        let q_r = mlx_rs::fast::rms_norm(
+            &qkv.index((.., .., ..qd)).reshape(&[b, l, nh, hd]).unwrap().transpose_axes(&[0, 2, 1, 3]).unwrap(),
+            &qw, 1e-6,
+        ).unwrap();
+        let q_ref = rope.forward(nn::RopeInputBuilder::new(&q_r).offset(7).build().unwrap()).unwrap();
+        let k_r = mlx_rs::fast::rms_norm(
+            &qkv.index((.., .., qd..qd + kvd)).reshape(&[b, l, nkv, hd]).unwrap().transpose_axes(&[0, 2, 1, 3]).unwrap(),
+            &kw, 1e-6,
+        ).unwrap();
+        let k_ref = rope.forward(nn::RopeInputBuilder::new(&k_r).offset(7).build().unwrap()).unwrap();
+        let v_ref = qkv.index((.., .., qd + kvd..)).reshape(&[b, l, nkv, hd]).unwrap().transpose_axes(&[0, 2, 1, 3]).unwrap();
+
+        let eq = q.subtract(&q_ref).unwrap().abs().unwrap().max(None).unwrap();
+        let ek = k.subtract(&k_ref).unwrap().abs().unwrap().max(None).unwrap();
+        let ev = v.subtract(&v_ref).unwrap().abs().unwrap().max(None).unwrap();
+        mlx_rs::transforms::eval([&eq, &ek, &ev]).unwrap();
+        assert!(eq.item::<f32>() < 1e-4, "q err={}", eq.item::<f32>());
+        assert!(ek.item::<f32>() < 1e-4, "k err={}", ek.item::<f32>());
+        assert!(ev.item::<f32>() < 1e-6, "v err={}", ev.item::<f32>());
+    }
 
     #[test]
     fn test_flash_attention_decode() {
