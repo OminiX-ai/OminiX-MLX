@@ -27,6 +27,7 @@ members = [
     # OminiX shared utilities
     "mlx-rs-core",
     "jaccl-a2a",
+    "ominix-ops",
     # Backend-agnostic core crates
     "qwen3-tts-core",
     # FFI bindings (only built when targeting GGML/Ascend)
@@ -77,6 +78,7 @@ mlx-internal-macros = { version = "1.0", path = "mlx-rs/mlx-internal-macros" }
 mlx-rs = { version = "1.0", path = "mlx-rs" }
 mlx-lm-utils = { version = "1.0", path = "mlx-rs/mlx-lm-utils" }
 mlx-rs-core = { version = "1.0", path = "mlx-rs-core" }
+ominix-ops = { version = "1.2.0", path = "ominix-ops" }
 
 # external dependencies
 thiserror = "2"

@@ -1,0 +1,20 @@
+[package]
+name = "ominix-ops"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Shared Metal 4 / NAX fused operators, custom kernel dispatcher, and JACCL TB5 RDMA distributed primitives for OminiX-MLX"
+
+[features]
+default = ["jaccl-a2a"]
+jaccl-a2a = ["dep:jaccl-a2a"]
+
+[dependencies]
+mlx-rs = { path = "../mlx-rs", features = ["metal", "accelerate"] }
+mlx-sys = { path = "../mlx-rs/mlx-sys" }
+jaccl-a2a = { path = "../jaccl-a2a", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
