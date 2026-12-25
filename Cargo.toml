@@ -26,6 +26,7 @@ members = [
     "mlx-rs/mlx-tests",
     # OminiX shared utilities
     "mlx-rs-core",
+    "jaccl-a2a",
     # Backend-agnostic core crates
     "qwen3-tts-core",
     # FFI bindings (only built when targeting GGML/Ascend)
@@ -42,6 +43,7 @@ members = [
     "mixtral-mlx",
     "mistral-mlx",
     "qwen-image-mlx",
+    "qwen-image21-mlx",
     "gpt-sovits-mlx",
     "step-audio2-mlx",
     "glm-4.7-flash-mlx",

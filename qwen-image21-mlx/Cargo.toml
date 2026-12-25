@@ -1,0 +1,28 @@
+[package]
+name = "qwen-image21-mlx"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "4-Mac Apple Silicon Qwen-Image-2.1 (Metal 4 NAX W8A8 + Prefix KV Cache + Ulysses SP INT8 A2A + Parallel Spatial-Strip VAE)"
+
+[dependencies]
+jaccl-a2a = { path = "../jaccl-a2a" }
+mlx-rs = { path = "../mlx-rs", features = ["metal", "accelerate", "safetensors"] }
+mlx-sys = { path = "../mlx-rs/mlx-sys" }
+mlx-rs-core = { path = "../mlx-rs-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokenizers = "0.21"
+half = "2"
+image = "0.25"
+
+[[bin]]
+name = "qwen-image21"
+path = "src/bin/qwen_image21.rs"
+
+[[bin]]
+name = "qwen-image21-daemon"
+path = "src/bin/daemon.rs"

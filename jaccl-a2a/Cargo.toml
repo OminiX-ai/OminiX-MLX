@@ -1,0 +1,12 @@
+[package]
+name = "jaccl-a2a"
+version = "0.1.0"
+edition = "2021"
+description = "Native C++ dual-wire Thunderbolt 5 RDMA concurrent All-to-All and Broadcast for MLX JACCL clusters"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+
+[[bin]]
+name = "jaccl-a2a-bench"
+path = "src/bin/jaccl_a2a_bench.rs"
