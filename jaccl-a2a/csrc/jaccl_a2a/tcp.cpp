@@ -114,8 +114,8 @@ void TCPSocket::listen(const char* tag, const address_t& addr) {
     throw std::runtime_error(msg.str());
   }
 
-  // Prepare waiting for connections
-  success = ::listen(sock_, 0);
+  // Prepare waiting for connections (backlog >= 128 so simultaneous peer SYNs are never dropped on macOS)
+  success = ::listen(sock_, 128);
   if (success < 0) {
     std::ostringstream msg;
     msg << tag << " Couldn't listen (error: " << errno << ")";
@@ -183,6 +183,9 @@ TCPSocket TCPSocket::connect(
     if (success == 0) {
       break;
     }
+    int last_err = errno;
+    close(sock);
+    errno = last_err;
 
     if (cb != nullptr) {
       cb(attempt, wait);
