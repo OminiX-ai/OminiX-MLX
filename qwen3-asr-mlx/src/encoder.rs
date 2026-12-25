@@ -109,7 +109,7 @@ impl SinusoidalPositionEmbedding {
     }
 }
 
-/// Multi-head attention for audio encoder (with bias).
+/// Multi-head attention for audio encoder (with bias and merged QKV fast path).
 #[derive(Debug, Clone, ModuleParameters)]
 pub struct AudioAttention {
     #[param]
@@ -120,6 +120,9 @@ pub struct AudioAttention {
     pub v_proj: nn::Linear,
     #[param]
     pub out_proj: nn::Linear,
+
+    /// Merged Q+K+V projection populated after weight load (1 matmul + fused split).
+    pub fused_qkv_proj: Option<nn::Linear>,
 
     num_heads: i32,
     head_dim: i32,
@@ -137,10 +140,41 @@ impl AudioAttention {
             k_proj: nn::LinearBuilder::new(embed_dim, embed_dim).bias(true).build()?,
             v_proj: nn::LinearBuilder::new(embed_dim, embed_dim).bias(true).build()?,
             out_proj: nn::LinearBuilder::new(embed_dim, embed_dim).bias(true).build()?,
+            fused_qkv_proj: None,
             num_heads,
             head_dim,
             scale: (head_dim as f32).powf(-0.5),
         })
+    }
+
+    pub fn finalize_fused_qkv(&mut self) -> std::result::Result<(), mlx_rs::error::Exception> {
+        let w = mlx_rs::ops::concatenate_axis(
+            &[
+                self.q_proj.weight.as_ref(),
+                self.k_proj.weight.as_ref(),
+                self.v_proj.weight.as_ref(),
+            ],
+            0,
+        )?;
+        let b = match (
+            self.q_proj.bias.as_ref(),
+            self.k_proj.bias.as_ref(),
+            self.v_proj.bias.as_ref(),
+        ) {
+            (Some(qb), Some(kb), Some(vb)) => {
+                Some(mlx_rs::ops::concatenate_axis(&[qb, kb, vb], 0)?)
+            }
+            _ => None,
+        };
+        let merged = nn::Linear {
+            weight: mlx_rs::module::Param::new(w),
+            bias: mlx_rs::module::Param::new(b),
+        };
+        mlx_rs::transforms::eval(
+            std::iter::once(merged.weight.as_ref()).chain(merged.bias.as_ref().into_iter()),
+        )?;
+        self.fused_qkv_proj = Some(merged);
+        Ok(())
     }
 
     pub fn forward_attn(
@@ -151,25 +185,29 @@ impl AudioAttention {
         let shape = x.shape();
         let (bsz, seq_len) = (shape[0], shape[1]);
 
-        let q = self.q_proj.forward(x)?.multiply(&Array::from(self.scale))?;
-        let k = self.k_proj.forward(x)?;
-        let v = self.v_proj.forward(x)?;
+        let (q, k, v) = if let Some(qkv_proj) = &mut self.fused_qkv_proj {
+            let qkv = qkv_proj.forward(x)?;
+            mlx_rs_core::fused_qkv_split_transpose(&qkv, self.num_heads, self.head_dim, 0, None)?
+        } else {
+            let q = self.q_proj.forward(x)?
+                .reshape(&[bsz, seq_len, self.num_heads, self.head_dim])?
+                .transpose_axes(&[0, 2, 1, 3])?;
+            let k = self.k_proj.forward(x)?
+                .reshape(&[bsz, seq_len, self.num_heads, self.head_dim])?
+                .transpose_axes(&[0, 2, 1, 3])?;
+            let v = self.v_proj.forward(x)?
+                .reshape(&[bsz, seq_len, self.num_heads, self.head_dim])?
+                .transpose_axes(&[0, 2, 1, 3])?;
+            (q, k, v)
+        };
 
-        let q = q.reshape(&[bsz, seq_len, self.num_heads, self.head_dim])?
-            .transpose_axes(&[0, 2, 1, 3])?;
-        let k = k.reshape(&[bsz, seq_len, self.num_heads, self.head_dim])?
-            .transpose_axes(&[0, 2, 1, 3])?;
-        let v = v.reshape(&[bsz, seq_len, self.num_heads, self.head_dim])?
-            .transpose_axes(&[0, 2, 1, 3])?;
-
-        // scale=1.0 because we already scaled q
         let attn_out = match mask {
             Some(m) => mlx_rs::fast::scaled_dot_product_attention(
-                q, k, v, 1.0,
+                q, k, v, self.scale,
                 mlx_rs::fast::ScaledDotProductAttentionMask::Array(m),
             )?,
             None => mlx_rs::fast::scaled_dot_product_attention(
-                q, k, v, 1.0,
+                q, k, v, self.scale,
                 None::<mlx_rs::fast::ScaledDotProductAttentionMask>,
             )?,
         };

@@ -324,6 +324,10 @@ impl Qwen3ASR {
             }
             eval(params.values().map(|v| &**v))?;
         }
+        // Merge Q/K/V weights into a single QKV linear per AudioEncoder layer
+        for layer in &mut audio_tower.layers {
+            layer.self_attn.finalize_fused_qkv()?;
+        }
 
         // Build text decoder
         let text_model = if let Some(ref qc) = config.quantization {
@@ -348,6 +352,39 @@ impl Qwen3ASR {
         })
     }
 
+    /// Helper: merge quantized linear projections along output axis 0.
+    fn merge_quantized_linears(
+        weights: &HashMap<String, Array>,
+        prefixes: &[String],
+        group_size: i32,
+        bits: i32,
+    ) -> Result<nn::QuantizedLinear> {
+        let mut ws = Vec::with_capacity(prefixes.len());
+        let mut ss = Vec::with_capacity(prefixes.len());
+        let mut bs = Vec::with_capacity(prefixes.len());
+        for p in prefixes {
+            ws.push(get_weight(weights, &format!("{p}.weight"))?);
+            ss.push(get_weight(weights, &format!("{p}.scales"))?);
+            bs.push(get_weight(weights, &format!("{p}.biases"))?);
+        }
+        let w_refs: Vec<&Array> = ws.iter().collect();
+        let s_refs: Vec<&Array> = ss.iter().collect();
+        let b_refs: Vec<&Array> = bs.iter().collect();
+        let inner = nn::Linear {
+            weight: Param::new(mlx_rs::ops::concatenate_axis(&w_refs, 0)?),
+            bias: Param::new(None),
+        };
+        let mut ql = nn::QuantizedLinear {
+            group_size,
+            bits,
+            scales: Param::new(mlx_rs::ops::concatenate_axis(&s_refs, 0)?),
+            biases: Param::new(mlx_rs::ops::concatenate_axis(&b_refs, 0)?),
+            inner,
+        };
+        ql.freeze_parameters(true);
+        Ok(ql)
+    }
+
     /// Build quantized text decoder from weight HashMap.
     fn build_quantized_text_model(
         config: &QwenConfig,
@@ -362,20 +399,67 @@ impl Qwen3ASR {
         for i in 0..config.num_hidden_layers {
             let prefix = format!("model.layers.{}", i);
 
+            let fused_qkv = Self::merge_quantized_linears(
+                weights,
+                &[
+                    format!("{prefix}.self_attn.q_proj"),
+                    format!("{prefix}.self_attn.k_proj"),
+                    format!("{prefix}.self_attn.v_proj"),
+                ],
+                group_size,
+                bits,
+            )?;
+            let fused_gate_up = Self::merge_quantized_linears(
+                weights,
+                &[
+                    format!("{prefix}.mlp.gate_proj"),
+                    format!("{prefix}.mlp.up_proj"),
+                ],
+                group_size,
+                bits,
+            )?;
+            eval([
+                fused_qkv.inner.weight.as_ref(),
+                fused_qkv.scales.as_ref(),
+                fused_qkv.biases.as_ref(),
+                fused_gate_up.inner.weight.as_ref(),
+                fused_gate_up.scales.as_ref(),
+                fused_gate_up.biases.as_ref(),
+            ])?;
+
+            let dummy_lin = || {
+                MaybeQuantized::Original(nn::Linear {
+                    weight: Param::new(Array::from_slice(&[0.0f32], &[1, 1])),
+                    bias: Param::new(None),
+                })
+            };
+
             let attention = QwenAttention {
                 n_heads: config.num_attention_heads,
                 n_kv_heads: config.num_key_value_heads,
                 head_dim: config.head_dim,
                 scale: (config.head_dim as f32).powf(-0.5),
-                q_proj: MaybeQuantized::Quantized(make_quantized_linear(
-                    weights, &format!("{}.self_attn.q_proj", prefix), group_size, bits
-                )?),
-                k_proj: MaybeQuantized::Quantized(make_quantized_linear(
-                    weights, &format!("{}.self_attn.k_proj", prefix), group_size, bits
-                )?),
-                v_proj: MaybeQuantized::Quantized(make_quantized_linear(
-                    weights, &format!("{}.self_attn.v_proj", prefix), group_size, bits
-                )?),
+                q_proj: if config.rope_scaling.is_some() {
+                    MaybeQuantized::Quantized(make_quantized_linear(
+                        weights, &format!("{prefix}.self_attn.q_proj"), group_size, bits
+                    )?)
+                } else {
+                    dummy_lin()
+                },
+                k_proj: if config.rope_scaling.is_some() {
+                    MaybeQuantized::Quantized(make_quantized_linear(
+                        weights, &format!("{prefix}.self_attn.k_proj"), group_size, bits
+                    )?)
+                } else {
+                    dummy_lin()
+                },
+                v_proj: if config.rope_scaling.is_some() {
+                    MaybeQuantized::Quantized(make_quantized_linear(
+                        weights, &format!("{prefix}.self_attn.v_proj"), group_size, bits
+                    )?)
+                } else {
+                    dummy_lin()
+                },
                 o_proj: MaybeQuantized::Quantized(make_quantized_linear(
                     weights, &format!("{}.self_attn.o_proj", prefix), group_size, bits
                 )?),
@@ -394,18 +478,19 @@ impl Qwen3ASR {
                     &rope_scaling_map,
                     config.max_position_embeddings,
                 )?,
+                fused_qkv_proj: Some(MaybeQuantized::Quantized(fused_qkv)),
+                rope_theta: config.rope_theta,
+                qk_norm_eps: config.rms_norm_eps,
+                has_rope_scaling: config.rope_scaling.is_some(),
             };
 
             let mlp = QwenMLP {
-                gate_proj: MaybeQuantized::Quantized(make_quantized_linear(
-                    weights, &format!("{}.mlp.gate_proj", prefix), group_size, bits
-                )?),
+                gate_proj: dummy_lin(),
                 down_proj: MaybeQuantized::Quantized(make_quantized_linear(
                     weights, &format!("{}.mlp.down_proj", prefix), group_size, bits
                 )?),
-                up_proj: MaybeQuantized::Quantized(make_quantized_linear(
-                    weights, &format!("{}.mlp.up_proj", prefix), group_size, bits
-                )?),
+                up_proj: dummy_lin(),
+                fused_gate_up_proj: Some(MaybeQuantized::Quantized(fused_gate_up)),
             };
 
             let block = QwenBlock {
@@ -473,6 +558,35 @@ impl Qwen3ASR {
                 expected - loaded);
         }
         eval(params.values().map(|v| &**v))?;
+        // Also populate fused QKV and GateUp weights for non-quantized models
+        for layer in &mut model.layers {
+            if let (
+                MaybeQuantized::Original(q),
+                MaybeQuantized::Original(k),
+                MaybeQuantized::Original(v),
+            ) = (&layer.self_attn.q_proj, &layer.self_attn.k_proj, &layer.self_attn.v_proj)
+            {
+                let w = mlx_rs::ops::concatenate_axis(
+                    &[q.weight.as_ref(), k.weight.as_ref(), v.weight.as_ref()],
+                    0,
+                )?;
+                eval([&w])?;
+                layer.self_attn.fused_qkv_proj = Some(MaybeQuantized::Original(nn::Linear {
+                    weight: Param::new(w),
+                    bias: Param::new(None),
+                }));
+            }
+            if let (MaybeQuantized::Original(g), MaybeQuantized::Original(u)) =
+                (&layer.mlp.gate_proj, &layer.mlp.up_proj)
+            {
+                let w = mlx_rs::ops::concatenate_axis(&[g.weight.as_ref(), u.weight.as_ref()], 0)?;
+                eval([&w])?;
+                layer.mlp.fused_gate_up_proj = Some(MaybeQuantized::Original(nn::Linear {
+                    weight: Param::new(w),
+                    bias: Param::new(None),
+                }));
+            }
+        }
         Ok(model)
     }
 
@@ -979,7 +1093,10 @@ impl Qwen3ASR {
         }
     }
 
-    /// Autoregressive text generation.
+    /// Autoregressive text generation with `async_eval` GPU pipelining.
+    ///
+    /// Submits step `t+1` to the Metal queue using the GPU-resident token from step `t`
+    /// BEFORE reading `token[t]` on CPU, keeping the GPU 100% busy between decode steps.
     fn generate(
         &mut self,
         inputs_embeds: &Array,
@@ -989,27 +1106,44 @@ impl Qwen3ASR {
         let mut tokens: Vec<i32> = Vec::new();
         let eos_tokens = &self.eos_token_ids;
 
-        // First forward pass with full prompt
+        // Prefill pass -> first sampled token (stays on GPU)
         let hidden_states = self.model.forward_embeddings(inputs_embeds, &mut cache)?;
-
-        // Get logits from last position using tied weights
-        let last_hidden = hidden_states.index((.., -1, ..));
-        let last_hidden = last_hidden.reshape(&[1, 1, self.config.text_config.hidden_size])?;
+        let last_hidden = hidden_states
+            .index((.., -1, ..))
+            .reshape(&[1, 1, self.config.text_config.hidden_size])?;
         let logits = self.model.compute_logits(&last_hidden)?;
+        let mut cur_tok_gpu = Self::sample(&logits.index((.., -1, ..)), config)?
+            .as_dtype(mlx_rs::Dtype::Int32)?;
+        mlx_rs::transforms::async_eval([&cur_tok_gpu])?;
 
-        let last_logits = logits.index((.., -1, ..));
-        let token = Self::sample(&last_logits, config)?;
-        eval([&token])?;
-        let mut token_id = token.item::<i32>();
+        let mut recent_tokens: std::collections::VecDeque<i32> =
+            std::collections::VecDeque::with_capacity(11);
 
-        let mut recent_tokens: std::collections::VecDeque<i32> = std::collections::VecDeque::with_capacity(11);
+        for step in 0..config.max_tokens {
+            // Pipelined GPU lookahead: enqueue step t+1 BEFORE blocking on CPU read of cur_tok_gpu
+            let next_tok_gpu = if step + 1 < config.max_tokens {
+                let tok_2d = cur_tok_gpu.reshape(&[1, 1])?;
+                let h = self.model.get_token_embeddings(&tok_2d)?;
+                let hs = self.model.forward_embeddings(&h, &mut cache)?;
+                let lh = hs
+                    .index((.., -1, ..))
+                    .reshape(&[1, 1, self.config.text_config.hidden_size])?;
+                let lg = self.model.compute_logits(&lh)?;
+                let nt = Self::sample(&lg.index((.., -1, ..)), config)?
+                    .as_dtype(mlx_rs::Dtype::Int32)?;
+                mlx_rs::transforms::async_eval([&nt])?;
+                Some(nt)
+            } else {
+                None
+            };
 
-        for _ in 0..config.max_tokens {
+            eval([&cur_tok_gpu])?;
+            let token_id = cur_tok_gpu.item::<i32>();
+
             if eos_tokens.contains(&token_id) {
                 break;
             }
 
-            // Repetition detection
             recent_tokens.push_back(token_id);
             if recent_tokens.len() > 10 {
                 recent_tokens.pop_front();
@@ -1020,20 +1154,10 @@ impl Qwen3ASR {
 
             tokens.push(token_id);
 
-            // Get embedding for next token
-            let token_array = Array::from_slice(&[token_id], &[1, 1]);
-            let h = self.model.get_token_embeddings(&token_array)?;
-
-            // Forward through decoder
-            let hidden_states = self.model.forward_embeddings(&h, &mut cache)?;
-            let last_hidden = hidden_states.index((.., -1, ..));
-            let last_hidden = last_hidden.reshape(&[1, 1, self.config.text_config.hidden_size])?;
-            let logits = self.model.compute_logits(&last_hidden)?;
-
-            let last_logits = logits.index((.., -1, ..));
-            let token = Self::sample(&last_logits, config)?;
-            eval([&token])?;
-            token_id = token.item::<i32>();
+            match next_tok_gpu {
+                Some(nt) => cur_tok_gpu = nt,
+                None => break,
+            }
         }
 
         // Decode tokens

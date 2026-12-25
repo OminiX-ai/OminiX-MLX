@@ -29,7 +29,10 @@ pub mod utils;
 
 pub use cache::{ConcatKeyValueCache, KVCache, KeyValueCache};
 pub use error::{Error, Result};
-pub use metal_kernels::{flash_attention, fused_modulate, fused_swiglu};
+pub use metal_kernels::{
+    flash_attention, fused_modulate, fused_qkv_qknorm_rope, fused_qkv_split_transpose,
+    fused_residual_rmsnorm, fused_swiglu, fused_swiglu_split,
+};
 pub use sampler::{DefaultSampler, Sampler};
 pub use utils::{
     create_attention_mask, initialize_rope, scaled_dot_product_attention,

@@ -16,7 +16,6 @@ use mlx_rs::{
 
 use crate::config::{CodePredictorConfig, QuantizationConfig, TalkerConfig};
 use crate::error::{Error, Result};
-use crate::sampling::sample_logits;
 use mlx_rs_core::cache::{KVCache, KeyValueCache};
 use mlx_rs_core::utils::{scaled_dot_product_attention, SdpaMask};
 
@@ -29,6 +28,8 @@ pub struct TalkerAttention {
     pub n_kv_heads: i32,
     pub head_dim: i32,
     pub scale: f32,
+    pub rope_theta: f32,
+    pub qk_norm_eps: f32,
     pub rope: nn::Rope,
     /// RoPE position speed factor: >1.0 makes the model's internal clock run faster.
     /// KV cache indexing is unaffected — only the RoPE rotation angles change.
@@ -57,30 +58,6 @@ impl TalkerAttention {
 
         // Batched QKV projection: one matmul instead of three
         let qkv = self.qkv_proj.forward(x)?;
-        let qd = self.q_dim;
-        let kvd = self.kv_dim;
-        let queries = qkv.index((.., .., ..qd));
-        let keys = qkv.index((.., .., qd..(qd + kvd)));
-        let values = qkv.index((.., .., (qd + kvd)..));
-
-        // Reshape to [B, L, heads, head_dim] then transpose to [B, heads, L, head_dim]
-        let mut queries = self
-            .q_norm
-            .forward(
-                &queries
-                    .reshape(&[b, l, self.n_heads, -1])?
-                    .transpose_axes(&[0, 2, 1, 3])?,
-            )?;
-        let mut keys = self
-            .k_norm
-            .forward(
-                &keys
-                    .reshape(&[b, l, self.n_kv_heads, -1])?
-                    .transpose_axes(&[0, 2, 1, 3])?,
-            )?;
-        let values = values
-            .reshape(&[b, l, self.n_kv_heads, -1])?
-            .transpose_axes(&[0, 2, 1, 3])?;
 
         // Apply RoPE with optional speed factor (makes model's internal clock run faster)
         let rope_offset = if (self.rope_speed_factor - 1.0).abs() < 1e-6 {
@@ -88,16 +65,19 @@ impl TalkerAttention {
         } else {
             (cache.offset() as f32 * self.rope_speed_factor) as i32
         };
-        let q_input = nn::RopeInputBuilder::new(&queries)
-            .offset(rope_offset)
-            .build()
-            .unwrap();
-        queries = self.rope.forward(q_input)?;
-        let k_input = nn::RopeInputBuilder::new(&keys)
-            .offset(rope_offset)
-            .build()
-            .unwrap();
-        keys = self.rope.forward(k_input)?;
+
+        // Single fused zero-barrier Metal dispatch: QKV split + Q/K RMSNorm + RoPE + transpose!
+        let (queries, keys, values) = mlx_rs_core::fused_qkv_qknorm_rope(
+            &qkv,
+            &self.q_norm.weight,
+            &self.k_norm.weight,
+            self.n_heads,
+            self.n_kv_heads,
+            self.head_dim,
+            rope_offset,
+            self.rope_theta,
+            self.qk_norm_eps,
+        )?;
 
         // Update KV cache
         let (keys, values) = cache.update_and_fetch(keys, values)?;
@@ -120,21 +100,19 @@ impl TalkerAttention {
 }
 
 // ============================================================================
-// MLP (SwiGLU)
+// MLP (SwiGLU — merged gate_up projection + fused Metal SwiGLU split)
 // ============================================================================
 
 pub struct TalkerMlp {
-    pub gate_proj: MaybeQuantized<nn::Linear>,
-    pub up_proj: MaybeQuantized<nn::Linear>,
+    pub gate_up_proj: MaybeQuantized<nn::Linear>,
     pub down_proj: MaybeQuantized<nn::Linear>,
 }
 
 impl TalkerMlp {
     pub fn forward(&mut self, x: &Array) -> Result<Array> {
-        let gate_raw = self.gate_proj.forward(x)?;
-        let up = self.up_proj.forward(x)?;
-        let activated = mlx_rs_core::fused_swiglu(&up, &gate_raw)
-            .map_err(|e| crate::error::Error::Model(format!("fused_swiglu: {e}")))?;
+        let gate_up = self.gate_up_proj.forward(x)?;
+        let activated = mlx_rs_core::fused_swiglu_split(&gate_up)
+            .map_err(|e| crate::error::Error::Model(format!("fused_swiglu_split: {e}")))?;
         Ok(self.down_proj.forward(&activated)?)
     }
 }
@@ -158,13 +136,29 @@ impl TalkerBlock {
         cache: &mut KVCache,
     ) -> Result<Array> {
         let normed = self.input_layernorm.forward(x)?;
-        let attn_out = self.self_attn.forward(&normed, mask, cache)?;
-        // Fused: h = x + attn_out, normed = rmsnorm(h, weight)
-        let (h, normed) = crate::metal_kernels::fused_residual_rmsnorm(
-            &attn_out, x, &self.post_attention_layernorm.weight,
-        ).map_err(|e| crate::error::Error::Model(format!("fused_residual_rmsnorm: {e}")))?;
-        let mlp_out = self.mlp.forward(&normed)?;
+        let (h, mlp_out) = self.forward_prenormed(x, &normed, mask, cache)?;
         Ok(h.add(mlp_out)?)
+    }
+
+    /// Forward taking pre-normed input, returning `(h_mid, mlp_out)` so the caller can
+    /// fuse `h_mid + mlp_out` with the next block's `input_layernorm` (or final `norm`).
+    pub fn forward_prenormed(
+        &mut self,
+        x: &Array,
+        normed: &Array,
+        mask: Option<&Array>,
+        cache: &mut KVCache,
+    ) -> Result<(Array, Array)> {
+        let attn_out = self.self_attn.forward(normed, mask, cache)?;
+        let (h, post_normed) = mlx_rs_core::fused_residual_rmsnorm(
+            &attn_out,
+            x,
+            &self.post_attention_layernorm.weight,
+            self.post_attention_layernorm.eps,
+        )
+        .map_err(|e| crate::error::Error::Model(format!("fused_residual_rmsnorm: {e}")))?;
+        let mlp_out = self.mlp.forward(&post_normed)?;
+        Ok((h, mlp_out))
     }
 }
 
@@ -203,6 +197,8 @@ pub struct CodePredictorAttention {
     pub n_kv_heads: i32,
     pub head_dim: i32,
     pub scale: f32,
+    pub rope_theta: f32,
+    pub qk_norm_eps: f32,
 
     pub qkv_proj: MaybeQuantized<nn::Linear>,
     pub q_dim: i32,
@@ -225,42 +221,19 @@ impl CodePredictorAttention {
         let l = shape[1];
 
         let qkv = self.qkv_proj.forward(x)?;
-        let qd = self.q_dim;
-        let kvd = self.kv_dim;
-        let queries = qkv.index((.., .., ..qd));
-        let keys = qkv.index((.., .., qd..(qd + kvd)));
-        let values = qkv.index((.., .., (qd + kvd)..));
-
-        let mut queries = self
-            .q_norm
-            .forward(
-                &queries
-                    .reshape(&[b, l, self.n_heads, -1])?
-                    .transpose_axes(&[0, 2, 1, 3])?,
-            )?;
-        let mut keys = self
-            .k_norm
-            .forward(
-                &keys
-                    .reshape(&[b, l, self.n_kv_heads, -1])?
-                    .transpose_axes(&[0, 2, 1, 3])?,
-            )?;
-        let values = values
-            .reshape(&[b, l, self.n_kv_heads, -1])?
-            .transpose_axes(&[0, 2, 1, 3])?;
-
-        // Standard RoPE for code predictor
         let offset = cache.offset();
-        let q_input = nn::RopeInputBuilder::new(&queries)
-            .offset(offset)
-            .build()
-            .unwrap(); // safe: Infallible error type
-        queries = self.rope.forward(q_input)?;
-        let k_input = nn::RopeInputBuilder::new(&keys)
-            .offset(offset)
-            .build()
-            .unwrap(); // safe: Infallible error type
-        keys = self.rope.forward(k_input)?;
+
+        let (queries, keys, values) = mlx_rs_core::fused_qkv_qknorm_rope(
+            &qkv,
+            &self.q_norm.weight,
+            &self.k_norm.weight,
+            self.n_heads,
+            self.n_kv_heads,
+            self.head_dim,
+            offset,
+            self.rope_theta,
+            self.qk_norm_eps,
+        )?;
 
         let (keys, values) = cache.update_and_fetch(keys, values)?;
 
@@ -295,13 +268,27 @@ impl CodePredictorBlock {
         cache: &mut KVCache,
     ) -> Result<Array> {
         let normed = self.input_layernorm.forward(x)?;
-        let attn_out = self.self_attn.forward(&normed, mask, cache)?;
-        // Fused: h = x + attn_out, normed = rmsnorm(h, weight)
-        let (h, normed) = crate::metal_kernels::fused_residual_rmsnorm(
-            &attn_out, x, &self.post_attention_layernorm.weight,
-        ).map_err(|e| crate::error::Error::Model(format!("fused_residual_rmsnorm: {e}")))?;
-        let mlp_out = self.mlp.forward(&normed)?;
+        let (h, mlp_out) = self.forward_prenormed(x, &normed, mask, cache)?;
         Ok(h.add(mlp_out)?)
+    }
+
+    pub fn forward_prenormed(
+        &mut self,
+        x: &Array,
+        normed: &Array,
+        mask: Option<&Array>,
+        cache: &mut KVCache,
+    ) -> Result<(Array, Array)> {
+        let attn_out = self.self_attn.forward(normed, mask, cache)?;
+        let (h, post_normed) = mlx_rs_core::fused_residual_rmsnorm(
+            &attn_out,
+            x,
+            &self.post_attention_layernorm.weight,
+            self.post_attention_layernorm.eps,
+        )
+        .map_err(|e| crate::error::Error::Model(format!("fused_residual_rmsnorm: {e}")))?;
+        let mlp_out = self.mlp.forward(&post_normed)?;
+        Ok((h, mlp_out))
     }
 }
 
@@ -316,79 +303,126 @@ pub struct CodePredictor {
     pub lm_heads: Vec<MaybeQuantized<nn::Linear>>, // 15 heads
     pub small_to_mtp_projection: MaybeQuantized<nn::Linear>,
     pub mtp_proj_bias: Option<Array>,
-    /// Persistent KV caches — reset per time step, not re-allocated.
+    /// Persistent KV caches (step=16 — stays L1/L2 resident, reset per time step).
     caches: Vec<KVCache>,
 }
 
 impl CodePredictor {
-    /// Generate codebooks 1-15 autoregressively for one time step.
-    /// Takes the talker's last hidden state and the codebook-0 embedding (both in talker dim).
-    /// Always uses greedy decoding (argmax) for deterministic sub-code generation.
-    pub fn generate_codes(
+    /// Run the 5-layer CP stack with inter-block fused `residual + rmsnorm` chaining,
+    /// returning the final post-norm hidden state.
+    fn forward_stack(&mut self, input: Array) -> Result<Array> {
+        let n = self.layers.len();
+        if n == 0 {
+            return Ok(self.norm.forward(&input)?);
+        }
+        let mut h = input;
+        let mut normed = self.layers[0].input_layernorm.forward(&h)?;
+        for i in 0..n {
+            let (h_mid, mlp_out) =
+                self.layers[i].forward_prenormed(&h, &normed, None, &mut self.caches[i])?;
+            let (next_h, next_normed) = if i + 1 < n {
+                mlx_rs_core::fused_residual_rmsnorm(
+                    &mlp_out,
+                    &h_mid,
+                    &self.layers[i + 1].input_layernorm.weight,
+                    self.layers[i + 1].input_layernorm.eps,
+                )?
+            } else {
+                mlx_rs_core::fused_residual_rmsnorm(
+                    &mlp_out,
+                    &h_mid,
+                    &self.norm.weight,
+                    self.norm.eps,
+                )?
+            };
+            h = next_h;
+            normed = next_normed;
+        }
+        Ok(normed)
+    }
+
+    /// Generate codebooks 1-15 **entirely on GPU** with ZERO per-step CPU-GPU syncs,
+    /// and simultaneously accumulate the sum of their embeddings `[1, 1, talker_dim]`
+    /// for feeding directly into the next Talker step.
+    ///
+    /// Returns `(codes_gpu: [15] u32, embed_sum: [1, 1, talker_dim])` lazily (caller decides when to eval).
+    pub fn generate_codes_and_embed_sum(
         &mut self,
         talker_hidden: &Array, // [B, 1, talker_hidden_size=2048]
         code0_embed: &Array,   // [B, 1, talker_hidden_size=2048]
-    ) -> Result<Vec<u32>> {
-        let mut codes = Vec::with_capacity(15);
-
-        // Project both to code predictor dimension (2048 → 1024)
-        let mut proj_hidden = self.small_to_mtp_projection.forward(talker_hidden)?;
+    ) -> Result<(Array, Array)> {
+        // Batched projection of [talker_hidden, code0_embed] -> [1, 2, 1024] in 1 matmul!
+        let both = mlx_rs::ops::concatenate_axis(&[talker_hidden, code0_embed], 1)?;
+        let mut prefill_input = self.small_to_mtp_projection.forward(&both)?;
         if let Some(bias) = &self.mtp_proj_bias {
-            proj_hidden = proj_hidden.add(bias)?;
-        }
-        let mut proj_code0 = self.small_to_mtp_projection.forward(code0_embed)?;
-        if let Some(bias) = &self.mtp_proj_bias {
-            proj_code0 = proj_code0.add(bias)?;
+            prefill_input = prefill_input.add(bias)?;
         }
 
-        // Concatenate to form 2-token prefill: [past_hidden, code0_embed]
-        let prefill_input =
-            mlx_rs::ops::concatenate_axis(&[&proj_hidden, &proj_code0], 1)?;
-
-        // Reset persistent KV caches (avoids re-allocation each step)
+        // Reset persistent compact KV caches (step=16, only 16 tokens ever needed!)
         if self.caches.is_empty() {
-            self.caches = (0..self.layers.len()).map(|_| KVCache::new()).collect();
+            self.caches = (0..self.layers.len())
+                .map(|_| KVCache::with_step(16))
+                .collect();
         } else {
             for cache in &mut self.caches {
                 cache.reset();
             }
         }
 
-        // Prefill with 2 tokens — build full lazy graph through layers + norm + head
-        let mut current_output = prefill_input;
-        for (layer, cache) in self.layers.iter_mut().zip(self.caches.iter_mut()) {
-            current_output = layer.forward(&current_output, None, cache)?;
-        }
-        let normed = self.norm.forward(&current_output)?;
-        use mlx_rs::ops::indexing::IndexOp;
+        let mut token_arrs: Vec<Array> = Vec::with_capacity(15);
+
+        // Step 0: 2-token prefill -> codebook 1
+        let normed = self.forward_stack(prefill_input)?;
         let last_normed = normed.index((.., -1.., ..));
         let logits = self.lm_heads[0].forward(&last_normed)?;
-        // Single eval: triggers prefill + norm + logits + argmax in one GPU dispatch
-        let token = mlx_rs::ops::indexing::argmax_axis(&logits.squeeze()?, -1, None)?;
-        eval(std::iter::once(&token))?;
-        codes.push(token.item::<u32>());
+        let mut prev_tok = mlx_rs::ops::indexing::argmax_axis(&logits.squeeze()?, -1, None)?
+            .reshape(&[1, 1])?;
+        token_arrs.push(prev_tok.reshape(&[1])?);
 
-        // Autoregressive for codebooks 2-15: one eval per group (down from 3)
+        // Steps 1..14: stay 100% on GPU (ZERO eval / CPU sync!), accumulating codec_1_15 embed sum
+        let mut embed_sum: Option<Array> = None;
         for g in 1..15 {
-            let token_arr = Array::from_slice(&[codes[g - 1] as i32], &[1, 1]);
-            let embed = self.codec_embeddings[g - 1].forward(&token_arr)?;
+            let embed = self.codec_embeddings[g - 1].forward(&prev_tok)?; // [1, 1, 2048]
+            embed_sum = Some(match embed_sum {
+                Some(acc) => acc.add(&embed)?,
+                None => embed.clone(),
+            });
+
             let mut current_input = self.small_to_mtp_projection.forward(&embed)?;
             if let Some(bias) = &self.mtp_proj_bias {
                 current_input = current_input.add(bias)?;
             }
 
-            for (layer, cache) in self.layers.iter_mut().zip(self.caches.iter_mut()) {
-                current_input = layer.forward(&current_input, None, cache)?;
-            }
-            // Build full lazy graph: layers + norm + head + argmax → single eval
-            let normed = self.norm.forward(&current_input)?;
+            let normed = self.forward_stack(current_input)?;
             let logits = self.lm_heads[g].forward(&normed)?;
-            let token = mlx_rs::ops::indexing::argmax_axis(&logits.squeeze()?, -1, None)?;
-            eval(std::iter::once(&token))?;
-            codes.push(token.item::<u32>());
+            prev_tok = mlx_rs::ops::indexing::argmax_axis(&logits.squeeze()?, -1, None)?
+                .reshape(&[1, 1])?;
+            token_arrs.push(prev_tok.reshape(&[1])?);
         }
 
-        Ok(codes)
+        // Final codebook (g=14) embedding added into embed_sum so Talker needs zero redundant lookup
+        let last_embed = self.codec_embeddings[14].forward(&prev_tok)?;
+        let total_embed_sum = match embed_sum {
+            Some(acc) => acc.add(&last_embed)?,
+            None => last_embed,
+        };
+
+        let refs: Vec<&Array> = token_arrs.iter().collect();
+        let codes_gpu = mlx_rs::ops::concatenate_axis(&refs, 0)?; // [15]
+        Ok((codes_gpu, total_embed_sum))
+    }
+
+    /// Generate codebooks 1-15 autoregressively for one time step.
+    /// Runs all 15 sub-steps on GPU with ONE single sync instead of 15.
+    pub fn generate_codes(
+        &mut self,
+        talker_hidden: &Array,
+        code0_embed: &Array,
+    ) -> Result<Vec<u32>> {
+        let (codes_gpu, _) = self.generate_codes_and_embed_sum(talker_hidden, code0_embed)?;
+        let codes_u32 = codes_gpu.as_dtype(mlx_rs::Dtype::Uint32)?;
+        eval(std::iter::once(&codes_u32))?;
+        Ok(codes_u32.as_slice::<u32>().to_vec())
     }
 }
 
@@ -458,11 +492,40 @@ impl Talker {
             None
         };
 
-        for (layer, cache) in self.layers.iter_mut().zip(self.caches.iter_mut()) {
-            h = layer.forward(&h, mask.as_ref(), cache)?;
-        }
+        // Inter-block chained fused residual + rmsnorm across all 28 Talker layers + final norm
+        let n = self.layers.len();
+        let normed = if n == 0 {
+            self.norm.forward(&h)?
+        } else {
+            let mut cur_normed = self.layers[0].input_layernorm.forward(&h)?;
+            for i in 0..n {
+                let (h_mid, mlp_out) = self.layers[i].forward_prenormed(
+                    &h,
+                    &cur_normed,
+                    mask.as_ref(),
+                    &mut self.caches[i],
+                )?;
+                let (next_h, next_normed) = if i + 1 < n {
+                    mlx_rs_core::fused_residual_rmsnorm(
+                        &mlp_out,
+                        &h_mid,
+                        &self.layers[i + 1].input_layernorm.weight,
+                        self.layers[i + 1].input_layernorm.eps,
+                    )?
+                } else {
+                    mlx_rs_core::fused_residual_rmsnorm(
+                        &mlp_out,
+                        &h_mid,
+                        &self.norm.weight,
+                        self.norm.eps,
+                    )?
+                };
+                h = next_h;
+                cur_normed = next_normed;
+            }
+            cur_normed
+        };
 
-        let normed = self.norm.forward(&h)?;
         let logits = self.codec_head.forward(&normed)?;
 
         // Return normed hidden (not pre-norm h) — code predictor needs post-norm hidden
@@ -1188,6 +1251,8 @@ fn load_talker_attention(
         n_kv_heads: config.num_key_value_heads,
         head_dim: config.head_dim,
         scale: (config.head_dim as f32).sqrt().recip(),
+        rope_theta: config.rope_theta,
+        qk_norm_eps: config.rms_norm_eps,
         rope,
         rope_speed_factor: 1.0,
         qkv_proj,
@@ -1199,14 +1264,57 @@ fn load_talker_attention(
     })
 }
 
+/// Merge gate_proj + up_proj into a single batched linear layer along output dim (axis 0).
+fn merge_gate_up_projections(
+    weights: &HashMap<String, Array>,
+    prefix: &str,
+    quant: Option<&QuantizationConfig>,
+) -> Result<MaybeQuantized<nn::Linear>> {
+    use mlx_rs::ops::concatenate_axis;
+
+    if let Some(q) = quant {
+        let g_w = get_weight(weights, &format!("{prefix}.gate_proj.weight"))?;
+        let u_w = get_weight(weights, &format!("{prefix}.up_proj.weight"))?;
+        let g_s = get_weight(weights, &format!("{prefix}.gate_proj.scales"))?;
+        let u_s = get_weight(weights, &format!("{prefix}.up_proj.scales"))?;
+        let g_b = get_weight(weights, &format!("{prefix}.gate_proj.biases"))?;
+        let u_b = get_weight(weights, &format!("{prefix}.up_proj.biases"))?;
+
+        let merged_w = concatenate_axis(&[&g_w, &u_w], 0)?;
+        let merged_s = concatenate_axis(&[&g_s, &u_s], 0)?;
+        let merged_b = concatenate_axis(&[&g_b, &u_b], 0)?;
+
+        let inner = nn::Linear {
+            weight: Param::new(merged_w),
+            bias: Param::new(None),
+        };
+        let mut ql = nn::QuantizedLinear {
+            group_size: q.group_size,
+            bits: q.bits,
+            scales: Param::new(merged_s),
+            biases: Param::new(merged_b),
+            inner,
+        };
+        ql.freeze_parameters(true);
+        Ok(MaybeQuantized::Quantized(ql))
+    } else {
+        let g_w = get_weight(weights, &format!("{prefix}.gate_proj.weight"))?;
+        let u_w = get_weight(weights, &format!("{prefix}.up_proj.weight"))?;
+        let merged_w = concatenate_axis(&[&g_w, &u_w], 0)?;
+        Ok(MaybeQuantized::Original(nn::Linear {
+            weight: Param::new(merged_w),
+            bias: Param::new(None),
+        }))
+    }
+}
+
 fn load_mlp(
     weights: &HashMap<String, Array>,
     prefix: &str,
     quant: Option<&QuantizationConfig>,
 ) -> Result<TalkerMlp> {
     Ok(TalkerMlp {
-        gate_proj: load_maybe_quantized(weights, &format!("{prefix}.gate_proj"), quant)?,
-        up_proj: load_maybe_quantized(weights, &format!("{prefix}.up_proj"), quant)?,
+        gate_up_proj: merge_gate_up_projections(weights, prefix, quant)?,
         down_proj: load_maybe_quantized(weights, &format!("{prefix}.down_proj"), quant)?,
     })
 }
@@ -1232,6 +1340,8 @@ fn load_code_predictor_attention(
         n_kv_heads: config.num_key_value_heads,
         head_dim,
         scale: (head_dim as f32).sqrt().recip(),
+        rope_theta: config.rope_theta,
+        qk_norm_eps: config.rms_norm_eps(),
         qkv_proj,
         q_dim,
         kv_dim,
