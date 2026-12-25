@@ -1,0 +1,31 @@
+[package]
+name = "mistral5-mlx"
+version = "0.1.0"
+edition = "2021"
+description = "Native MXFP4 Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview + depth-3 MTP) engine on Apple Silicon Metal 4 + 4-Mac TB5 JACCL"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+mlx-rs = { path = "../mlx-rs", features = ["metal", "accelerate"] }
+mlx-sys = { path = "../mlx-rs/mlx-sys" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
+[[bin]]
+name = "mistral5-bench"
+path = "src/bin/bench.rs"
+
+[[bin]]
+name = "mistral5-serve"
+path = "src/bin/serve.rs"
+
+[[bin]]
+name = "mistral5-parity"
+path = "src/bin/parity.rs"
+
+[[bin]]
+name = "mistral5-kbench"
+path = "src/bin/kbench.rs"
