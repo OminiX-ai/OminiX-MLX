@@ -322,81 +322,7 @@ fn handle_http_conn(
     write_http(&mut stream, "404 Not Found", r#"{"error":"not found"}"#);
 }
 
-/// Zero-CPU-idle blocking TCP control channel between Rank 0 and Ranks 1..world-1.
-enum CtrlChan {
-    Master(Vec<TcpStream>),
-    Worker(TcpStream),
-    Single,
-}
-
-impl CtrlChan {
-    fn connect(rank: usize, world: usize, coord_host: &str, ctrl_port: u16) -> Result<Self, Exception> {
-        if world <= 1 {
-            return Ok(Self::Single);
-        }
-        if rank == 0 {
-            let listener = TcpListener::bind(("0.0.0.0", ctrl_port))
-                .map_err(|e| Exception::custom(format!("bind ctrl :{ctrl_port}: {e}")))?;
-            let mut peers = Vec::with_capacity(world - 1);
-            for _ in 1..world {
-                let (s, _) = listener
-                    .accept()
-                    .map_err(|e| Exception::custom(format!("accept ctrl peer: {e}")))?;
-                let _ = s.set_nodelay(true);
-                peers.push(s);
-            }
-            Ok(Self::Master(peers))
-        } else {
-            for attempt in 0..200 {
-                match TcpStream::connect((coord_host, ctrl_port)) {
-                    Ok(s) => {
-                        let _ = s.set_nodelay(true);
-                        return Ok(Self::Worker(s));
-                    }
-                    Err(_) if attempt < 199 => std::thread::sleep(Duration::from_millis(50)),
-                    Err(e) => {
-                        return Err(Exception::custom(format!(
-                            "connect ctrl {coord_host}:{ctrl_port}: {e}"
-                        )))
-                    }
-                }
-            }
-            unreachable!()
-        }
-    }
-
-    fn send_job(&mut self, job: &ClusterJob) -> Result<(), Exception> {
-        if let Self::Master(peers) = self {
-            let bytes = serde_json::to_vec(job)
-                .map_err(|e| Exception::custom(format!("serialize job: {e}")))?;
-            let len_b = (bytes.len() as u32).to_le_bytes();
-            for p in peers.iter_mut() {
-                p.write_all(&len_b)
-                    .and_then(|_| p.write_all(&bytes))
-                    .and_then(|_| p.flush())
-                    .map_err(|e| Exception::custom(format!("send ctrl job: {e}")))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn recv_job(&mut self) -> Result<ClusterJob, Exception> {
-        match self {
-            Self::Worker(s) => {
-                let mut len_b = [0u8; 4];
-                s.read_exact(&mut len_b)
-                    .map_err(|e| Exception::custom(format!("recv ctrl len: {e}")))?;
-                let len = u32::from_le_bytes(len_b) as usize;
-                let mut buf = vec![0u8; len];
-                s.read_exact(&mut buf)
-                    .map_err(|e| Exception::custom(format!("recv ctrl payload: {e}")))?;
-                serde_json::from_slice(&buf)
-                    .map_err(|e| Exception::custom(format!("parse ctrl job: {e}")))
-            }
-            _ => unreachable!(),
-        }
-    }
-}
+use ominix_ops::dist::CtrlChan;
 
 fn run_single_image(
     dit: &QwenImage21DiT,
@@ -716,7 +642,7 @@ fn main() -> Result<(), Exception> {
         }
     } else {
         loop {
-            let job = match ctrl.recv_job() {
+            let job: ClusterJob = match ctrl.recv_job() {
                 Ok(j) => j,
                 Err(e) => {
                     eprintln!("[qimg21-daemon r{rank}] ctrl closed ({e}); exiting");
