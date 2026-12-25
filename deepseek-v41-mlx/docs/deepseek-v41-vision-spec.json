@@ -1,0 +1,2011 @@
+{
+  "vision_config": {
+    "model_type": "deepseek_v41_vision",
+    "num_hidden_layers": 32,
+    "hidden_size": 1024,
+    "num_attention_heads": 16,
+    "intermediate_size": 2816,
+    "patch_size": 14,
+    "rope_theta": 10000,
+    "downsample_ratio": 3,
+    "max_image_tokens": 1024,
+    "min_pixels": 295936,
+    "max_wh_ratio": null
+  },
+  "image_token_id": 129264,
+  "tensors": {
+    "aligner.w1.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5120
+      ]
+    },
+    "aligner.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5120,
+        9216
+      ]
+    },
+    "aligner.w2.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5120
+      ]
+    },
+    "aligner.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5120,
+        5120
+      ]
+    },
+    "vision.blocks.0.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.0.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.0.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.0.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.0.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.0.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.0.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.0.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.1.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.1.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.1.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.1.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.1.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.1.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.1.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.1.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.10.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.10.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.10.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.10.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.10.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.10.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.10.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.10.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.11.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.11.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.11.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.11.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.11.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.11.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.11.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.11.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.12.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.12.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.12.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.12.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.12.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.12.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.12.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.12.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.13.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.13.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.13.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.13.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.13.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.13.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.13.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.13.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.14.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.14.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.14.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.14.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.14.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.14.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.14.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.14.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.15.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.15.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.15.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.15.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.15.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.15.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.15.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.15.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.16.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.16.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.16.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.16.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.16.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.16.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.16.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.16.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.17.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.17.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.17.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.17.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.17.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.17.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.17.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.17.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.18.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.18.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.18.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.18.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.18.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.18.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.18.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.18.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.19.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.19.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.19.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.19.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.19.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.19.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.19.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.19.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.2.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.2.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.2.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.2.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.2.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.2.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.2.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.2.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.20.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.20.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.20.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.20.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.20.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.20.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.20.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.20.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.21.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.21.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.21.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.21.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.21.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.21.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.21.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.21.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.22.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.22.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.22.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.22.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.22.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.22.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.22.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.22.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.23.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.23.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.23.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.23.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.23.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.23.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.23.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.23.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.24.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.24.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.24.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.24.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.24.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.24.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.24.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.24.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.25.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.25.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.25.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.25.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.25.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.25.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.25.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.25.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.26.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.26.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.26.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.26.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.26.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.26.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.26.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.26.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.27.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.27.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.27.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.27.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.27.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.27.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.27.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.27.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.28.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.28.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.28.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.28.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.28.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.28.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.28.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.28.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.29.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.29.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.29.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.29.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.29.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.29.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.29.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.29.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.3.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.3.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.3.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.3.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.3.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.3.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.3.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.3.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.30.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.30.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.30.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.30.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.30.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.30.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.30.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.30.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.31.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.31.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.31.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.31.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.31.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.31.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.31.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.31.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.4.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.4.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.4.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.4.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.4.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.4.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.4.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.4.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.5.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.5.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.5.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.5.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.5.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.5.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.5.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.5.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.6.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.6.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.6.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.6.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.6.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.6.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.6.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.6.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.7.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.7.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.7.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.7.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.7.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.7.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.7.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.7.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.8.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.8.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.8.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.8.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.8.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.8.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.8.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.8.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.9.attn.wo.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.9.attn.wo.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        1024
+      ]
+    },
+    "vision.blocks.9.attn.wqkv.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072
+      ]
+    },
+    "vision.blocks.9.attn.wqkv.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        3072,
+        1024
+      ]
+    },
+    "vision.blocks.9.ffn.w1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5632,
+        1024
+      ]
+    },
+    "vision.blocks.9.ffn.w2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        2816
+      ]
+    },
+    "vision.blocks.9.norm1.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.blocks.9.norm2.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.norm.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.patch_embed.proj.bias": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024
+      ]
+    },
+    "vision.patch_embed.proj.weight": {
+      "shard": "model-00003-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        1024,
+        588
+      ]
+    },
+    "image_end": {
+      "shard": "model-00012-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5120
+      ]
+    },
+    "image_newline": {
+      "shard": "model-00012-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5120
+      ]
+    },
+    "image_start": {
+      "shard": "model-00012-of-00082.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        5120
+      ]
+    }
+  }
+}
