@@ -48,6 +48,11 @@ bool mlx_distributed_is_available(void);
  * Initialize distributed.
  */
 mlx_distributed_group mlx_distributed_init(bool strict);
+/**
+ * Like mlx_distributed_init, for a named backend ("jaccl", "ring", "mpi", "any").
+ */
+mlx_distributed_group mlx_distributed_init_backend(bool strict, const char* backend);
+int mlx_distributed_group_free(mlx_distributed_group group);
 
 /**@}*/
 
