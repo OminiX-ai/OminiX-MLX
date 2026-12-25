@@ -14,8 +14,13 @@
 //! - [`nax_sage`]: Metal 4 NAX 4-Simdgroup INT8 SageAttention-2 (123 TF/s) + Split-KV decode.
 //! - [`idx_score`]: 32-head Sparse Indexer NAX scorer (single-row, multi-row TG-shared, gathered).
 
+//! - [`fp8`]: Native FP8 E4M3 `[128, 128]` block-scaled QMV, NAX GEMM, router, & fused MoE kernels.
+//! - [`glm_loop_ops`]: Loop Transformer SIMD kernels (128-dim WHT, interleaved MRoPE, fused MRoPE+WHT, damp gate).
+
 pub mod dist;
 pub mod fastk;
+pub mod fp8;
+pub mod glm_loop_ops;
 pub mod idx_score;
 pub mod metal_headers;
 pub mod metal_kernels;
