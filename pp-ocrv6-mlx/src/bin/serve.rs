@@ -11,12 +11,18 @@ use mlx_rs::Device;
 use pp_ocrv6_mlx::{DetOptions, PpOcrV6Pipeline};
 use serde::Deserialize;
 use std::{
+    ffi::c_int,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
     time::{Duration, Instant},
 };
+
+extern "C" {
+    fn mlx_set_cache_limit(res: *mut usize, limit: usize) -> c_int;
+    fn mlx_clear_cache() -> c_int;
+}
 
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -424,11 +430,17 @@ fn handle_client(
                 path, res.width, res.height, res.lines.len(), res.det_ms, res.rec_ms, res.total_ms
             );
             send_json(&mut stream, "200 OK", &(resp.to_string() + "\n"), "");
+            unsafe {
+                mlx_clear_cache();
+            }
         }
         Err(e) => {
             eprintln!("[pp-ocrv6-serve] OCR error: {e:#}");
             let body = serde_json::json!({ "ok": false, "error": e.to_string() }).to_string() + "\n";
             send_json(&mut stream, "500 Internal Server Error", &body, "");
+            unsafe {
+                mlx_clear_cache();
+            }
         }
     }
 }
@@ -436,6 +448,14 @@ fn handle_client(
 fn main() -> Result<()> {
     let args = Args::parse();
     Device::set_default(&Device::gpu());
+    let cache_limit_mb: usize = std::env::var("PPOCRV6_MLX_CACHE_LIMIT_MB")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(256);
+    unsafe {
+        let mut prev: usize = 0;
+        let _ = mlx_set_cache_limit(&mut prev, cache_limit_mb * 1024 * 1024);
+    }
 
     let api_key = match &args.key_file {
         Some(p) => {
