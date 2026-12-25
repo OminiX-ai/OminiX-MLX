@@ -50,6 +50,7 @@ members = [
     "step-audio2-mlx",
     "glm-4.7-flash-mlx",
     "glm53-mlx",
+    "glm54-mlx",
     "minimax-h3-mlx",
     "moxin-vlm-mlx",
     "minicpm-sala-mlx",

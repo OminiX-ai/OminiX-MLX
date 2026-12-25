@@ -14,7 +14,9 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
-use mlx_rs::{error::Exception, Array, Dtype, Stream};
+#[cfg(feature = "jaccl-a2a")]
+use mlx_rs::Dtype;
+use mlx_rs::{error::Exception, Array, Stream};
 use serde::{de::DeserializeOwned, Serialize};
 
 // ============================================================================

@@ -1,0 +1,32 @@
+[package]
+name = "glm54-mlx"
+version = "0.1.0"
+edition = "2021"
+description = "Native FP8 E4M3 GLM-5.4 (754B GlmLoopForConditionalGeneration + 24L Vision + Layer 78 MTP) engine on Apple Silicon Metal 4 + 4-Mac TB5 JACCL"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+ominix-ops = { path = "../ominix-ops", default-features = false }
+mlx-rs = { path = "../mlx-rs", features = ["metal", "accelerate"] }
+mlx-sys = { path = "../mlx-rs/mlx-sys" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokenizers = "0.21"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+base64 = "0.13"
+
+[[bin]]
+name = "glm54-bench"
+path = "src/bin/bench.rs"
+
+[[bin]]
+name = "glm54-serve"
+path = "src/bin/serve.rs"
+
+[[bin]]
+name = "glm54-parity"
+path = "src/bin/parity.rs"
+
+[[bin]]
+name = "glm54-kbench"
+path = "src/bin/kbench.rs"
