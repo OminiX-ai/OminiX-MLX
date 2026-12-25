@@ -4,6 +4,7 @@ use std::io::{self, Read, Write};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+/// Standard FIPS 180-4 SHA-1 (used strictly for RFC 6455 `Sec-WebSocket-Accept`).
 fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
     let bit_len = (data.len() as u64).wrapping_mul(8);
@@ -100,6 +101,7 @@ pub enum WsFrame {
     Close,
 }
 
+/// Read one complete RFC 6455 message (assembling fragmented frames transparently).
 pub fn read_ws_message<R: Read>(reader: &mut R) -> io::Result<Option<WsFrame>> {
     let mut assembled = Vec::new();
     let mut active_opcode: Option<u8> = None;
@@ -146,6 +148,7 @@ pub fn read_ws_message<R: Read>(reader: &mut R) -> io::Result<Option<WsFrame>> {
             }
         }
 
+        // Control frames (Close=8, Ping=9, Pong=10) can interleave inside fragmented streams
         match opcode {
             0x8 => return Ok(Some(WsFrame::Close)),
             0x9 => return Ok(Some(WsFrame::Ping(payload))),
@@ -175,6 +178,7 @@ pub fn read_ws_message<R: Read>(reader: &mut R) -> io::Result<Option<WsFrame>> {
     }
 }
 
+/// Write an unmasked server-to-client RFC 6455 frame.
 pub fn write_ws_frame<W: Write>(writer: &mut W, opcode: u8, payload: &[u8]) -> io::Result<()> {
     let mut hdr = Vec::with_capacity(10);
     hdr.push(0x80 | (opcode & 0x0F));
@@ -205,4 +209,28 @@ pub fn write_ws_pong<W: Write>(writer: &mut W, payload: &[u8]) -> io::Result<()>
 
 pub fn write_ws_close<W: Write>(writer: &mut W) -> io::Result<()> {
     write_ws_frame(writer, 0x8, &[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rfc6455_accept_vector() {
+        // Official RFC 6455 Section 4.2.2 test vector!
+        assert_eq!(
+            ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn test_ws_frame_roundtrip_large() {
+        let big = "hello-oasp-".repeat(200);
+        let mut buf = Vec::new();
+        write_ws_text(&mut buf, &big).unwrap();
+        let mut cur = io::Cursor::new(buf);
+        let got = read_ws_message(&mut cur).unwrap().unwrap();
+        assert_eq!(got, WsFrame::Text(big));
+    }
 }

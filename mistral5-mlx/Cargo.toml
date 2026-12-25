@@ -6,6 +6,7 @@ description = "Native MXFP4 Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview +
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+ominix-ops = { path = "../ominix-ops" }
 mlx-rs = { path = "../mlx-rs", features = ["metal", "accelerate"] }
 mlx-sys = { path = "../mlx-rs/mlx-sys" }
 serde = { version = "1", features = ["derive"] }
