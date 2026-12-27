@@ -2,8 +2,9 @@
 
 > **Related Docs:** [ARCHITECTURE.md](../ARCHITECTURE.md) | [ADR 0003: OASP/1.0](0003-open-agentic-session-protocol.md) | [ADR 0004: Heterogeneous CPU Utilization](0004-heterogeneous-cpu-utilization-on-unified-memory-clusters.md) | [ADR 0005: Dynamic Multi-Model Scheduling](0005-dynamic-multimodel-load-scheduling-and-elastic-placement.md) | [ADR 0006: Unified Cross-Pair KV Pool](0006-unified-cross-pair-kv-cache-pool.md)
 
-- **Status:** Proposed
+- **Status:** Implemented (Phases 1–4 shipped & live on `4× Mac Studio M5 Ultra` as release `e37-adr0007`)
 - **Date:** 2026-12-26
+- **Implemented:** 2026-12-26 (live `2× TP=2` rollout with `DSV41_ACTIVE_FP4_KV=1`)
 - **Scope:** Shared sparse-MLA KV runtime (`deepseek-v41-mlx`, `glm54-mlx`, `glm53-mlx`, future shared `ominix-kv-tier` / `mlx-rs-core` module) on unified-memory Apple Silicon clusters (`4× Mac Studio M5 Ultra`, `256 GiB` unified RAM & `2.0 TB` NVMe SSD per node), aligned with `OminiX-Ascend` commit `49f731d0` (`RamLongKvPool` + `LMKDN001` 3-tier KV)
 
 ---
@@ -200,3 +201,30 @@ While building the shared active sparse-gather module, also lift `deepseek-v41-m
 - **Risk 2 — NVMe Write Endurance (TBW) Under Heavy Churn:** Writing active KV pages continuously to internal Apple Silicon SSDs could wear flash over years. **Mitigation:** Tier A (FP4 RAM) absorbs all normal `< 250K`–`512K` active workloads with **zero SSD writes**; Tier B activates only on overflow, writes sequentially in immutable `16–32 KiB` blocks only once per committed block (never rewriting prefixes), enforces a configurable `OMINIX_ACTIVE_NVME_KV_GB` quota, and supports external Thunderbolt 5 NVMe scratch arrays via `OMINIX_ACTIVE_NVME_KV_DIR`.
 - **Risk 3 — Metal GPU Command-Queue Thread Safety:** Calling MLX/Metal from CPU I/O worker threads can crash or corrupt unified memory buffers. **Mitigation:** Strict thread boundary (ADR 0004 & cluster guardrails) — CPU worker threads touch only plain `Vec<u8>` / `mmap` / pre-allocated Rust staging slabs and hand off completed page buffers over a bounded lock-free channel to the single rank-0 scheduler thread before any MLX `Array` creation or Metal kernel dispatch.
 - **Risk 4 — Cold-Miss Latency Spikes on Pathological Random Attention:** If an adversarial prompt shifts all `2,048` Top-K positions to cold NVMe pages on every token, NVMe bandwidth bounds decode speed. **Mitigation:** MTP `K=2..5` deduplication amortizes fetches across multiple tokens; Hot-Page cache sizes dynamically from unused wired headroom; and `/v1/oasp/kv/stats` exposes `active_tier_b_miss_rate` + `nvme_gather_ms` so OASP admission control can cap concurrent Tier B slots cleanly rather than stalling all interactive streams.
+
+---
+
+## 6. Implementation & Verification Record (2026-12-26)
+
+### 6.1 Delivered Artifacts Across All 4 Phases
+
+| Phase | Scope | Key Files |
+| :--- | :--- | :--- |
+| **Phase 1 + 3 (Shared Core)** | Bit-exact NVFP4 `gs=16` (`288 B/row`) Metal kernels (`ominix_pack_nvfp4_gs16`, `ominix_unpack_nvfp4_gs16`, `ominix_sparse_gather_nvfp4_hybrid_bf16`), canonical `ActiveGatherPlan`, Tier A `ActiveTieredRows`, Tier B `PagedNvmeKvStore` (`F_NOCACHE`) + Clock `HotPageCache` + CPU-only `CpuIoPool` lookahead prefetch, Cold L2 `ColdKvDiskStore` (`.gkv`) | `ominix-ops/metal/sparse_gather_nvfp4.metal`, `ominix-ops/src/active_kv.rs`, `ominix-ops/src/kv_store.rs`, `ominix-ops/src/lib.rs` |
+| **Phase 1 + 3 (`deepseek-v41-mlx`)** | `Rows::put_active` / `maybe_compact_active`, zero-overhead Pure-L1 fast path, `Shared.tiered_kv` + `Shared.gathered` reuse across all 30 non-indexer layers, wired into `forward_with`, `attend_batch`, `attend_stacked_rows`, `attend_stacked`, `compress_rows`, `from_disk_snapshot`, `from_kdn_slots`, runtime switches `active_fp4_kv` & `force_active_sparse_kv`, 32-case Metal 0-bit-diff probe | `deepseek-v41-mlx/src/attn.rs`, `deepseek-v41-mlx/src/attn_fused.rs`, `deepseek-v41-mlx/src/model.rs`, `deepseek-v41-mlx/src/serve.rs` |
+| **Phase 2 + 3 (`glm54-mlx` & `glm53-mlx`)** | Tier A (`NVFP4 kv_latent + lossless BF16 k_pe`, `416 B/row` = `2.77×` compression, 21 Lightning Indexer groups), Tier B Paged NVMe + HotPageCache, zero-materialization `Cycle0KvHandoff` (GLM-5.4), Cold L2 NVMe `ColdKvDiskStore` (`GLM54_KV_DISK_DIR` / `GLM53_KV_DISK_DIR`), `GET /v1/oasp/kv/stats` | `glm54-mlx/src/{cache.rs,attn.rs,bin/serve.rs}`, `glm53-mlx/src/{cache.rs,attn.rs,bin/serve.rs}` |
+| **Phase 4 (`LMKDN001` Control Plane)** | `TieredKdnStore` (`L2 Host RAM <-> L3 NVMe .kdn` with O(1) header-only startup hydration), `GET /v1/oasp/kv/stats`, merged `GET /v1/oasp/kv/directory` (`tier="ram"\|"ssd"`), `POST /v1/oasp/kv/{l2_spill,l3_spill,l2_restore,l3_restore,l3_flush}` aligned with `OminiX-Ascend` commit `49f731d0` | `deepseek-v41-mlx/src/tiered_kdn.rs`, `deepseek-v41-mlx/src/lib.rs`, `deepseek-v41-mlx/src/bin/serve.rs` |
+
+### 6.2 Verified Unit, Metal GPU & Live Production Cluster Results
+
+- **Unit & Metal GPU Test Suite (`102/102` passed, `0` failed, `0` warnings in modified crates):**
+  - `ominix-ops --lib`: `18/18` passed (`cpu_nvfp4_roundtrip_is_zero_bit_diff`, `build_active_gather_plan_dedups_hybrid_tiers_and_handles_verbatim_boundary`, `metal_tier_a_and_tier_b_nvme_gather_match_bf16_zero_bit_diff`, `cold_kv_disk_store_save_hydrate_and_load_roundtrip`)
+  - `deepseek-v41-mlx --lib`: `46/46` passed (`active_sparse_probe_32_cases_zero_diff` `32/32` cases `max_diff == 0.000000`, `tiered_kdn_store_spill_flush_cold_restart_hydrate_and_restore`)
+  - `deepseek-v41-mlx --bin dsv41-serve`: `32/32` passed
+  - `glm54-mlx --lib`: `4/4` passed (`glm54_layer_cache_tiered_sparse_gather_and_cold_snapshot_roundtrip`)
+  - `glm53-mlx --lib`: `2/2` passed
+- **Live 4-Mac Production Rollout (`e37-adr0007`, `2× TP=2`, `DSV41_ACTIVE_FP4_KV=1`):**
+  - Staged & SHA-256 verified identically across `ms001–ms004`; `READY (2xtp2) in 38s`; `qwen-image21-daemon :8025` untouched (`ready: true, world: 4`).
+  - Live `4,480`-token multi-turn E2E on `pairA`: Turn 1 (`1.67s`, exact `'ACK TITAN-4096'`), Turn 2 (`0.36s`, `hit=4,326 / 4,474`, exact semantic recall `'0007'`); `tier_a_fp4_ram` packed `44,032` rows into `12,681,216 B` (`12.09 MiB` vs `43.00 MiB` BF16 = exact **`3.556×`** compression) with `156` fused Metal gathers.
+  - Live `LMKDN001` Control Plane E2E on `pairA`: `l2_spill` (`17` chunks / `4,352` tok / `3.71 MiB` in `57 ms`) → `l3_flush` (`17` `.kdn` files in `17 ms`) → `GET /v1/oasp/kv/directory` (`ssd_entries=17`) → `l3_restore` (`hit=true, from_ssd=17, 4,352 tok` in `128 ms`).
+  - Post-rollout 4-Mac wired RAM: `ms001 186.2G`, `ms002 174.1G`, `ms003 172.0G`, `ms004 170.5G`.

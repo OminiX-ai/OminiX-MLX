@@ -360,4 +360,138 @@ mod tests {
             assert!(err_f.item::<f32>() < 1e-3, "flash row {r} (first={first}) err={}", err_f.item::<f32>());
         }
     }
+
+    /// ADR 0007 Phase 1/3 Exit Gate (`--active-sparse-probe` equivalent):
+    /// Verifies 32 hybrid (Tier A NVFP4 RAM + Tier B Paged NVMe + L1 tail + masked -1 picks +
+    /// multi-query MTP q=1..4) attention cases match pure-L1 BF16 `FusedAttn::heads` with
+    /// `max_diff == 0.000000` (exact 0-bit-diff!).
+    #[test]
+    fn active_sparse_probe_32_cases_zero_diff() {
+        use ominix_ops::active_kv::{ActiveTieredRows, PagedNvmeKvStore};
+        use std::sync::Arc;
+
+        let fa = FusedAttn::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("dsv41_active_probe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = PagedNvmeKvStore::new(&dir, 64 << 20, 4 << 20, 4).unwrap();
+
+        let (h, d, window, cap, k) = (16i32, 512i32, 128i32, 144i32, 64i32);
+        let scale = (d as f64).powf(-0.5) as f32;
+        let sink = Array::from_slice(&vec![-2.0f32; h as usize], &[h]);
+        let splits = splits_for(window + k).unwrap();
+
+        let ring = Array::from_slice(
+            &(0..(cap * d) as usize).map(|i| (((i * 23) % 83) as f32 - 41.0) * 0.01).collect::<Vec<_>>(),
+            &[cap, d],
+        )
+        .as_dtype(Dtype::Bfloat16)
+        .unwrap();
+
+        for case in 0..32usize {
+            let total_rows = (128 + (case % 4) * 64) as i32; // 128..320 rows
+            let q_rows = (1 + (case % 4)) as i32;            // 1..4 MTP query rows
+            let spill_nvme = (case >= 16) && (total_rows >= 192);
+
+            // Build NVFP4-quantized KV rows matching DS4F forward `quantize_activation_fp4(..., 16, true)`
+            let raw = Array::from_slice(
+                &(0..(total_rows * d) as usize)
+                    .map(|i| (((i.wrapping_mul(37 + case * 7)) % 97) as f32 - 48.0) * 0.03)
+                    .collect::<Vec<_>>(),
+                &[total_rows, d],
+            )
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+            let comp_ref = crate::quant::quantize_activation_fp4(&raw, 16, true)
+                .unwrap()
+                .as_dtype(Dtype::Bfloat16)
+                .unwrap();
+
+            let q = Array::from_slice(
+                &(0..(q_rows * h * d) as usize)
+                    .map(|i| (((i.wrapping_mul(17 + case)) % 67) as f32 - 33.0) * 0.02)
+                    .collect::<Vec<_>>(),
+                &[q_rows, h, d],
+            )
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+
+            // Deterministic picks covering Tier B, Tier A, L1 tail, duplicates, and -1 masked padding
+            let mut picks = vec![-1i32; (q_rows * k) as usize];
+            for qr in 0..q_rows as usize {
+                let valid = if case % 5 == 0 { (k as usize) / 2 } else { k as usize };
+                for j in 0..valid {
+                    picks[qr * (k as usize) + j] = ((qr * 19 + j * 7 + case * 11) % (total_rows as usize)) as i32;
+                }
+            }
+            let topk_ref = Array::from_slice(&picks, &[q_rows, k]);
+
+            // Reference Pure-L1 attention
+            let rows_ref: Vec<AttnRow> = (0..q_rows)
+                .map(|r| AttnRow { kpos: 300 + r, rpos: 300 + r, slot: 0, nc: total_rows, trow: r })
+                .collect();
+            let out_ref = fa
+                .heads(
+                    &q,
+                    &rows_ref,
+                    &[Slot { ring: &ring, comp: Some(&comp_ref), topk: Some(&topk_ref) }],
+                    k,
+                    window,
+                    cap,
+                    scale,
+                    splits,
+                    &sink,
+                    None,
+                )
+                .unwrap();
+
+            // ADR 0007 Active Tiered (Tier A NVFP4 RAM + optional Tier B NVMe + L1 hot tail)
+            let mut tiered = ActiveTieredRows::new(d, 0, (case % 4) as u16, Some(Arc::clone(&store)));
+            tiered.append(&comp_ref, None).unwrap();
+            let _ = tiered.maybe_spill_to_tier_a(32, 32).unwrap();
+            if spill_nvme {
+                let _ = tiered.spill_tier_a_to_nvme(32).unwrap();
+                if case % 2 == 0 {
+                    // Force cold NVMe F_NOCACHE pread on half of Tier B cases
+                    store.hot_cache().evict_session(tiered.session_id);
+                }
+            }
+            let (g_comp, _, g_topk) = tiered.gather_sparse(&topk_ref, None).unwrap();
+            let nc_g = g_comp.shape()[0];
+            let rows_g: Vec<AttnRow> = (0..q_rows)
+                .map(|r| AttnRow { kpos: 300 + r, rpos: 300 + r, slot: 0, nc: nc_g, trow: r })
+                .collect();
+            let out_g = fa
+                .heads(
+                    &q,
+                    &rows_g,
+                    &[Slot { ring: &ring, comp: Some(&g_comp), topk: Some(&g_topk) }],
+                    k,
+                    window,
+                    cap,
+                    scale,
+                    splits,
+                    &sink,
+                    None,
+                )
+                .unwrap();
+
+            let diff = out_ref
+                .as_dtype(Dtype::Float32)
+                .unwrap()
+                .subtract(&out_g.as_dtype(Dtype::Float32).unwrap())
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max(None)
+                .unwrap();
+            diff.eval().unwrap();
+            let max_diff = diff.item::<f32>();
+            assert_eq!(
+                max_diff, 0.0,
+                "ADR 0007 active sparse probe failed on case {case} (nvme={spill_nvme}, q={q_rows}, rows={total_rows}): max_diff={max_diff}"
+            );
+            store.release_session(tiered.session_id);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

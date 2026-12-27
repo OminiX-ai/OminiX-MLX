@@ -69,7 +69,7 @@ impl Session {
         }
         for sp in &self.sparse {
             v.extend(sp.window.kv.iter());
-            v.extend(sp.kv.buffer());
+            v.extend(sp.kv.buffers());
             v.extend(sp.index_keys.buffer());
             v.extend(sp.kv16.buffer());
             if let Some((a, b)) = &sp.carry.0 {
@@ -158,7 +158,11 @@ impl Session {
             match desc.tag {
                 TAG_WINDOW_KV if l < nb => windows[l].kv = Some(arr),
                 TAG_SPARSE_WINDOW_KV if l < nb => sparse[l].window.kv = Some(arr),
-                TAG_SPARSE_KV if l < nb => sparse[l].kv = Rows::of(Some(arr)),
+                TAG_SPARSE_KV if l < nb => {
+                    let mut rows = Rows::of(Some(arr));
+                    rows.maybe_compact_active()?;
+                    sparse[l].kv = rows;
+                }
                 TAG_SPARSE_INDEX_KEYS if l < nb => sparse[l].index_keys = Rows::of(Some(arr)),
                 TAG_SPARSE_CARRY_0 if l < nb => carry0[l] = Some(arr),
                 TAG_SPARSE_CARRY_1 if l < nb => carry1[l] = Some(arr),
@@ -516,7 +520,9 @@ impl Session {
 
         eval(to_eval.iter())?;
         for (li, arr) in assembled_long {
-            sparse[li].kv = Rows::of(Some(arr));
+            let mut rows = Rows::of(Some(arr));
+            rows.maybe_compact_active()?;
+            sparse[li].kv = rows;
             sparse[li].carry = Carry(None);
         }
         for (li, arr) in assembled_idx {
@@ -1704,7 +1710,9 @@ impl Batch {
                         *carry = crate::ffi::scatter_rows(carry, &at, &rows.as_dtype(Dtype::Float32)?)?;
                     }
                 }
-                ss.kv16 = if crate::attn::no_kv16() && ss.kv.view().is_none_or(|kv| kv.dtype() == Dtype::Bfloat16) {
+                ss.kv16 = if !ss.kv.is_pure_l1()
+                    || (crate::attn::no_kv16() && ss.kv.view().is_none_or(|kv| kv.dtype() == Dtype::Bfloat16))
+                {
                     crate::attn::Rows::default()
                 } else {
                     crate::attn::Rows::of(match ss.kv.view() {
@@ -1966,6 +1974,8 @@ fn split_groups(h: &Array, pre: &Array, shared: &Shared, n: usize) -> Result<Vec
             pre: pre.index((lo..hi, ..)),
             shared: Shared {
                 kv: shared.kv.clone(),
+                tiered_kv: shared.tiered_kv.clone(),
+                gathered: None,
                 index_keys: shared.index_keys.clone(),
                 chosen,
                 picks: shared.picks.as_ref().map(|(p, c)| (p.index((lo..hi, ..)), *c)),
@@ -2004,7 +2014,7 @@ fn merge_groups(gs: Vec<PromptGroup>) -> Result<(Array, Array, Shared), Exceptio
         None
     };
     let last = gs.into_iter().last().expect("a group");
-    Ok((h, pre, Shared { kv: last.shared.kv, index_keys: last.shared.index_keys, chosen: None, picks, cand, kv16: None, cand_ids: None }))
+    Ok((h, pre, Shared { kv: last.shared.kv, tiered_kv: last.shared.tiered_kv, gathered: None, index_keys: last.shared.index_keys, chosen: None, picks, cand, kv16: None, cand_ids: None }))
 }
 
 /// Drafts: [whole draft_with ns, of it the final wait ns, drafts].
@@ -4130,6 +4140,10 @@ impl RankModel {
                         // sum stays lazy until this group's next layer builds on it (behind the other groups' work)
                         let mut keep: Vec<&Array> = vec![&ysum];
                         keep.extend(g.shared.kv.iter());
+                        if let Some(ref tr) = g.shared.tiered_kv {
+                            keep.extend(tr.tier_a_packed.iter());
+                            keep.extend(tr.hot_tail.iter());
+                        }
                         keep.extend(g.shared.index_keys.iter());
                         mlx_rs::transforms::async_eval(keep)?;
                         g.h = crate::block::prompt_write_back(&ysum, &h2, &fm)?;
@@ -4154,6 +4168,10 @@ impl RankModel {
                 };
                 let mut keep: Vec<&Array> = vec![&next, &mix];
                 keep.extend(shared.kv.iter());
+                if let Some(ref tr) = shared.tiered_kv {
+                    keep.extend(tr.tier_a_packed.iter());
+                    keep.extend(tr.hot_tail.iter());
+                }
                 keep.extend(shared.index_keys.iter());
                 // mlx-serve commits a wide layer and builds the next under its tail (`runLayers`); `DSV41_PROMPT_SYNC=1`
                 // waits for each layer as before

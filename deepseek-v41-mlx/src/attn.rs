@@ -1121,6 +1121,12 @@ impl Compressor {
 pub struct Shared {
     /// [rows, head_dim], the rounded compressed key/value rows up to the current position
     pub kv: Option<Array>,
+    /// ADR 0007: when the KV-source layer holds Tier A (NVFP4 RAM) or Tier B (Paged NVMe) rows,
+    /// hands down the active tiered backing instead of materializing the full BF16 history.
+    pub tiered_kv: Option<ominix_ops::active_kv::ActiveTieredRows>,
+    /// ADR 0007: cached `(gathered_bf16_scratch, remapped_picks)` produced on each index-source
+    /// layer so downstream non-indexer layers reuse it with zero extra gather launches.
+    pub gathered: Option<(Array, Array)>,
     /// [rows, index_dim], the rounded index keys of the same rows (what index-source layers score against)
     pub index_keys: Option<Array>,
     /// (table [queries * count] of chosen compressed rows per query, -1 for empty, empties first; count)
@@ -1137,52 +1143,111 @@ pub struct Shared {
     pub kv16: Option<Array>,
 }
 
+impl Shared {
+    #[inline]
+    pub fn kv_nrows(&self) -> i32 {
+        if let Some(ref t) = self.tiered_kv {
+            t.used
+        } else {
+            self.kv.as_ref().map_or(0, |a| a.shape()[0])
+        }
+    }
+}
+
 /// Append-only rows on the GPU (mlx-serve's `Rows`, `deepseek_v41.zig`): a buffer growing by a quarter. `put` writes
 /// rows with a slice update at a row (in place once nothing else holds the buffer: MLX donates it); the rows in use go
 /// out as fresh views, and a state never keeps one, so the next update can be in place. A rollback only moves the end.
-/// Decode had appended each compressed row and index key by concatenating the whole history: at a 128K context about
-/// 40 MB a token at each index layer.
+///
+/// ADR 0007 extension: when `tiered` is active (KV-source layers under `OMINIX_ACTIVE_FP4_KV=1` /
+/// `DSV41_ACTIVE_FP4_KV=1` or `*_ACTIVE_NVME_KV_DIR`), completed blocks spill losslessly (0-bit-diff NVFP4 `gs=16`,
+/// `3.56×` smaller) to Tier A RAM and optionally Tier B Paged NVMe while Pure-L1 sessions incur zero overhead.
 #[derive(Clone, Default)]
 pub struct Rows {
     buf: Option<Array>,
     used: i32,
+    pub tiered: Option<ominix_ops::active_kv::ActiveTieredRows>,
 }
 
 impl Rows {
     /// Rows holding exactly `a` (all its rows in use; the first `put` past them grows the buffer).
     pub fn of(a: Option<Array>) -> Self {
         let used = a.as_ref().map_or(0, |a| a.shape()[0]);
-        Self { buf: a, used }
+        Self { buf: a, used, tiered: None }
+    }
+
+    #[inline]
+    pub fn is_pure_l1(&self) -> bool {
+        self.tiered.as_ref().is_none_or(|t| t.is_pure_l1())
     }
 
     pub fn used(&self) -> i32 {
         self.used
     }
 
+    /// Resident RAM bytes (counts Tier A packed NVFP4 + hot L1 tail; Tier B NVMe counts 0 RAM).
+    pub fn ram_bytes(&self) -> usize {
+        if let Some(ref t) = self.tiered {
+            t.ram_bytes()
+        } else {
+            self.buf.as_ref().map_or(0, |a| a.nbytes())
+        }
+    }
+
     /// The rows in use, [used, width] (a view of the buffer); None before the first rows.
+    /// Transparently reconstructs full BF16 from Tier A/B when needed (cold snapshots, LMKDN, short-ctx).
     pub fn view(&self) -> Option<Array> {
         self.head(self.used)
     }
 
     /// The first `n` rows in use (possibly none: [0, width]); None before the first rows.
     pub fn head(&self, n: i32) -> Option<Array> {
+        if let Some(ref t) = self.tiered {
+            let n = n.clamp(0, self.used);
+            let full = t.materialize_bf16().ok()??;
+            return Some(if n == full.shape()[0] { full } else { full.index((..n, ..)) });
+        }
         let b = self.buf.as_ref()?;
         let n = n.clamp(0, self.used);
         Some(if n == b.shape()[0] { b.clone() } else { b.index((..n, ..)) })
     }
 
-    /// The buffer itself (what a step leaves to evaluate).
+    /// The buffer itself (what a step leaves to evaluate) for pure-L1 rows.
     pub fn buffer(&self) -> Option<&Array> {
         self.buf.as_ref()
     }
 
-    /// Keeps the first `n` rows: nothing moves but the end.
-    pub fn cut(&mut self, n: i32) {
-        self.used = self.used.min(n.max(0));
+    /// All GPU-resident buffers to evaluate (Pure-L1 buffer, or Tier A packed + L1 hot tail).
+    pub fn buffers(&self) -> Vec<&Array> {
+        if let Some(ref t) = self.tiered {
+            let mut v = Vec::with_capacity(2);
+            if let Some(ref p) = t.tier_a_packed {
+                v.push(p);
+            }
+            if let Some(ref h) = t.hot_tail {
+                v.push(h);
+            }
+            v
+        } else {
+            self.buf.iter().collect()
+        }
     }
 
-    /// Keeps rows [0, at) and writes `x` [m, width] from row `at` on.
+    /// Keeps the first `n` rows: nothing moves but the end.
+    pub fn cut(&mut self, n: i32) {
+        let clamped = self.used.min(n.max(0));
+        if let Some(ref mut t) = self.tiered {
+            t.cut(clamped);
+            self.used = t.used;
+        } else {
+            self.used = clamped;
+        }
+    }
+
+    /// Keeps rows [0, at) and writes `x` [m, width] from row `at` on (Pure-L1 path).
     pub fn put(&mut self, at: i32, x: &Array) -> Result<(), Exception> {
+        if self.tiered.is_some() {
+            return self.put_active(at, x);
+        }
         let at = at.clamp(0, self.used);
         let (m, width) = (x.shape()[0], x.shape()[1]);
         if m == 0 {
@@ -1208,6 +1273,108 @@ impl Rows {
         drop(b);
         self.buf = Some(up);
         self.used = end;
+        Ok(())
+    }
+
+    /// ADR 0007 KV-source write path: stays 100% Pure-L1 until `active_fp4_enabled()` triggers
+    /// spill beyond `hot_tail + block_rows`, then losslessly packs completed blocks into Tier A
+    /// NVFP4 RAM (`288 B/row`, 0-bit-diff) and optionally spills oldest pages to Tier B NVMe.
+    pub fn put_active(&mut self, at: i32, x: &Array) -> Result<(), Exception> {
+        use ominix_ops::active_kv::{
+            active_fp4_enabled, active_hot_tail_rows, active_spill_block_rows,
+            force_active_sparse_kv, global_active_nvme_store, ActiveTieredRows,
+        };
+        let active_on = active_fp4_enabled() || self.tiered.is_some();
+        if !active_on {
+            return self.put(at, x);
+        }
+        let width = x.shape()[1];
+        if width % 16 != 0 {
+            return self.put(at, x);
+        }
+        let hot_tail = active_hot_tail_rows();
+        let block_rows = active_spill_block_rows();
+        let end_est = at.clamp(0, self.used) + x.shape()[0];
+        if self.tiered.is_none() && end_est < hot_tail + block_rows {
+            return self.put(at, x);
+        }
+
+        // Promote existing Pure-L1 buffer into ActiveTieredRows on first crossing
+        if self.tiered.is_none() {
+            let store = global_active_nvme_store();
+            let mut tr = ActiveTieredRows::new(width, 0, 0, store);
+            if let Some(old_view) = self.head(at.clamp(0, self.used)) {
+                if old_view.shape()[0] > 0 {
+                    tr.append(&old_view, None)?;
+                }
+            }
+            self.buf = None;
+            self.tiered = Some(tr);
+        }
+
+        let tr = self.tiered.as_mut().expect("tiered initialized");
+        let clamped_at = at.clamp(0, tr.used);
+        if clamped_at < tr.used {
+            tr.cut(clamped_at);
+        }
+        tr.append(x, None)?;
+        tr.maybe_spill_to_tier_a(hot_tail, block_rows)?;
+        if tr.nvme_store.is_some() {
+            let max_tier_a_rows = if force_active_sparse_kv() {
+                block_rows
+            } else {
+                std::env::var("DSV41_ACTIVE_TIER_A_MAX_ROWS")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    .unwrap_or(16_384)
+            };
+            let _ = tr.spill_tier_a_to_nvme(max_tier_a_rows)?;
+        }
+        self.used = tr.used;
+        Ok(())
+    }
+
+    /// Compacts a newly loaded Pure-L1 buffer into Tier A NVFP4 RAM (and optionally Tier B NVMe)
+    /// when `active_fp4_enabled()` is on and row count exceeds `hot_tail + block_rows`.
+    pub fn maybe_compact_active(&mut self) -> Result<(), Exception> {
+        use ominix_ops::active_kv::{
+            active_fp4_enabled, active_hot_tail_rows, active_spill_block_rows,
+            force_active_sparse_kv, global_active_nvme_store, ActiveTieredRows,
+        };
+        if !active_fp4_enabled() || self.tiered.is_some() {
+            return Ok(());
+        }
+        let Some(view) = self.view() else {
+            return Ok(());
+        };
+        let nrows = view.shape()[0];
+        let width = view.shape()[1];
+        if width % 16 != 0 {
+            return Ok(());
+        }
+        let hot_tail = active_hot_tail_rows();
+        let block_rows = active_spill_block_rows();
+        if nrows < hot_tail + block_rows {
+            return Ok(());
+        }
+        let store = global_active_nvme_store();
+        let mut tr = ActiveTieredRows::new(width, 0, 0, store);
+        tr.append(&view, None)?;
+        tr.maybe_spill_to_tier_a(hot_tail, block_rows)?;
+        if tr.nvme_store.is_some() {
+            let max_tier_a_rows = if force_active_sparse_kv() {
+                block_rows
+            } else {
+                std::env::var("DSV41_ACTIVE_TIER_A_MAX_ROWS")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    .unwrap_or(16_384)
+            };
+            let _ = tr.spill_tier_a_to_nvme(max_tier_a_rows)?;
+        }
+        self.buf = None;
+        self.used = tr.used;
+        self.tiered = Some(tr);
         Ok(())
     }
 }
@@ -1898,35 +2065,54 @@ impl SparseAttention {
                 } else if self.indexer.is_some() {
                     sh.index_keys = st.index_keys.head(kept);
                 }
-                let rows = match latent {
+                match latent {
                     Some(latent) => {
                         let m = latent.shape()[0];
                         let (cos, sin) = self.base.rope.table((0..m).map(|i| kept * r + i * r));
                         let rotated = self.base.rope.apply(&latent.reshape(&[m, 1, d])?, &cos, &sin, false)?.reshape(&[m, d])?;
                         let packed = crate::quant::quantize_activation_fp4(&rotated, 16, true)?;
-                        st.kv.put(kept, &packed)?;
-                        st.kv.view().ok_or_else(|| Exception::custom("compressed rows after a put"))?
+                        st.kv.put_active(kept, &packed)?;
                     }
                     None => {
                         st.kv.cut(kept);
-                        match st.kv.view() {
-                            Some(v) => v,
-                            None => Array::zeros::<f32>(&[0, d])?.as_dtype(dt)?,
-                        }
                     }
-                };
-                sh.kv = Some(rows);
+                }
+                if !st.kv.is_pure_l1() {
+                    sh.tiered_kv = st.kv.tiered.clone();
+                    sh.kv = None;
+                    sh.gathered = None;
+                } else {
+                    sh.tiered_kv = None;
+                    sh.gathered = None;
+                    sh.kv = Some(match st.kv.view() {
+                        Some(v) => v,
+                        None => Array::zeros::<f32>(&[0, d])?.as_dtype(dt)?,
+                    });
+                }
             }
             host_add(1, t_c);
             let t_p = std::time::Instant::now();
-            let pooled = sh.kv.clone().ok_or_else(|| Exception::custom("a key-source layer runs before this one"))?;
-            let nrows = pooled.shape()[0];
+            let nrows = sh.kv_nrows();
             if self.indexer.is_some() {
                 self.pick_row(f, p, s, at, nrows, sh)?;
+                sh.gathered = None;
+                if let Some(ref tr) = sh.tiered_kv {
+                    if nrows > 0 {
+                        let (tbl, _) = sh.picks.as_ref().expect("picks after pick_row");
+                        let (g_kv, _, rem) = tr.gather_sparse(tbl, None)?;
+                        sh.gathered = Some((g_kv, rem));
+                    }
+                }
             }
-            let (table, _) = sh.picks.clone().ok_or_else(|| Exception::custom("an index-source layer runs before this one"))?;
-            // a session with no compressed row yet: one zero row the empty picks never read
-            let comp = if nrows > 0 { pooled.as_dtype(Dtype::Bfloat16)? } else { Array::zeros::<f32>(&[1, d])?.as_dtype(Dtype::Bfloat16)? };
+            let (comp, table) = if let Some((ref g_kv, ref rem)) = sh.gathered {
+                (g_kv.clone(), rem.clone())
+            } else {
+                let (table, _) = sh.picks.clone().ok_or_else(|| Exception::custom("an index-source layer runs before this one"))?;
+                let pooled = sh.kv.clone().ok_or_else(|| Exception::custom("a key-source layer runs before this one"))?;
+                // a session with no compressed row yet: one zero row the empty picks never read
+                let comp = if nrows > 0 { pooled.as_dtype(Dtype::Bfloat16)? } else { Array::zeros::<f32>(&[1, d])?.as_dtype(Dtype::Bfloat16)? };
+                (comp, table)
+            };
             host_add(2, t_p);
             let t_r = std::time::Instant::now();
             let old = st.window.kv.as_ref().map(|o| {
@@ -2124,9 +2310,9 @@ impl SparseAttention {
                     let rows = |all: &Array| if m == 1 { all.clone() } else { all.index((j as i32..e as i32, ..)) };
                     let st = &mut *states[k];
                     let prev_used = st.kv.used();
-                    st.kv.put(prev_used, &rows(&packed))?;
+                    st.kv.put_active(prev_used, &rows(&packed))?;
                     if let Some(p16) = &packed16 {
-                        if st.kv16.used() == prev_used {
+                        if st.kv.is_pure_l1() && st.kv16.used() == prev_used {
                             st.kv16.put(st.kv16.used(), &rows(p16))?;
                         }
                     }
@@ -2138,11 +2324,20 @@ impl SparseAttention {
             }
             for (k, _) in sess.iter().enumerate() {
                 let st = &*states[k];
-                shared[k].kv = Some(match st.kv.view() {
-                    Some(kv) => kv,
-                    None => Array::zeros::<f32>(&[0, d])?.as_dtype(dt)?,
-                });
-                shared[k].kv16 = if no_kv16() || st.kv16.used() != st.kv.used() { None } else { st.kv16.view() };
+                if !st.kv.is_pure_l1() {
+                    shared[k].tiered_kv = st.kv.tiered.clone();
+                    shared[k].kv = None;
+                    shared[k].kv16 = None;
+                    shared[k].gathered = None;
+                } else {
+                    shared[k].tiered_kv = None;
+                    shared[k].gathered = None;
+                    shared[k].kv = Some(match st.kv.view() {
+                        Some(kv) => kv,
+                        None => Array::zeros::<f32>(&[0, d])?.as_dtype(dt)?,
+                    });
+                    shared[k].kv16 = if no_kv16() || st.kv16.used() != st.kv.used() { None } else { st.kv16.view() };
+                }
                 if self.indexer.is_some() {
                     shared[k].index_keys = st.index_keys.view();
                 }
@@ -2152,18 +2347,31 @@ impl SparseAttention {
         let mut tables: Vec<Option<Array>> = Vec::with_capacity(sess.len());
         for (k, s) in sess.iter().enumerate() {
             let sh = &mut shared[k];
-            let nrows = sh.kv.as_ref().map_or(0, |kv| kv.shape()[0]);
+            let nrows = sh.kv_nrows();
             if self.indexer.is_some() {
                 self.pick_rows(f, p, s.r0, s.n, s.pos, nrows, sh)?;
-            }
-            let (table, _) = sh.picks.clone().ok_or_else(|| Exception::custom("an index-source layer runs before this one"))?;
-            let comp = match (&sh.kv16, nrows > 0) {
-                (Some(k16), true) => k16.clone(),
-                (None, true) => {
-                    let kv = sh.kv.as_ref().expect("compressed rows");
-                    if kv.dtype() == Dtype::Bfloat16 { kv.clone() } else { kv.as_dtype(Dtype::Bfloat16)? }
+                sh.gathered = None;
+                if let Some(ref tr) = sh.tiered_kv {
+                    if nrows > 0 {
+                        let (tbl, _) = sh.picks.as_ref().expect("picks after pick_rows");
+                        let (g_kv, _, rem) = tr.gather_sparse(tbl, None)?;
+                        sh.gathered = Some((g_kv, rem));
+                    }
                 }
-                _ => Array::zeros::<f32>(&[1, d])?.as_dtype(Dtype::Bfloat16)?,
+            }
+            let (comp, table) = if let Some((ref g_kv, ref rem)) = sh.gathered {
+                (g_kv.clone(), rem.clone())
+            } else {
+                let (table, _) = sh.picks.clone().ok_or_else(|| Exception::custom("an index-source layer runs before this one"))?;
+                let comp = match (&sh.kv16, nrows > 0) {
+                    (Some(k16), true) => k16.clone(),
+                    (None, true) => {
+                        let kv = sh.kv.as_ref().expect("compressed rows");
+                        if kv.dtype() == Dtype::Bfloat16 { kv.clone() } else { kv.as_dtype(Dtype::Bfloat16)? }
+                    }
+                    _ => Array::zeros::<f32>(&[1, d])?.as_dtype(Dtype::Bfloat16)?,
+                };
+                (comp, table)
             };
             comps.push(Some(comp));
             tables.push(Some(table));
@@ -2218,9 +2426,9 @@ impl SparseAttention {
                 for (j, &s) in emit.iter().enumerate() {
                     let st = &mut *states[s];
                     let prev_used = st.kv.used();
-                    st.kv.put(prev_used, &row(&packed, j as i32))?;
+                    st.kv.put_active(prev_used, &row(&packed, j as i32))?;
                     if let Some(p16) = &packed16 {
-                        if st.kv16.used() == prev_used {
+                        if st.kv.is_pure_l1() && st.kv16.used() == prev_used {
                             st.kv16.put(st.kv16.used(), &row(p16, j as i32))?;
                         }
                     }
@@ -2231,11 +2439,20 @@ impl SparseAttention {
             }
             for s in 0..n {
                 let st = &*states[s];
-                shared[s].kv = Some(match st.kv.view() {
-                    Some(kv) => kv,
-                    None => Array::zeros::<f32>(&[0, d])?.as_dtype(dt)?,
-                });
-                shared[s].kv16 = if no_kv16() || st.kv16.used() != st.kv.used() { None } else { st.kv16.view() };
+                if !st.kv.is_pure_l1() {
+                    shared[s].tiered_kv = st.kv.tiered.clone();
+                    shared[s].kv = None;
+                    shared[s].kv16 = None;
+                    shared[s].gathered = None;
+                } else {
+                    shared[s].tiered_kv = None;
+                    shared[s].gathered = None;
+                    shared[s].kv = Some(match st.kv.view() {
+                        Some(kv) => kv,
+                        None => Array::zeros::<f32>(&[0, d])?.as_dtype(dt)?,
+                    });
+                    shared[s].kv16 = if no_kv16() || st.kv16.used() != st.kv.used() { None } else { st.kv16.view() };
+                }
                 if self.indexer.is_some() {
                     shared[s].index_keys = st.index_keys.view();
                 }
@@ -2245,19 +2462,32 @@ impl SparseAttention {
         let mut tables: Vec<Option<Array>> = Vec::with_capacity(n);
         for s in 0..n {
             let sh = &mut shared[s];
-            let nrows = sh.kv.as_ref().map_or(0, |k| k.shape()[0]);
+            let nrows = sh.kv_nrows();
             if self.indexer.is_some() {
                 self.pick_row(f, p, s, pos[s], nrows, sh)?;
-            }
-            let (table, _) = sh.picks.clone().ok_or_else(|| Exception::custom("an index-source layer runs before this one"))?;
-            // a session with no compressed row yet: one zero row the empty picks never read
-            let comp = match (&sh.kv16, nrows > 0) {
-                (Some(k16), true) => k16.clone(),
-                (None, true) => {
-                    let kv = sh.kv.as_ref().expect("compressed rows");
-                    if kv.dtype() == Dtype::Bfloat16 { kv.clone() } else { kv.as_dtype(Dtype::Bfloat16)? }
+                sh.gathered = None;
+                if let Some(ref tr) = sh.tiered_kv {
+                    if nrows > 0 {
+                        let (tbl, _) = sh.picks.as_ref().expect("picks after pick_row");
+                        let (g_kv, _, rem) = tr.gather_sparse(tbl, None)?;
+                        sh.gathered = Some((g_kv, rem));
+                    }
                 }
-                _ => Array::zeros::<f32>(&[1, d])?.as_dtype(Dtype::Bfloat16)?,
+            }
+            let (comp, table) = if let Some((ref g_kv, ref rem)) = sh.gathered {
+                (g_kv.clone(), rem.clone())
+            } else {
+                let (table, _) = sh.picks.clone().ok_or_else(|| Exception::custom("an index-source layer runs before this one"))?;
+                // a session with no compressed row yet: one zero row the empty picks never read
+                let comp = match (&sh.kv16, nrows > 0) {
+                    (Some(k16), true) => k16.clone(),
+                    (None, true) => {
+                        let kv = sh.kv.as_ref().expect("compressed rows");
+                        if kv.dtype() == Dtype::Bfloat16 { kv.clone() } else { kv.as_dtype(Dtype::Bfloat16)? }
+                    }
+                    _ => Array::zeros::<f32>(&[1, d])?.as_dtype(Dtype::Bfloat16)?,
+                };
+                (comp, table)
             };
             comps.push(Some(comp));
             tables.push(Some(table));
@@ -2415,7 +2645,7 @@ impl SparseAttention {
             let (cos, sin) = self.base.rope.table((0..n).map(|i| kept * r + i * r));
             let rotated = self.base.rope.apply(&latent.reshape(&[n, 1, d])?, &cos, &sin, false)?.reshape(&[n, d])?;
             let packed = crate::quant::quantize_activation_fp4(&rotated, 16, true)?;
-            state.kv.put(kept, &packed)?;
+            state.kv.put_active(kept, &packed)?;
         }
         Ok(())
     }
@@ -2444,32 +2674,43 @@ impl SparseAttention {
                 // keys made so far: without this the index sources of that step had none to score against
                 shared.index_keys = state.index_keys.head(kept);
             }
-            let rows = match latent {
+            match latent {
                 Some(latent) => {
                     let n = latent.shape()[0];
                     let (cos, sin) = self.base.rope.table((0..n).map(|i| kept * r + i * r));
                     let rotated = self.base.rope.apply(&latent.reshape(&[n, 1, d])?, &cos, &sin, false)?.reshape(&[n, d])?;
                     let packed = crate::quant::quantize_activation_fp4(&rotated, 16, true)?;
-                    state.kv.put(kept, &packed)?;
-                    state.kv.view().ok_or_else(|| Exception::custom("compressed rows after a put"))?
+                    state.kv.put_active(kept, &packed)?;
                 }
                 None => {
                     state.kv.cut(kept);
-                    match state.kv.view() {
-                        Some(v) => v,
-                        None => Array::zeros::<f32>(&[0, d])?.as_dtype(x.dtype())?,
-                    }
                 }
-            };
-            shared.kv = Some(rows);
-            if let Some(k) = shared.index_keys.clone() {
-                attn_prof(0, &[shared.kv.as_ref().expect("rows"), &k], &mut prof)?;
+            }
+            shared.gathered = None;
+            if !state.kv.is_pure_l1() {
+                shared.tiered_kv = state.kv.tiered.clone();
+                shared.kv = None;
+                if let Some(k) = shared.index_keys.clone() {
+                    attn_prof(0, &[&k], &mut prof)?;
+                }
             } else {
-                attn_prof(0, &[shared.kv.as_ref().expect("rows")], &mut prof)?;
+                shared.tiered_kv = None;
+                let rows = match state.kv.view() {
+                    Some(v) => v,
+                    None => Array::zeros::<f32>(&[0, d])?.as_dtype(x.dtype())?,
+                };
+                shared.kv = Some(rows);
+                if let Some(k) = shared.index_keys.clone() {
+                    attn_prof(0, &[shared.kv.as_ref().expect("rows"), &k], &mut prof)?;
+                } else {
+                    attn_prof(0, &[shared.kv.as_ref().expect("rows")], &mut prof)?;
+                }
             }
         }
-        let pooled = shared.kv.clone().expect("a key-source layer runs before this one");
-        let rows = pooled.shape()[0];
+        let rows = shared.kv_nrows();
+        if self.indexer.is_some() {
+            shared.gathered = None;
+        }
         if let Some(indexer) = &self.indexer {
             if rows > 2048 * 8 && fused.is_none() && !wide(t) {
                 return Err(Exception::custom(format!("{rows} compressed rows: candidate blocks are ported for the fused and the wide paths only")));
@@ -2687,15 +2928,43 @@ impl SparseAttention {
         let (y, kv_all, _) = match fused {
             Some(f) => {
                 let (table, count) = shared.picks.as_ref().expect("an index-source layer runs before this one");
-                self.base.core_fused_with(f, x, old.as_ref(), &cos, &sin, start, Some((&pooled, table, *count)), proj)?
+                if let Some(ref tr) = shared.tiered_kv {
+                    if shared.gathered.is_none() {
+                        let (g_kv, _, rem) = tr.gather_sparse(table, None)?;
+                        shared.gathered = Some((g_kv, rem));
+                    }
+                    let (g_kv, rem) = shared.gathered.as_ref().expect("gathered");
+                    self.base.core_fused_with(f, x, old.as_ref(), &cos, &sin, start, Some((g_kv, rem, *count)), proj)?
+                } else {
+                    let pooled = shared.kv.as_ref().expect("a key-source layer runs before this one");
+                    self.base.core_fused_with(f, x, old.as_ref(), &cos, &sin, start, Some((pooled, table, *count)), proj)?
+                }
             }
             None if wide(t) => {
                 let (table, count) = shared.picks.as_ref().expect("an index-source layer runs before this one");
-                self.base.core_wide(x, old.as_ref(), &cos, &sin, start, Some((&pooled, table, *count)))?
+                if let Some(ref tr) = shared.tiered_kv {
+                    if shared.gathered.is_none() {
+                        let (g_kv, _, rem) = tr.gather_sparse(table, None)?;
+                        shared.gathered = Some((g_kv, rem));
+                    }
+                    let (g_kv, rem) = shared.gathered.as_ref().expect("gathered");
+                    self.base.core_wide(x, old.as_ref(), &cos, &sin, start, Some((g_kv, rem, *count)))?
+                } else {
+                    let pooled = shared.kv.as_ref().expect("a key-source layer runs before this one");
+                    self.base.core_wide(x, old.as_ref(), &cos, &sin, start, Some((pooled, table, *count)))?
+                }
             }
             None => {
                 let (table, count) = shared.chosen.as_ref().expect("an index-source layer ran before this one on the host path (the fused pick leaves no host table)");
                 let slots = Slots::with_chosen(t, start, old_len, w, Some((table, *count)));
+                let pooled = match (&shared.kv, &shared.tiered_kv) {
+                    (Some(kv), _) => kv.clone(),
+                    (None, Some(tr)) => match tr.materialize_bf16()? {
+                        Some(v) => v,
+                        None => Array::zeros::<f32>(&[0, d])?.as_dtype(x.dtype())?,
+                    },
+                    (None, None) => return Err(Exception::custom("a key-source layer runs before this one")),
+                };
                 self.base.core_with(x, old.as_ref(), &cos, &sin, &slots, Some(&pooled))?
             }
         };

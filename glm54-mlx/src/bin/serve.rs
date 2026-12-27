@@ -118,15 +118,24 @@ struct PrefixCachePool {
     max_slots: usize,
     max_total_tokens: usize,
     tick: u64,
+    cold_store: Option<Arc<ominix_ops::kv_store::ColdKvDiskStore>>,
+    model_tag: String,
 }
 
 impl PrefixCachePool {
-    fn new(max_slots: usize, max_total_tokens: usize) -> Self {
+    fn new(
+        max_slots: usize,
+        max_total_tokens: usize,
+        cold_store: Option<Arc<ominix_ops::kv_store::ColdKvDiskStore>>,
+        model_tag: String,
+    ) -> Self {
         Self {
             slots: Vec::with_capacity(max_slots),
             max_slots,
             max_total_tokens,
             tick: 0,
+            cold_store,
+            model_tag,
         }
     }
 
@@ -172,6 +181,16 @@ impl PrefixCachePool {
             return false;
         };
         let mut evicted = self.slots.remove(idx);
+        if let Some(ref store) = self.cold_store {
+            if evicted.tokens.len() >= 1024 {
+                if let Ok(snap) = evicted
+                    .cache
+                    .to_cold_snapshot(&self.model_tag, evicted.tokens.clone())
+                {
+                    store.enqueue_save(snap);
+                }
+            }
+        }
         evicted.cache.reset();
         drop(evicted);
         unsafe {
@@ -358,6 +377,42 @@ impl PrefixCachePool {
             return (cloned_cache, keep);
         }
 
+        // 5. ADR 0007 Phase 2: Cold L2 NVMe Prefix Restore (restart-persistent, ~50-150ms vs 10-60s prefill!)
+        if let Some(ref store) = self.cold_store {
+            if let Some((hash, matched_len)) = store.best_match(prompt, 512) {
+                let keep = if use_mtp {
+                    matched_len
+                        .saturating_sub(1)
+                        .min(prompt.len().saturating_sub(1))
+                } else {
+                    matched_len.min(prompt.len().saturating_sub(1))
+                };
+                if keep >= 256 {
+                    if let Ok(snap) = store.load(&hash) {
+                        let mut restored = model.new_cache();
+                        if restored.from_cold_snapshot(&snap).is_ok()
+                            && restored.can_reuse_prefix(keep, use_mtp)
+                        {
+                            restored.truncate_main(keep as i32);
+                            if use_mtp {
+                                restored.truncate_mtp(keep as i32);
+                            } else {
+                                restored.truncate_mtp(0);
+                            }
+                            while self.total_tokens() + active_tokens + prompt.len()
+                                > self.max_total_tokens
+                            {
+                                if !self.evict_lru_one() {
+                                    break;
+                                }
+                            }
+                            return (restored, keep);
+                        }
+                    }
+                }
+            }
+        }
+
         (model.new_cache(), 0)
     }
 
@@ -481,6 +536,7 @@ struct ServerShared {
     task_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     active_slots: AtomicUsize,
     waiting_count: AtomicUsize,
+    cold_store: Option<Arc<ominix_ops::kv_store::ColdKvDiskStore>>,
 }
 
 fn unix_secs() -> u64 {
@@ -1914,6 +1970,16 @@ fn handle_http_client(mut stream: TcpStream, shared: Arc<ServerShared>) {
             let payload = oasp_state_json(&shared).to_string();
             write_http(&mut stream, "200 OK", "application/json", &payload);
         }
+        ("GET", "/v1/oasp/kv/stats") | ("GET", "/oasp/kv/stats") => {
+            let payload = json!({
+                "model": shared.model_id,
+                "context_window": shared.context_window,
+                "active_kv": ominix_ops::active_kv::active_kv_stats_json(),
+                "l2_nvme": shared.cold_store.as_ref().map(|s| s.stats_json()),
+            })
+            .to_string();
+            write_http(&mut stream, "200 OK", "application/json", &payload);
+        }
         ("GET", "/models") | ("GET", "/v1/models") => {
             let in_mods = if shared.has_vision {
                 json!(["text", "image"])
@@ -2650,7 +2716,42 @@ fn main() -> Result<(), Exception> {
         std::env::var("GLM54_CTL").unwrap_or_else(|_| "10.145.201.210:59554".to_string());
 
     let model = load_model(&model_dir, rank, world_size, true, true)?;
-    let mut pool = PrefixCachePool::new(cache_slots, cache_max_tokens);
+    let cold_store = std::env::var("GLM54_KV_DISK_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("GLM54_KV_DISK")
+                .ok()
+                .filter(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .map(|_| "/Users/Shared/glm54-kvcache".to_string())
+        })
+        .and_then(|dir| {
+            let gb: u64 = std::env::var("GLM54_KV_DISK_GB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(512);
+            match ominix_ops::kv_store::ColdKvDiskStore::open(&dir, &model_id, gb << 30) {
+                Ok(s) => {
+                    if rank == 0 {
+                        eprintln!(
+                            "glm54-serve L2 NVMe cold KV ready: dir={dir}, hydrated={} entries, budget={gb} GiB",
+                            s.entry_count()
+                        );
+                    }
+                    Some(s)
+                }
+                Err(e) => {
+                    eprintln!("glm54-serve L2 NVMe cold KV disabled: {e}");
+                    None
+                }
+            }
+        });
+    let mut pool = PrefixCachePool::new(
+        cache_slots,
+        cache_max_tokens,
+        cold_store.clone(),
+        model_id.clone(),
+    );
     let mut active: HashMap<u64, ActiveSlot> = HashMap::new();
 
     if rank > 0 {
@@ -2704,6 +2805,7 @@ fn main() -> Result<(), Exception> {
         task_cancels: Mutex::new(HashMap::new()),
         active_slots: AtomicUsize::new(0),
         waiting_count: AtomicUsize::new(0),
+        cold_store,
     });
 
     let listen_addr = format!("{bind_host}:{port}");

@@ -31,6 +31,7 @@ pub mod noise;
 pub mod policy;
 pub mod quant;
 pub mod serve;
+pub mod tiered_kdn;
 pub mod topk;
 pub mod vision;
 pub mod weights;
