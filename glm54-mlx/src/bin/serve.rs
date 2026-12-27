@@ -15,7 +15,9 @@
 //! - **Real-Time Incremental `<tool_call>` Streaming**:
 //!   Streams JSON-escaped `tool_call_args` live during large `write_file`/`exec_command` calls.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -59,12 +61,14 @@ enum CtrlMsg {
         images: Vec<PreprocessedRgb>,
         max_tokens: usize,
         spec_k: usize,
+        prefill_quantum: usize,
         parent_ctx_id: Option<String>,
         out_ctx_id: Option<String>,
     },
     Step {
         slot_id: u64,
         quantum_steps: usize,
+        prefill_quantum: usize,
     },
     Cancel {
         slot_id: u64,
@@ -141,12 +145,17 @@ impl PrefixCachePool {
 
     fn compute_keep(s: &CachedSession, prompt: &[i32], use_mtp: bool) -> usize {
         let lcp = Self::longest_common_prefix(&s.tokens, prompt);
-        if use_mtp {
+        let cand = if use_mtp {
             lcp.saturating_sub(1)
                 .min(s.mtp_valid_len)
                 .min(prompt.len().saturating_sub(1))
         } else {
             lcp.min(s.tokens.len()).min(prompt.len().saturating_sub(1))
+        };
+        if s.cache.can_reuse_prefix(cand, use_mtp) {
+            cand
+        } else {
+            0
         }
     }
 
@@ -306,7 +315,7 @@ impl PrefixCachePool {
             } else {
                 lcp.min(main_off).min(prompt.len().saturating_sub(1))
             };
-            if keep >= 256 {
+            if keep >= 256 && s.session.cache.can_reuse_prefix(keep, use_mtp) {
                 let better = match best_active {
                     None => true,
                     Some((bsid, bk)) => keep > bk || (keep == bk && sid < bsid),
@@ -720,20 +729,74 @@ fn append_oasp_delta_items(msgs: &mut Vec<ChatMessage>, delta: Option<&Value>) {
                     name: None,
                 });
             }
+            "reasoning" => {
+                let mut r_text = String::new();
+                if let Some(s) = obj.get("text").and_then(Value::as_str) {
+                    r_text.push_str(s);
+                } else if let Some(arr) = obj.get("content").and_then(Value::as_array) {
+                    for part in arr {
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            r_text.push_str(t);
+                        }
+                    }
+                } else if let Some(s) = obj.get("content").and_then(Value::as_str) {
+                    r_text.push_str(s);
+                }
+                if !r_text.is_empty() {
+                    if let Some(last) = msgs.last_mut() {
+                        if last.role == "assistant"
+                            && last.content.is_none()
+                            && last.tool_calls.is_none()
+                        {
+                            let entry = last.reasoning_content.get_or_insert_with(String::new);
+                            entry.push_str(&r_text);
+                            continue;
+                        }
+                    }
+                    msgs.push(ChatMessage {
+                        role: "assistant".into(),
+                        content: None,
+                        reasoning_content: Some(r_text),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                    });
+                }
+            }
             _ => {
                 let role = obj
                     .get("role")
                     .and_then(Value::as_str)
                     .unwrap_or("user")
                     .to_string();
+                let content = obj.get("content").cloned();
+                let reasoning_content = obj
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string());
+                let tool_calls = obj.get("tool_calls").and_then(Value::as_array).cloned();
+                if role == "assistant" {
+                    if let Some(last) = msgs.last_mut() {
+                        if last.role == "assistant"
+                            && last.content.is_none()
+                            && last.tool_calls.is_none()
+                        {
+                            last.content = content;
+                            if reasoning_content.is_some() {
+                                last.reasoning_content = reasoning_content;
+                            }
+                            if tool_calls.is_some() {
+                                last.tool_calls = tool_calls;
+                            }
+                            continue;
+                        }
+                    }
+                }
                 msgs.push(ChatMessage {
                     role,
-                    content: obj.get("content").cloned(),
-                    reasoning_content: obj
-                        .get("reasoning_content")
-                        .and_then(Value::as_str)
-                        .map(|s| s.to_string()),
-                    tool_calls: obj.get("tool_calls").and_then(Value::as_array).cloned(),
+                    content,
+                    reasoning_content,
+                    tool_calls,
                     tool_call_id: obj
                         .get("tool_call_id")
                         .and_then(Value::as_str)
@@ -888,6 +951,11 @@ fn handle_oasp_ws_connection(
 ) {
     let writer = Arc::new(Mutex::new(raw_writer));
     let conn_cancels: Arc<Mutex<Vec<Arc<AtomicBool>>>> = Arc::new(Mutex::new(Vec::new()));
+    // Per-connection dedup map: `(parent_ctx_id, prompt_hash) -> active cancel_flag`.
+    // If a client times out and retries the exact same turn over the same persistent WS
+    // before the previous attempt finished, immediately cancel the superseded duplicate!
+    let conn_dedup: Arc<Mutex<HashMap<(Option<String>, u64), Arc<AtomicBool>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
     loop {
         let frame = match read_ws_message(&mut reader) {
@@ -1237,7 +1305,68 @@ fn handle_oasp_ws_connection(
                                 .as_deref(),
                             Some("none") | Some("off")
                         );
-                        let prompt_ids = match shared.chat.encode(&rendered, false) {
+                        // Pure-CPU multimodal image decode & resize on WS handler thread (zero Metal ops!)
+                        let raw_images = match extract_image_bytes(&messages) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                if let Some(id) = id_opt {
+                                    let _ = ws_send_json(
+                                        &writer,
+                                        &json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": { "code": -32602, "message": e }
+                                        }),
+                                    );
+                                }
+                                continue;
+                            }
+                        };
+                        if !raw_images.is_empty() && !shared.has_vision {
+                            if let Some(id) = id_opt {
+                                let _ = ws_send_json(
+                                    &writer,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32602, "message": "vision tower not loaded on this server instance" }
+                                    }),
+                                );
+                            }
+                            continue;
+                        }
+                        let mut preprocessed_images = Vec::with_capacity(raw_images.len());
+                        let mut vis_tok_counts = Vec::with_capacity(raw_images.len());
+                        let mut img_err: Option<String> = None;
+                        for img_bytes in &raw_images {
+                            match decode_and_resize_image_cpu(img_bytes, &shared.image_processor) {
+                                Ok(pre) => {
+                                    vis_tok_counts.push(
+                                        pre.merged_token_count(shared.image_processor.merge_size),
+                                    );
+                                    preprocessed_images.push(pre);
+                                }
+                                Err(e) => {
+                                    img_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(e) = img_err {
+                            if let Some(id) = id_opt {
+                                let _ = ws_send_json(
+                                    &writer,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32602, "message": e }
+                                    }),
+                                );
+                            }
+                            continue;
+                        }
+
+                        let raw_prompt_ids = match shared.chat.encode(&rendered, false) {
                             Ok(ids) => ids,
                             Err(e) => {
                                 if let Some(id) = id_opt {
@@ -1252,6 +1381,15 @@ fn handle_oasp_ws_connection(
                                 }
                                 continue;
                             }
+                        };
+                        let prompt_ids = if vis_tok_counts.is_empty() {
+                            raw_prompt_ids
+                        } else {
+                            shared.chat.expand_image_tokens(
+                                &raw_prompt_ids,
+                                shared.image_token_id,
+                                &vis_tok_counts,
+                            )
                         };
                         let prompt_len = prompt_ids.len();
                         if prompt_len == 0 || prompt_len >= shared.context_window {
@@ -1297,6 +1435,19 @@ fn handle_oasp_ws_connection(
                             format!("ctx_{}", CTX_COUNTER.fetch_add(1, Ordering::Relaxed));
                         let arg_types = extract_tool_arg_types(tools_opt.as_deref());
                         let cancel_flag = Arc::new(AtomicBool::new(false));
+                        let mut hasher = DefaultHasher::new();
+                        prompt_ids.hash(&mut hasher);
+                        let dedup_key = (parent_ctx_id.clone(), hasher.finish());
+                        if let Ok(mut dmap) = conn_dedup.lock() {
+                            if let Some(prev_flag) =
+                                dmap.insert(dedup_key.clone(), Arc::clone(&cancel_flag))
+                            {
+                                prev_flag.store(true, Ordering::Relaxed);
+                                eprintln!(
+                                    "[oasp #{req_num} {task_id}] SUPERSEDED duplicate retry on same WS (prompt={prompt_len})"
+                                );
+                            }
+                        }
                         if let Ok(mut map) = shared.task_cancels.lock() {
                             map.insert(task_id.clone(), Arc::clone(&cancel_flag));
                         }
@@ -1310,7 +1461,7 @@ fn handle_oasp_ws_connection(
                             .tx
                             .send(PendingReq {
                                 prompt_ids,
-                                images: Vec::new(),
+                                images: preprocessed_images,
                                 max_tokens,
                                 spec_k: shared.default_spec_k,
                                 parent_ctx_id: parent_ctx_id.clone(),
@@ -1362,6 +1513,8 @@ fn handle_oasp_ws_connection(
                         let writer_c = Arc::clone(&writer);
                         let shared_c = Arc::clone(&shared);
                         let cancel_c = Arc::clone(&cancel_flag);
+                        let dedup_c = Arc::clone(&conn_dedup);
+                        let dedup_key_c = dedup_key;
                         let parent_label = parent_ctx_id
                             .clone()
                             .unwrap_or_else(|| "root".to_string());
@@ -1609,6 +1762,14 @@ fn handle_oasp_ws_connection(
                             }
                             if let Ok(mut map) = shared_c.task_cancels.lock() {
                                 map.remove(&task_id);
+                            }
+                            if let Ok(mut dmap) = dedup_c.lock() {
+                                if dmap
+                                    .get(&dedup_key_c)
+                                    .map_or(false, |f| Arc::ptr_eq(f, &cancel_c))
+                                {
+                                    dmap.remove(&dedup_key_c);
+                                }
                             }
                         });
                     }
@@ -2217,11 +2378,33 @@ fn exec_ctrl_msg(
             images,
             max_tokens,
             spec_k,
+            prefill_quantum,
             parent_ctx_id,
             out_ctx_id,
         } => {
             let use_mtp = spec_k > 0 && model.mtp.is_some();
-            let encoded_images = if !images.is_empty() {
+            let img_tok = model.config.image_token_id;
+            let act_toks = active_token_sum(active);
+            let (mut cache, mut keep) = pool.checkout(
+                model,
+                &prompt_ids,
+                use_mtp,
+                parent_ctx_id.as_deref(),
+                active,
+                act_toks,
+            );
+            // Guard against cloning a text-only prefix [0..keep) from a multimodal donor slot
+            // whose `rope_delta` was non-zero due to images appearing AFTER `keep`.
+            if keep > 0 && !prompt_ids[..keep].contains(&img_tok) {
+                cache.rope_delta = 0;
+            }
+            // If all image tokens are already baked into the cached prefix [0..keep), skip ViT
+            // completely and continue suffix prefill with `cache.rope_delta` preserved!
+            let need_vision_prefill =
+                !images.is_empty() && (keep == 0 || prompt_ids[keep..].contains(&img_tok));
+            let encoded_images = if need_vision_prefill {
+                cache.reset();
+                keep = 0;
                 let Some(ref vis) = model.vision else {
                     if let Some(tx) = rank0_tx {
                         let _ = tx.send(StreamEvent::Done(Err("vision tower not loaded".into())));
@@ -2273,21 +2456,7 @@ fn exec_ctrl_msg(
             } else {
                 None
             };
-
-            let (cache, keep) = if encoded_images.is_some() {
-                (model.new_cache(), 0)
-            } else {
-                let act_toks = active_token_sum(active);
-                pool.checkout(
-                    model,
-                    &prompt_ids,
-                    use_mtp,
-                    parent_ctx_id.as_deref(),
-                    active,
-                    act_toks,
-                )
-            };
-            match model.start_decode_session(
+            match model.start_preemptible_session(
                 &prompt_ids,
                 encoded_images.as_ref(),
                 cache,
@@ -2295,6 +2464,7 @@ fn exec_ctrl_msg(
                 max_tokens,
                 spec_k,
                 1024,
+                prefill_quantum,
                 false,
                 group,
             ) {
@@ -2343,18 +2513,23 @@ fn exec_ctrl_msg(
         CtrlMsg::Step {
             slot_id,
             quantum_steps,
+            prefill_quantum,
         } => {
             let Some(mut slot) = active.remove(&slot_id) else {
                 return None;
             };
             let tx_ref = slot.tx.clone();
-            let step_res = slot
-                .session
-                .step_quantum(model, quantum_steps, group, |batch| {
+            let step_res = slot.session.step_quantum_with_prefill(
+                model,
+                quantum_steps,
+                prefill_quantum,
+                group,
+                |batch| {
                     if let Some(ref tx) = tx_ref {
                         let _ = tx.send(StreamEvent::Tokens(batch.to_vec()));
                     }
-                });
+                },
+            );
             match step_res {
                 Ok(true) => {
                     let (ret_cache, stats) = slot.session.finish_into_stats(model.rank);
@@ -2452,7 +2627,7 @@ fn main() -> Result<(), Exception> {
     let cache_max_tokens: usize = std::env::var("GLM54_CACHE_MAX_TOKENS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(140_000);
+        .unwrap_or(180_000);
     let max_active_slots: usize = std::env::var("GLM54_MAX_ACTIVE_SLOTS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -2460,7 +2635,11 @@ fn main() -> Result<(), Exception> {
     let quantum_steps: usize = std::env::var("GLM54_QUANTUM_STEPS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(24);
+        .unwrap_or(12);
+    let prefill_quantum: usize = std::env::var("GLM54_PREFILL_QUANTUM")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4096);
 
     let group = Group::init_if_distributed("GLM54_DIST_BACKEND")?;
     let (rank, world_size) = match &group {
@@ -2531,7 +2710,7 @@ fn main() -> Result<(), Exception> {
     let http_listener = TcpListener::bind(&listen_addr)
         .map_err(|e| Exception::custom(format!("bind http {listen_addr}: {e}")))?;
     eprintln!(
-        "glm54-serve listening on http://{listen_addr} + ws://{listen_addr}/v1/oasp/ws (OASP/1.0-draft, epoch={engine_epoch_id}, model={model_id}, ctx={context_window}, TP={world_size}, spec_k={default_spec_k}, active_slots={max_active_slots}, quantum={quantum_steps}, prefix_cache={cache_slots} slots / {cache_max_tokens} toks)"
+        "glm54-serve listening on http://{listen_addr} + ws://{listen_addr}/v1/oasp/ws (OASP/1.0-draft, epoch={engine_epoch_id}, model={model_id}, ctx={context_window}, TP={world_size}, spec_k={default_spec_k}, active_slots={max_active_slots}, quantum={quantum_steps}, prefill_quantum={prefill_quantum}, prefix_cache={cache_slots} slots / {cache_max_tokens} toks)"
     );
 
     let shared_http = Arc::clone(&shared);
@@ -2561,7 +2740,8 @@ fn main() -> Result<(), Exception> {
             pending_overflow.push_back(req);
         }
 
-        // 2. Admit queued requests up to `max_active_slots` (skipping any cancelled requests immediately!)
+        // 2. Admit at most 1 new queued request per scheduler tick (skipping cancelled entries)
+        //    so a burst of cold prefills interleaves with active decode slots instead of stalling!
         while rr_queue.len() < max_active_slots {
             let Some(req) = pending_overflow.pop_front() else {
                 break;
@@ -2578,6 +2758,7 @@ fn main() -> Result<(), Exception> {
                 images: req.images,
                 max_tokens: req.max_tokens,
                 spec_k: req.spec_k,
+                prefill_quantum,
                 parent_ctx_id: req.parent_ctx_id,
                 out_ctx_id: req.out_ctx_id,
             };
@@ -2599,6 +2780,7 @@ fn main() -> Result<(), Exception> {
                 rr_queue.push_back(active_id);
             }
             shared.active_slots.store(rr_queue.len(), Ordering::Relaxed);
+            break;
         }
 
         // 3. Step 1 fair quantum on the front active slot (or cancel it immediately if client disconnected!)
@@ -2618,6 +2800,7 @@ fn main() -> Result<(), Exception> {
                 let ctrl = CtrlMsg::Step {
                     slot_id,
                     quantum_steps,
+                    prefill_quantum,
                 };
                 if !workers.is_empty() {
                     if let Err(e) = send_ctrl_to_workers(&mut workers, &ctrl) {

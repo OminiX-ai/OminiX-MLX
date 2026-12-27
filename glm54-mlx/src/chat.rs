@@ -71,7 +71,7 @@ pub fn visible_text(content: Option<&Value>) -> String {
                             if let Some(t) = map.get("text").and_then(|x| x.as_str()) {
                                 out.push_str(t);
                             }
-                        } else if matches!(ty, "image" | "image_url") {
+                        } else if matches!(ty, "image" | "image_url" | "input_image") {
                             out.push_str("<|begin_of_image|><|image|><|end_of_image|>");
                         } else if matches!(ty, "video" | "video_url") {
                             out.push_str("<|begin_of_video|><|video|><|end_of_video|>");
@@ -1156,7 +1156,7 @@ pub fn extract_image_bytes(messages: &[ChatMessage]) -> Result<Vec<Vec<u8>>, Str
                 continue;
             };
             let ty = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if !matches!(ty, "image" | "image_url") {
+            if !matches!(ty, "image" | "image_url" | "input_image") {
                 continue;
             }
             let url = obj

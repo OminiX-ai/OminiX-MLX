@@ -672,9 +672,12 @@ impl Glm54Model {
         Ok((first_tok, last_h))
     }
 
-    /// Start a preemptible decode session (runs prefill suffix + emits first token immediately).
+    /// Start a preemptible session supporting both chunked preemptive prefill (`prefill_quantum`
+    /// tokens per scheduling slice) and preemptive decode (`step_quantum`).
+    /// When the uncached prompt suffix fits within `prefill_quantum`, prefill completes
+    /// immediately and the first generated token is emitted in the returned `Vec<i32>`.
     #[allow(clippy::too_many_arguments)]
-    pub fn start_decode_session(
+    pub fn start_preemptible_session(
         &self,
         prompt: &[i32],
         images: Option<&EncodedImageBatch>,
@@ -683,65 +686,101 @@ impl Glm54Model {
         max_new_tokens: usize,
         spec_k: usize,
         chunk_size: usize,
+        prefill_quantum: usize,
         ignore_eos: bool,
         group: Option<&Group>,
     ) -> Result<(DecodeSession, Vec<i32>), Exception> {
+        let n = prompt.len();
+        assert!(n > 0 && cached_prefix_len < n);
         let eos_ids = self.config.eos_token_ids();
         let use_mtp = spec_k > 0 && self.mtp.is_some();
 
-        let t0 = Instant::now();
-        let (cur_tok, cur_h) = self.prefill_suffix(
+        cache.truncate_main(cached_prefix_len as i32);
+        if use_mtp {
+            cache.truncate_mtp(cached_prefix_len as i32);
+        }
+
+        let mm_prepared = if let Some(img_batch) = images {
+            if cached_prefix_len != 0 {
+                return Err(Exception::custom(
+                    "multimodal prefill requires cached_prefix_len == 0",
+                ));
+            }
+            let (emb, pos, delta) = self.build_multimodal_inputs(prompt, img_batch)?;
+            cache.rope_delta = delta;
+            Some((emb, pos))
+        } else {
+            if cached_prefix_len == 0 {
+                cache.rope_delta = 0;
+            }
+            None
+        };
+
+        let mut sess = DecodeSession {
+            cache,
+            prompt_len: n,
+            cached_prompt_tokens: cached_prefix_len,
+            max_new_tokens,
+            spec_k,
+            use_mtp,
+            ignore_eos,
+            eos_ids,
+            cur_tok: 0,
+            cur_h: None,
+            prefill: Some(PrefillProgress {
+                prompt: prompt.to_vec(),
+                mm_prepared,
+                pos: cached_prefix_len,
+                chunk_size: chunk_size.max(1),
+                prev_last_h: None,
+            }),
+            generated: Vec::with_capacity(max_new_tokens.min(4096)),
+            prefill_secs: 0.0,
+            decode_secs: 0.0,
+            verify_steps: 0,
+            total_drafted: 0,
+            total_accepted_drafts: 0,
+            draft_secs_acc: 0.0,
+            verify_secs_acc: 0.0,
+            mtp_valid_len: 0,
+            hit_eos: false,
+            finished: false,
+            mtp_lazy_pending: false,
+        };
+
+        let mut first_stream = Vec::new();
+        sess.step_prefill_quantum(self, prefill_quantum, group, |toks| {
+            first_stream.extend_from_slice(toks);
+        })?;
+        Ok((sess, first_stream))
+    }
+
+    /// Start a preemptible decode session (runs full prefill suffix + emits first token immediately).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_decode_session(
+        &self,
+        prompt: &[i32],
+        images: Option<&EncodedImageBatch>,
+        cache: ModelCache,
+        cached_prefix_len: usize,
+        max_new_tokens: usize,
+        spec_k: usize,
+        chunk_size: usize,
+        ignore_eos: bool,
+        group: Option<&Group>,
+    ) -> Result<(DecodeSession, Vec<i32>), Exception> {
+        self.start_preemptible_session(
             prompt,
             images,
+            cache,
             cached_prefix_len,
-            &mut cache,
+            max_new_tokens,
+            spec_k,
             chunk_size,
-            use_mtp,
+            usize::MAX,
+            ignore_eos,
             group,
-        )?;
-        let prefill_secs = t0.elapsed().as_secs_f64();
-
-        let mut generated = Vec::with_capacity(max_new_tokens.min(4096));
-        let first_is_eos = !ignore_eos && eos_ids.contains(&cur_tok);
-        generated.push(cur_tok);
-        let first_stream = if !first_is_eos { vec![cur_tok] } else { Vec::new() };
-
-        let mtp_valid_len = if use_mtp {
-            let v = prompt.len().saturating_sub(1);
-            cache.truncate_mtp(v as i32);
-            v
-        } else {
-            0
-        };
-        let finished = first_is_eos || generated.len() >= max_new_tokens;
-
-        Ok((
-            DecodeSession {
-                cache,
-                prompt_len: prompt.len(),
-                cached_prompt_tokens: cached_prefix_len,
-                max_new_tokens,
-                spec_k,
-                use_mtp,
-                ignore_eos,
-                eos_ids,
-                cur_tok,
-                cur_h,
-                generated,
-                prefill_secs,
-                decode_secs: 0.0,
-                verify_steps: 0,
-                total_drafted: 0,
-                total_accepted_drafts: 0,
-                draft_secs_acc: 0.0,
-                verify_secs_acc: 0.0,
-                mtp_valid_len,
-                hit_eos: first_is_eos,
-                finished,
-                mtp_lazy_pending: false,
-            },
-            first_stream,
-        ))
+        )
     }
 
     pub fn generate_greedy(
@@ -810,6 +849,16 @@ impl Glm54Model {
     }
 }
 
+/// Incremental prefill state allowing long prompts to be time-sliced across scheduling quanta
+/// with streaming per-chunk Layer 78 MTP prefill (zero multi-chunk hidden-state accumulation!).
+struct PrefillProgress {
+    prompt: Vec<i32>,
+    mm_prepared: Option<(Array, Array)>,
+    pos: usize,
+    chunk_size: usize,
+    prev_last_h: Option<Array>,
+}
+
 /// Preemptible decode session owning a Dual-Bank `ModelCache`.
 pub struct DecodeSession {
     pub cache: ModelCache,
@@ -821,7 +870,8 @@ pub struct DecodeSession {
     ignore_eos: bool,
     eos_ids: Vec<i32>,
     cur_tok: i32,
-    cur_h: Array,
+    cur_h: Option<Array>,
+    prefill: Option<PrefillProgress>,
     pub generated: Vec<i32>,
     prefill_secs: f64,
     decode_secs: f64,
@@ -837,6 +887,180 @@ pub struct DecodeSession {
 }
 
 impl DecodeSession {
+    pub fn is_prefilling(&self) -> bool {
+        self.prefill.is_some()
+    }
+
+    /// Advance prefill by up to `max_tokens` prompt tokens (in `chunk_size` chunks),
+    /// running Layer 78 MTP incrementally per chunk. When the final prompt token is
+    /// prefilled, emits the first generated token via `on_tokens` and transitions to decode.
+    pub fn step_prefill_quantum<F>(
+        &mut self,
+        model: &Glm54Model,
+        max_tokens: usize,
+        group: Option<&Group>,
+        mut on_tokens: F,
+    ) -> Result<bool, Exception>
+    where
+        F: FnMut(&[i32]),
+    {
+        if self.finished || max_tokens == 0 {
+            return Ok(self.finished);
+        }
+        let Some(mut pf) = self.prefill.take() else {
+            return Ok(self.finished);
+        };
+        let t0 = Instant::now();
+        let n = pf.prompt.len();
+        let target_end = pf.pos.saturating_add(max_tokens).min(n);
+
+        while pf.pos < target_end {
+            let end = (pf.pos + pf.chunk_size).min(target_end);
+            let c_len = (end - pf.pos) as i32;
+            let h = if let Some((ref full_emb, ref full_pos)) = pf.mm_prepared {
+                let emb_c = full_emb.index((.., pf.pos as i32..end as i32, ..));
+                let pos_c = full_pos.index((.., pf.pos as i32..end as i32));
+                model.forward_hidden_embeds(&emb_c, &pos_c, &mut self.cache, group)?
+            } else {
+                let chunk = Array::from_slice(&pf.prompt[pf.pos..end], &[1, c_len]);
+                model.forward_hidden(&chunk, &mut self.cache, group)?
+            };
+
+            let mut to_eval: Vec<&Array> = Vec::with_capacity(56);
+            to_eval.push(&h);
+            for c in &self.cache.full_layers {
+                if let Some(ref ik) = c.idx_k {
+                    to_eval.push(ik);
+                }
+            }
+            for c in &self.cache.swa_layers {
+                if let Some(ref a) = c.kv_latent {
+                    to_eval.push(a);
+                }
+                if let Some(ref a) = c.k_pe {
+                    to_eval.push(a);
+                }
+            }
+            mlx_rs::transforms::eval(to_eval)?;
+
+            // Incremental Layer 78 MTP prefill on this chunk (zero cross-chunk hidden retention!)
+            if self.use_mtp {
+                if let (Some(ref mtp), Some(ref mut mtp_cache)) =
+                    (&model.mtp, &mut self.cache.mtp_layer)
+                {
+                    let mtp_pair: Option<(Array, usize)> = match pf.prev_last_h.take() {
+                        Some(ph) => {
+                            if c_len > 1 {
+                                let head = h.index((.., ..(c_len - 1), ..));
+                                let cat = mlx_rs::ops::concatenate_axis(&[&ph, &head], 1)?;
+                                Some((cat, pf.pos - 1))
+                            } else {
+                                Some((ph, pf.pos - 1))
+                            }
+                        }
+                        None => {
+                            if c_len > 1 {
+                                Some((h.index((.., ..(c_len - 1), ..)), pf.pos))
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some((mtp_h, mtp_start)) = mtp_pair {
+                        let m_len = (end - 1 - mtp_start) as i32;
+                        let mtp_ids = &pf.prompt[(mtp_start + 1)..end];
+                        let m_chunk = Array::from_slice(mtp_ids, &[1, m_len]);
+                        let (emb_ov, pos_c) =
+                            if let Some((ref full_emb, ref full_pos)) = pf.mm_prepared {
+                                let e = full_emb.index((
+                                    ..,
+                                    (mtp_start + 1) as i32..end as i32,
+                                    ..,
+                                ));
+                                let p = full_pos.index((
+                                    ..,
+                                    mtp_start as i32..(end - 1) as i32,
+                                ));
+                                (Some(e), p)
+                            } else {
+                                let p = text_mrope_positions(
+                                    mtp_start as i32 + self.cache.rope_delta,
+                                    m_len,
+                                );
+                                (None, p)
+                            };
+                        let (mh, _) = mtp.forward(
+                            &model.embed_tokens,
+                            &m_chunk,
+                            emb_ov.as_ref(),
+                            &mtp_h,
+                            &pos_c,
+                            &model.mrope,
+                            mtp_cache,
+                            None,
+                            &model.fp8,
+                            &model.idx_kernel,
+                            &model.loop_ops,
+                            group,
+                        )?;
+                        if let Some(ref ik) = mtp_cache.idx_k {
+                            mlx_rs::transforms::eval([&mh, ik])?;
+                        } else {
+                            mh.eval()?;
+                        }
+                    }
+                }
+            }
+
+            pf.prev_last_h = Some(h.index((.., (c_len - 1)..c_len, ..)));
+            pf.pos = end;
+        }
+
+        self.prefill_secs += t0.elapsed().as_secs_f64();
+
+        if pf.pos < n {
+            // More prompt tokens remain; yield back to scheduler!
+            self.prefill = Some(pf);
+            return Ok(false);
+        }
+
+        // Prefill complete: compute first token and transition into decode phase!
+        let last_h = pf.prev_last_h.take().unwrap();
+        let first_tok = model.lm_head_argmax(&last_h, group)?[0];
+        let first_is_eos = !self.ignore_eos && self.eos_ids.contains(&first_tok);
+        self.generated.push(first_tok);
+        self.cur_tok = first_tok;
+        self.cur_h = Some(last_h);
+        if self.use_mtp {
+            let v = self.prompt_len.saturating_sub(1);
+            self.cache.truncate_mtp(v as i32);
+            self.mtp_valid_len = v;
+        }
+        self.hit_eos = first_is_eos;
+        self.finished = first_is_eos || self.generated.len() >= self.max_new_tokens;
+        if !first_is_eos {
+            on_tokens(&[first_tok]);
+        }
+        Ok(self.finished)
+    }
+
+    pub fn step_quantum_with_prefill<F>(
+        &mut self,
+        model: &Glm54Model,
+        max_steps: usize,
+        prefill_quantum: usize,
+        group: Option<&Group>,
+        on_tokens: F,
+    ) -> Result<bool, Exception>
+    where
+        F: FnMut(&[i32]),
+    {
+        if self.prefill.is_some() {
+            return self.step_prefill_quantum(model, prefill_quantum, group, on_tokens);
+        }
+        self.step_quantum(model, max_steps, group, on_tokens)
+    }
+
     pub fn step_quantum<F>(
         &mut self,
         model: &Glm54Model,
@@ -849,6 +1073,9 @@ impl DecodeSession {
     {
         if self.finished || max_steps == 0 {
             return Ok(self.finished);
+        }
+        if self.prefill.is_some() {
+            return self.step_prefill_quantum(model, usize::MAX, group, on_tokens);
         }
         let t_q = Instant::now();
         let mut steps_done = 0usize;
@@ -899,7 +1126,7 @@ impl DecodeSession {
                 let td0 = Instant::now();
                 let mut drafts = Vec::with_capacity(k);
                 let mut draft_tok = self.cur_tok;
-                let mut draft_h = self.cur_h.clone();
+                let mut draft_h = self.cur_h.as_ref().expect("cur_h ready after prefill").clone();
                 let mut shared_mtp_topk: Option<Array> = None;
 
                 for step in 0..k {
@@ -1056,12 +1283,15 @@ impl DecodeSession {
                 }
 
                 self.cur_tok = bonus_tok;
-                self.cur_h = v_h.index((.., accepted as i32..(accepted as i32 + 1), ..));
+                self.cur_h = Some(v_h.index((.., accepted as i32..(accepted as i32 + 1), ..)));
             }
         }
 
         if !self.finished && self.mtp_lazy_pending {
-            let mut refs: Vec<&Array> = vec![&self.cur_h];
+            let mut refs: Vec<&Array> = Vec::with_capacity(4);
+            if let Some(ref ch) = self.cur_h {
+                refs.push(ch);
+            }
             if let Some(ref m) = self.cache.mtp_layer {
                 if let Some(ref a) = m.kv_latent {
                     refs.push(a);

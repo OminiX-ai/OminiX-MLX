@@ -10,9 +10,9 @@
 use mlx_rs::{error::Exception, ops::indexing::IndexOp, Array, Dtype};
 
 const STEP_ALLOC: i32 = 256;
-/// Extra historical tokens retained in SWA tail caches so MTP speculative rollbacks
-/// up to 32 tokens never lose window entries!
-const SWA_ROLLBACK_MARGIN: i32 = 32;
+/// Extra historical tokens retained in Cycle-1 SWA caches so shared system-prompt cloning
+/// and multi-KB tool-call rollbacks stay lossless while keeping SWA RAM compact on 40K-100K sessions.
+const SWA_ROLLBACK_MARGIN: i32 = 16_384;
 
 /// Full-context KV + optional WHT Lightning Indexer cache for one physical layer.
 pub struct LayerCache {
@@ -240,13 +240,19 @@ impl SwaLayerCache {
         }
     }
 
-    /// Clone only the active SWA tail ending at logical position `keep` (~180 KB per layer).
-    pub fn clone_prefix(&self, keep: i32) -> Result<Option<Self>, Exception> {
+    /// Whether `truncate(keep)` / `clone_prefix(keep)` can losslessly preserve the full
+    /// `swa_window` ending at `keep`.
+    pub fn can_reuse_prefix(&self, keep: i32) -> bool {
         if keep <= 0 || self.offset < keep {
-            return Ok(None);
+            return false;
         }
         let need_from = (keep - self.swa_window + 1).max(0);
-        if self.start_pos > need_from {
+        self.start_pos <= need_from
+    }
+
+    /// Clone only the active SWA tail ending at logical position `keep`.
+    pub fn clone_prefix(&self, keep: i32) -> Result<Option<Self>, Exception> {
+        if !self.can_reuse_prefix(keep) {
             return Ok(None);
         }
         let (Some(old_kv), Some(old_pe)) = (&self.kv_latent, &self.k_pe) else {
@@ -305,9 +311,8 @@ impl SwaLayerCache {
             let keep_hist = (self.swa_window - 1 + SWA_ROLLBACK_MARGIN).max(0);
             let new_start = (prev - keep_hist).max(self.start_pos).max(0);
             let copied = prev - new_start;
-            // Allocate enough room for copied history + current chunk + >= 128 decode steps before next compact
-            let min_cap = copied + l + self.swa_window.max(128);
-            let new_cap = ((min_cap + 63) / 64) * 64;
+            let min_cap = copied + l + STEP_ALLOC;
+            let new_cap = ((min_cap + STEP_ALLOC - 1) / STEP_ALLOC) * STEP_ALLOC;
 
             let (kv_buf, pe_buf) = if copied > 0 {
                 let old_kv = self.kv_latent.as_ref().unwrap();
@@ -504,6 +509,36 @@ impl ModelCache {
             mlx_rs::transforms::eval(refs)?;
         }
         Ok(())
+    }
+
+    /// Check whether this cache can be safely truncated or cloned at `keep` tokens without
+    /// losing Cycle-1 SWA window history, Lightning Indexer keys, or MTP cache entries.
+    pub fn can_reuse_prefix(&self, keep: usize, use_mtp: bool) -> bool {
+        if keep < 16 {
+            return false;
+        }
+        let keep_i32 = keep as i32;
+        for c in &self.full_layers {
+            if c.offset < keep_i32 || c.kv_latent.is_none() || c.k_pe.is_none() {
+                return false;
+            }
+            if c.has_indexer && (c.idx_offset < keep_i32 || c.idx_k.is_none()) {
+                return false;
+            }
+        }
+        for c in &self.swa_layers {
+            if !c.can_reuse_prefix(keep_i32) {
+                return false;
+            }
+        }
+        if use_mtp {
+            if let Some(m) = &self.mtp_layer {
+                if m.offset < keep_i32 || m.idx_offset < keep_i32 || m.kv_latent.is_none() {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Materialize a fresh owned `ModelCache` containing the first `keep` tokens.
