@@ -14,6 +14,7 @@ OpenAI-compatible completion endpoints.
 - **Heterogeneous CPU Utilization on Unified-Memory Clusters ADR:** [docs/adr/0004-heterogeneous-cpu-utilization-on-unified-memory-clusters.md](docs/adr/0004-heterogeneous-cpu-utilization-on-unified-memory-clusters.md)
 - **Dynamic Multi-Model Load Scheduling & Elastic Placement ADR:** [docs/adr/0005-dynamic-multimodel-load-scheduling-and-elastic-placement.md](docs/adr/0005-dynamic-multimodel-load-scheduling-and-elastic-placement.md)
 - **Unified Cross-Pair RAM + NVMe KV Cache Pool ADR (`2× TP2` / MLA):** [docs/adr/0006-unified-cross-pair-kv-cache-pool.md](docs/adr/0006-unified-cross-pair-kv-cache-pool.md)
+- **Active Sparse-Gather Tiered KV Cache ADR (Compressed RAM + Paged NVMe, 1M-Context MLA):** [docs/adr/0007-active-sparse-gather-kv-cache.md](docs/adr/0007-active-sparse-gather-kv-cache.md)
 
 The workspace includes the MLX C bridge used for named distributed groups and
 the Rust bindings from OminiX-MLX. Model weights and compiled MLX artifacts
@@ -113,6 +114,7 @@ DeepSeek-V4.1's compressed MLA KV costs only `~3.4–3.8 KB/token` (`86×` small
 - [ADR 0004: Heterogeneous CPU Utilization on Unified-Memory Clusters (EN)](docs/adr/0004-heterogeneous-cpu-utilization-on-unified-memory-clusters.md)
 - [ADR 0005: Dynamic Multi-Model Load Scheduling & Elastic Placement (EN)](docs/adr/0005-dynamic-multimodel-load-scheduling-and-elastic-placement.md)
 - [ADR 0006: Unified Cross-Pair RAM + NVMe KV Cache Pool (EN)](docs/adr/0006-unified-cross-pair-kv-cache-pool.md)
+- [ADR 0007: Active Sparse-Gather Tiered KV Cache — Compressed RAM + Paged NVMe (EN)](docs/adr/0007-active-sparse-gather-kv-cache.md)
 
 The source is based on the DeepSeek runtime from OminiX-MLX. See the
 [third-party notices](deepseek-v41-mlx/THIRD_PARTY_NOTICES.md) and the
