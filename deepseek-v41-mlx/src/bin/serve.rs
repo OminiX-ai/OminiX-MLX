@@ -28,14 +28,15 @@ use deepseek_v41_mlx::{
     },
     model::{RankModel, Sampling},
     serve::{Engine, Op, SliceAt},
+    tiered_kdn::TieredKdnStore,
     vision::{
-        preprocess_image_source, PreprocessedImage, VisionConfig, VisionEmbeds, VisionEncoder,
-        IMAGE_TOKEN_ID,
+        encode_base64, preprocess_image_source, PreprocessedImage, VisionConfig, VisionEmbeds,
+        VisionEncoder, IMAGE_TOKEN_ID,
     },
 };
 use lmkdn::{
-    ChunkId, DSV41_PROFILE_ID, MemoryKvStore, SwaRecomputeHint, TcpKvServer, TcpTransportConfig,
-    TransferPolicy,
+    ChunkId, DSV41_PROFILE_ID, KvDeviceBridge, MemoryKvStore, SwaRecomputeHint, TcpKvServer,
+    TcpTransportConfig, TransferPolicy,
 };
 use mlx_rs::error::Exception;
 use serde_json::{json, Value};
@@ -3342,6 +3343,7 @@ struct Front {
     active_priorities: std::sync::Mutex<HashMap<String, Arc<AtomicU8>>>,
     peer_pool: Arc<deepseek_v41_mlx::kv_peer::PeerKvPool>,
     kdn_bridge: Arc<MlxKdnBridge>,
+    tiered_kdn: Arc<TieredKdnStore>,
     node_id: String,
     kdn_tcp_addr: Option<String>,
 }
@@ -3454,7 +3456,7 @@ fn is_known_switch(name: &str) -> bool {
         "tree_draft", "tree_margin_pm",
         "kv_disk", "kv_disk_flush", "kv_disk_nocache_read", "cache_budget",
         "kv_disk_mb", "kv_disk_gb", "kv_disk_striped",
-        "kv_ram_stripe", "kv_ram_stripe_mb", "kv_fp4",
+        "kv_ram_stripe", "kv_ram_stripe_mb", "kv_fp4", "active_fp4_kv", "force_active_sparse_kv",
         "kv_disk_threads", "kv_disk_prefetch", "kv_disk_evict_save",
         "swa_replay", "swa_replay_window", "swa_replay_min",
         "wo_b_nax", "moe_no_post", "moe_dedup", "moe_up_q", "topk_whole_bpt",
@@ -3618,6 +3620,7 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
                         "starvation_promotions_total": snap.starvation_promotions_total,
                     },
                     "peer_kv": front.peer_pool.stats_json(),
+                    "active_kv": ominix_ops::active_kv::active_kv_stats_json(),
                     "overload": snap.active_slots >= snap.max_slots && snap.max_slots > 0,
                 }),
             );
@@ -3684,14 +3687,292 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
                 Err((status, msg)) => error(&mut c, status, &msg),
             }
         }
+        ("GET", "/v1/oasp/kv/stats") => {
+            let snap = front.telemetry.lock().map(|t| t.clone()).unwrap_or_default();
+            let (l2_ram_kv, l3_ssd_kv) = front.tiered_kdn.stats_json();
+            respond(
+                &mut c,
+                200,
+                &json!({
+                    "ok": true,
+                    "node_id": front.node_id,
+                    "model": front.name,
+                    "kdn_profile_id": front.kdn_bridge.profile_id(),
+                    "active_kv": ominix_ops::active_kv::active_kv_stats_json(),
+                    "l2_ram_kv": l2_ram_kv,
+                    "l3_ssd_kv": l3_ssd_kv,
+                    "peer_kv": front.peer_pool.stats_json(),
+                    "kv_occupancy": {
+                        "l1_entries": snap.l1_entries,
+                        "l1_tokens": snap.l1_tokens,
+                        "l1_budget": snap.l1_budget,
+                        "l15_entries": snap.l15_entries,
+                        "l2_entries": snap.l2_entries,
+                    },
+                }),
+            );
+        }
         ("GET", "/v1/oasp/kv/directory") => {
-            let snap = front.kdn_bridge.directory_snapshot();
+            let mut snap = front.kdn_bridge.directory_snapshot();
+            let mut seen: HashSet<(ChunkId, String)> = snap
+                .entries
+                .iter()
+                .map(|e| (e.chunk_id, e.tier.clone()))
+                .collect();
+            for entry in front.tiered_kdn.directory_entries() {
+                if seen.insert((entry.chunk_id, entry.tier.clone())) {
+                    snap.entries.push(entry);
+                }
+            }
+            let (l2_ram_kv, l3_ssd_kv) = front.tiered_kdn.stats_json();
             let payload = build_kdn_directory_payload(
                 &snap,
                 front.kdn_bridge.profile_id(),
-                Some(front.peer_pool.stats_json()),
+                Some(json!({
+                    "peer_kv": front.peer_pool.stats_json(),
+                    "active_kv": ominix_ops::active_kv::active_kv_stats_json(),
+                    "l2_ram_kv": l2_ram_kv,
+                    "l3_ssd_kv": l3_ssd_kv,
+                })),
             );
             respond(&mut c, 200, &payload);
+        }
+        ("POST", "/v1/oasp/kv/l2_spill") | ("POST", "/v1/oasp/kv/l3_spill") => {
+            let t0 = Instant::now();
+            let force_ssd = req.path == "/v1/oasp/kv/l3_spill";
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return error(&mut c, 400, &format!("the request body: {e}")),
+            };
+            let export_req = match parse_kdn_export_body(&body) {
+                Ok(r) => r,
+                Err(e) => return error(&mut c, 400, &e),
+            };
+            let already_staged = export_req
+                .chunk_ids
+                .as_ref()
+                .map(|cids| front.kdn_bridge.has_all_chunks(cids))
+                .unwrap_or_else(|| {
+                    export_req
+                        .ctx_id
+                        .as_ref()
+                        .and_then(|cid| front.kdn_bridge.get_context(cid))
+                        .is_some_and(|ctx| front.kdn_bridge.has_all_chunks(&ctx.chunk_ids))
+                });
+            if !already_staged {
+                if let Some(ref toks) = export_req.prompt_tokens {
+                    let (ev_tx, _ev_rx) = mpsc::channel();
+                    let (reply_tx, reply_rx) = mpsc::channel();
+                    let include_swa = export_req.policy == TransferPolicy::FullLossless;
+                    let job = Job {
+                        prompt: Vec::new(),
+                        stable: 0,
+                        sampling: Sampling::greedy(),
+                        max_tokens: 0,
+                        thinking: false,
+                        stop: Vec::new(),
+                        events: ev_tx,
+                        one_call: false,
+                        no_cache: false,
+                        warm_only: false,
+                        ignore_eos: false,
+                        set: None,
+                        need: None,
+                        passed: 0,
+                        copy_history: None,
+                        sched: ScheduleMeta::default_agent(),
+                        vision: None,
+                        cache_tokens: None,
+                        encode_vision: None,
+                        kdn_op: Some(KdnSchedulerOp::StageFromCache {
+                            prompt_tokens: toks.clone(),
+                            ctx_id: export_req.ctx_id.clone(),
+                            include_swa,
+                            reply: reply_tx,
+                        }),
+                    };
+                    if let Ok(guard) = front.jobs.lock() {
+                        if guard.send(job).is_ok() {
+                            if let Ok(Err(e)) = reply_rx.recv() {
+                                return error(&mut c, 400, &format!("stage from L1 cache failed: {e}"));
+                            }
+                        }
+                    }
+                }
+            }
+            let target_cids = match front.kdn_bridge.resolve_export_chunk_ids(&export_req) {
+                Ok(cids) => cids,
+                Err(e) => return error(&mut c, 400, &e),
+            };
+            let mut spilled_chunks = 0usize;
+            let mut spilled_tokens = 0usize;
+            let mut wire_bytes = 0usize;
+            let mut out_cids: Vec<String> = Vec::with_capacity(target_cids.len());
+            for cid in target_cids {
+                let frame = match front.kdn_bridge.export_chunk(cid, export_req.policy) {
+                    Ok(f) => f,
+                    Err(e) => return error(&mut c, 400, &format!("export chunk {}: {e}", cid.short_hex())),
+                };
+                let nbytes = match front.tiered_kdn.put_frame(&frame, force_ssd) {
+                    Ok(n) => n,
+                    Err(e) => return error(&mut c, 500, &e),
+                };
+                spilled_chunks += 1;
+                spilled_tokens = spilled_tokens.max(frame.token_start.saturating_add(frame.token_count));
+                wire_bytes += nbytes;
+                out_cids.push(cid.to_hex());
+            }
+            front.tiered_kdn.spills.fetch_add(1, Ordering::Relaxed);
+            let (l2_ram_kv, l3_ssd_kv) = front.tiered_kdn.stats_json();
+            respond(
+                &mut c,
+                200,
+                &json!({
+                    "ok": true,
+                    "tier": if force_ssd { "ssd" } else { "ram" },
+                    "spilled_chunks": spilled_chunks,
+                    "spilled_tokens": spilled_tokens,
+                    "wire_bytes": wire_bytes,
+                    "chunk_ids": out_cids,
+                    "l2_ram_kv": l2_ram_kv,
+                    "l3_ssd_kv": l3_ssd_kv,
+                    "elapsed_ms": t0.elapsed().as_millis() as u64,
+                }),
+            );
+        }
+        ("POST", "/v1/oasp/kv/l2_restore") | ("POST", "/v1/oasp/kv/l3_restore") => {
+            let t0 = Instant::now();
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return error(&mut c, 400, &format!("the request body: {e}")),
+            };
+            let Some(prompt_tokens) = body
+                .get("prompt_tokens")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_i64().map(|x| x as i32))
+                        .collect::<Vec<i32>>()
+                })
+                .filter(|v| !v.is_empty())
+            else {
+                return error(&mut c, 400, "prompt_tokens (non-empty integer array) is required");
+            };
+            let restored = match front.tiered_kdn.restore_prefix_frames(
+                front.kdn_bridge.model_id(),
+                front.kdn_bridge.profile_id(),
+                &prompt_tokens,
+            ) {
+                Ok(r) => r,
+                Err(e) => return error(&mut c, 500, &e),
+            };
+            let (l2_ram_kv, l3_ssd_kv) = front.tiered_kdn.stats_json();
+            let Some((frames, hydrated_tokens, from_ram, from_ssd, wire_bytes)) = restored else {
+                return respond(
+                    &mut c,
+                    200,
+                    &json!({
+                        "ok": true,
+                        "hit": false,
+                        "hydrated_chunks": 0,
+                        "hydrated_tokens": 0,
+                        "from_ram": 0,
+                        "from_ssd": 0,
+                        "wire_bytes_imported": 0,
+                        "l2_ram_kv": l2_ram_kv,
+                        "l3_ssd_kv": l3_ssd_kv,
+                        "elapsed_ms": t0.elapsed().as_millis() as u64,
+                    }),
+                );
+            };
+            let swa_elided = frames.last().is_some_and(|f| f.swa_elided);
+            let mut frames_b64 = Vec::with_capacity(frames.len());
+            for f in &frames {
+                match f.to_bytes() {
+                    Ok(raw) => frames_b64.push(encode_base64(&raw)),
+                    Err(e) => return error(&mut c, 500, &format!("encode restored frame: {e}")),
+                }
+            }
+            let (ev_tx, _ev_rx) = mpsc::channel();
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let job = Job {
+                prompt: Vec::new(),
+                stable: 0,
+                sampling: Sampling::greedy(),
+                max_tokens: 0,
+                thinking: false,
+                stop: Vec::new(),
+                events: ev_tx,
+                one_call: false,
+                no_cache: false,
+                warm_only: false,
+                ignore_eos: false,
+                set: None,
+                need: None,
+                passed: 0,
+                copy_history: None,
+                sched: ScheduleMeta::default_agent(),
+                vision: None,
+                cache_tokens: None,
+                encode_vision: None,
+                kdn_op: Some(KdnSchedulerOp::InstallSession {
+                    prompt_tokens: prompt_tokens[..hydrated_tokens].to_vec(),
+                    frames_b64,
+                    swa_elided,
+                    reply: reply_tx,
+                }),
+            };
+            let install_res = match front.jobs.lock() {
+                Ok(guard) => {
+                    if guard.send(job).is_ok() {
+                        reply_rx.recv().unwrap_or_else(|_| Err("scheduler closed".into()))
+                    } else {
+                        Err("scheduler channel closed".into())
+                    }
+                }
+                Err(_) => Err("jobs mutex poisoned".into()),
+            };
+            match install_res {
+                Ok(entry_id) => respond(
+                    &mut c,
+                    200,
+                    &json!({
+                        "ok": true,
+                        "hit": true,
+                        "entry_id": entry_id,
+                        "hydrated_chunks": frames.len(),
+                        "hydrated_tokens": hydrated_tokens,
+                        "swa_elided": swa_elided,
+                        "from_ram": from_ram,
+                        "from_ssd": from_ssd,
+                        "wire_bytes_imported": wire_bytes,
+                        "l2_ram_kv": l2_ram_kv,
+                        "l3_ssd_kv": l3_ssd_kv,
+                        "elapsed_ms": t0.elapsed().as_millis() as u64,
+                    }),
+                ),
+                Err(e) => error(&mut c, 500, &format!("install restored session failed: {e}")),
+            }
+        }
+        ("POST", "/v1/oasp/kv/l3_flush") => {
+            let t0 = Instant::now();
+            match front.tiered_kdn.flush_ram_to_ssd() {
+                Ok(flushed) => {
+                    let (l2_ram_kv, l3_ssd_kv) = front.tiered_kdn.stats_json();
+                    respond(
+                        &mut c,
+                        200,
+                        &json!({
+                            "ok": true,
+                            "flushed_chunks": flushed,
+                            "l2_ram_kv": l2_ram_kv,
+                            "l3_ssd_kv": l3_ssd_kv,
+                            "elapsed_ms": t0.elapsed().as_millis() as u64,
+                        }),
+                    );
+                }
+                Err(e) => error(&mut c, 500, &e),
+            }
         }
         ("POST", "/v1/oasp/kv/import") => {
             let body: Value = match serde_json::from_slice(&req.body) {
@@ -4993,6 +5274,14 @@ fn main() -> Result<(), Exception> {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| s.local_addr().to_string())
     });
+    let tiered_kdn = TieredKdnStore::from_env(&node_id)
+        .map_err(|e| Exception::custom(format!("init TieredKdnStore: {e}")))?;
+    log(&format!(
+        "tiered LMKDN store ready at {} (hydrated {} .kdn files on startup; active_fp4_kv={})",
+        tiered_kdn.ssd_dir().display(),
+        tiered_kdn.hydrated_on_startup.load(Ordering::Relaxed),
+        ominix_ops::active_kv::active_fp4_enabled(),
+    ));
     let front = Arc::new(Front {
         tpl: Template::new().map_err(Exception::custom)?,
         tokens: tokens.clone(),
@@ -5009,6 +5298,7 @@ fn main() -> Result<(), Exception> {
         active_priorities: std::sync::Mutex::new(HashMap::new()),
         peer_pool: eng.peer_pool().clone(),
         kdn_bridge: kdn_bridge.clone(),
+        tiered_kdn,
         node_id,
         kdn_tcp_addr,
     });
@@ -5406,7 +5696,7 @@ mod tests {
             "kv_disk_mb", "kv_disk_gb", "kv_disk_striped", "kv_ram_stripe", "kv_ram_stripe_mb",
             "kv_disk_threads", "kv_disk_prefetch", "kv_disk_evict_save",
             "wo_b_nax", "moe_no_post", "moe_dedup", "moe_up_q", "topk_whole_bpt", "lone_row_tie",
-            "tree_draft", "tree_margin_pm",
+            "tree_draft", "tree_margin_pm", "active_fp4_kv", "force_active_sparse_kv",
         ] {
             assert!(deepseek_v41_mlx::serve::set_switch(name, 1), "{name} missing from serve::set_switch");
             assert!(super::is_known_switch(name), "{name} missing from /x/set allowlist");
@@ -5417,6 +5707,8 @@ mod tests {
         let _ = deepseek_v41_mlx::serve::set_switch("tree_draft", 0);
         let _ = deepseek_v41_mlx::serve::set_switch("tree_margin_pm", 15);
         let _ = deepseek_v41_mlx::serve::set_switch("moe_up_q", 0);
+        let _ = deepseek_v41_mlx::serve::set_switch("active_fp4_kv", 0);
+        let _ = deepseek_v41_mlx::serve::set_switch("force_active_sparse_kv", 0);
     }
 
     #[test]

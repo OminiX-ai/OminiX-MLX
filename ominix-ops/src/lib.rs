@@ -16,12 +16,16 @@
 
 //! - [`fp8`]: Native FP8 E4M3 `[128, 128]` block-scaled QMV, NAX GEMM, router, & fused MoE kernels.
 //! - [`glm_loop_ops`]: Loop Transformer SIMD kernels (128-dim WHT, interleaved MRoPE, fused MRoPE+WHT, damp gate).
+//! - [`active_kv`]: ADR 0007 Active Sparse-Gather Tiered KV Cache (Tier A NVFP4 RAM + Tier B Paged NVMe + Hot-Page Cache).
+//! - [`kv_store`]: Shared Cold L2 NVMe Prefix KV Store with NVFP4 compression & startup header hydration.
 
+pub mod active_kv;
 pub mod dist;
 pub mod fastk;
 pub mod fp8;
 pub mod glm_loop_ops;
 pub mod idx_score;
+pub mod kv_store;
 pub mod metal_headers;
 pub mod metal_kernels;
 pub mod nax_sage;

@@ -253,8 +253,8 @@ impl MlaAttention {
         let q_pe_raw = q.index((.., .., .., self.qk_nope_head_dim..));
         let q_pe = fast_rope(&q_pe_raw, self.qk_rope_head_dim, self.rope_traditional, self.rope_theta, offset)?;
 
-        let (all_kv, all_kpe) = cache.update_mla(&kv_latent_cur, &k_pe)?;
-        let s = all_kv.shape()[2];
+        let l1_full = cache.update_mla_tiered(&kv_latent_cur, &k_pe)?;
+        let s = cache.offset;
 
         // 4. Lightning Indexer (uses fused pre-normed+RoPE'd idx_k_ready; skips wq_b when S <= 2048!)
         let topk_out = if let Some(ref idx) = self.indexer {
@@ -273,8 +273,49 @@ impl MlaAttention {
 
         // 5. MLA Attention: Absorb Mode (L <= 16) vs Expanded Flash-256 Prefill Mode (L > 16)
         let attn_out = if l <= 16 {
-            self.attention_absorb(b, l, s, &q_nope, &q_pe, &all_kv, &all_kpe, offset, topk_out.as_ref())?
+            let tiered_gather = if l1_full.is_none() {
+                if let Some(ref tk) = topk_out {
+                    let k_sel = tk.shape()[3];
+                    let idx_2d = tk.reshape(&[l, k_sel])?;
+                    Some(cache.gather_sparse_mla(
+                        &idx_2d,
+                        l,
+                        k_sel,
+                        self.kv_lora_rank,
+                        self.qk_rope_head_dim,
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((ref kv_sel, ref kpe_sel)) = tiered_gather {
+                self.attention_absorb_pre_gathered(
+                    l,
+                    &q_nope,
+                    &q_pe,
+                    kv_sel,
+                    kpe_sel,
+                    offset,
+                    topk_out.as_ref().unwrap(),
+                )?
+            } else {
+                let (all_kv, all_kpe) = match l1_full {
+                    Some(pair) => pair,
+                    None => cache
+                        .materialize_mla_4d()?
+                        .ok_or_else(|| Exception::custom("missing MLA cache after update"))?,
+                };
+                self.attention_absorb(b, l, s, &q_nope, &q_pe, &all_kv, &all_kpe, offset, topk_out.as_ref())?
+            }
         } else {
+            let (all_kv, all_kpe) = match l1_full {
+                Some(pair) => pair,
+                None => cache
+                    .materialize_mla_4d()?
+                    .ok_or_else(|| Exception::custom("missing MLA cache after prefill update"))?,
+            };
             self.attention_prefill(b, l, s, &q_nope, &q_pe, &all_kv, &all_kpe, offset, topk_out.as_ref())?
         };
 
@@ -352,6 +393,50 @@ impl MlaAttention {
             fast_sdpa(&q_abs, all_kv, all_kv, self.scale, Some(&pe_scores), false)?
         };
 
+        mlx_rs::ops::matmul(&out_latent, &self.unembed_out_t)
+    }
+
+    /// ADR 0007 Tier A/B sparse absorb attention using pre-gathered `(kv_sel, kpe_sel)` rows.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_absorb_pre_gathered(
+        &self,
+        l: i32,
+        q_nope: &Array,
+        q_pe: &Array,
+        kv_sel: &Array,
+        kpe_sel: &Array,
+        offset: i32,
+        tk: &Array,
+    ) -> Result<Array, Exception> {
+        let h = self.num_heads_local;
+        let k_sel = tk.shape()[3];
+        let idx_2d = tk.reshape(&[l, k_sel])?;
+        let q_abs = mlx_rs::ops::matmul(q_nope, &self.embed_q_t)?;
+        let qa_b = q_abs
+            .index((0, .., .., ..))
+            .transpose_axes(&[1, 0, 2])?
+            .reshape(&[l, h, 1, self.kv_lora_rank])?;
+        let qp_b = q_pe
+            .index((0, .., .., ..))
+            .transpose_axes(&[1, 0, 2])?
+            .reshape(&[l, h, 1, self.qk_rope_head_dim])?;
+        let scale_bf = Array::from_f32(self.scale).as_dtype(qp_b.dtype())?;
+        let mut pe_scores = mlx_rs::ops::matmul(
+            &qp_b.multiply(&scale_bf)?,
+            &kpe_sel.swap_axes(-1, -2)?,
+        )?
+        .as_dtype(qa_b.dtype())?;
+        if l > 1 {
+            let q_pos = mlx_rs::ops::arange::<_, i32>(offset, offset + l, 1)?.reshape(&[l, 1, 1, 1])?;
+            let valid = idx_2d.reshape(&[l, 1, 1, k_sel])?.le(&q_pos)?;
+            let neg_inf = Array::from_f32(f32::NEG_INFINITY).as_dtype(pe_scores.dtype())?;
+            pe_scores = mlx_rs::ops::r#where(&valid, &pe_scores, &neg_inf)?;
+        }
+        let sdpa = fast_sdpa(&qa_b, kv_sel, kv_sel, self.scale, Some(&pe_scores), false)?;
+        let out_latent = sdpa
+            .reshape(&[l, h, self.kv_lora_rank])?
+            .transpose_axes(&[1, 0, 2])?
+            .reshape(&[1, h, l, self.kv_lora_rank])?;
         mlx_rs::ops::matmul(&out_latent, &self.unembed_out_t)
     }
 

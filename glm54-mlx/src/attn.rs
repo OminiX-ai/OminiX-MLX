@@ -44,7 +44,9 @@ pub struct Indexer {
 /// and (during sparse absorb decode/verify `L <= 16`) the already-gathered top-k rows so
 /// Cycle 1 avoids 100% of redundant `take_axis` random gathers across all 28 loop layers!
 pub struct Cycle0KvHandoff {
-    pub full: (Array, Array),
+    /// Full `[1, 1, S, D]` Bank A views (`None` during ADR 0007 Tier A/B sparse decode where
+    /// `gathered` already supplies the exact Top-K rows without materializing full BF16 KV!).
+    pub full: Option<(Array, Array)>,
     pub gathered: Option<(Array, Array)>,
 }
 
@@ -299,8 +301,8 @@ impl MlaAttention {
             self.qk_rope_head_dim,
         )?;
 
-        let (all_kv, all_kpe) = cache.update_mla(&kv_latent_cur, &k_pe)?;
-        let s = all_kv.shape()[2];
+        let l1_full = cache.update_mla_tiered(&kv_latent_cur, &k_pe)?;
+        let s = cache.offset;
 
         let topk_out = if let Some(ref idx) = self.indexer {
             idx.forward_from_kready(
@@ -319,21 +321,43 @@ impl MlaAttention {
             prev_topk.cloned()
         };
 
-        let (attn_out, gathered) = if l <= 16 {
-            self.attention_absorb_single(
-                b,
-                l,
-                s,
-                &q_nope,
-                &q_pe,
-                &all_kv,
-                &all_kpe,
-                offset,
-                topk_out.as_ref(),
-            )?
-        } else {
-            (
-                self.attention_prefill_single(
+        let (attn_out, gathered, handoff_full) = if l <= 16 {
+            let tiered_gather = if l1_full.is_none() {
+                if let Some(ref tk) = topk_out {
+                    let k_sel = tk.shape()[3];
+                    let idx_2d = tk.reshape(&[l, k_sel])?;
+                    Some(cache.gather_sparse_mla(
+                        &idx_2d,
+                        l,
+                        k_sel,
+                        self.kv_lora_rank,
+                        self.qk_rope_head_dim,
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((kv_sel, kpe_sel)) = tiered_gather {
+                let ao = self.attention_absorb_single_pre_gathered(
+                    l,
+                    &q_nope,
+                    &q_pe,
+                    &kv_sel,
+                    &kpe_sel,
+                    offset,
+                    topk_out.as_ref().unwrap(),
+                )?;
+                (ao, Some((kv_sel, kpe_sel)), None)
+            } else {
+                let (all_kv, all_kpe) = match l1_full {
+                    Some(pair) => pair,
+                    None => cache
+                        .materialize_mla_4d()?
+                        .ok_or_else(|| Exception::custom("missing MLA cache after update"))?,
+                };
+                let (ao, g) = self.attention_absorb_single(
                     b,
                     l,
                     s,
@@ -343,9 +367,28 @@ impl MlaAttention {
                     &all_kpe,
                     offset,
                     topk_out.as_ref(),
-                )?,
-                None,
-            )
+                )?;
+                (ao, g, Some((all_kv, all_kpe)))
+            }
+        } else {
+            let (all_kv, all_kpe) = match l1_full {
+                Some(pair) => pair,
+                None => cache
+                    .materialize_mla_4d()?
+                    .ok_or_else(|| Exception::custom("missing MLA cache after prefill update"))?,
+            };
+            let ao = self.attention_prefill_single(
+                b,
+                l,
+                s,
+                &q_nope,
+                &q_pe,
+                &all_kv,
+                &all_kpe,
+                offset,
+                topk_out.as_ref(),
+            )?;
+            (ao, None, Some((all_kv, all_kpe)))
         };
 
         let flat = attn_out
@@ -357,7 +400,7 @@ impl MlaAttention {
             y,
             topk_out,
             Cycle0KvHandoff {
-                full: (all_kv, all_kpe),
+                full: handoff_full,
                 gathered,
             },
         ))
@@ -425,7 +468,6 @@ impl MlaAttention {
         )?;
 
         let (win_kv_b, win_kpe_b, win_start_pos) = swa_cache.update_swa(&kv_latent_cur, &k_pe)?;
-        let (ref all_kv_a, ref all_kpe_a) = prefix_handoff.full;
 
         let attn_out = if l <= 16 {
             self.attention_absorb_dual(
@@ -433,8 +475,7 @@ impl MlaAttention {
                 l,
                 &q_nope,
                 &q_pe,
-                all_kv_a,
-                all_kpe_a,
+                prefix_handoff.full.as_ref(),
                 prefix_handoff.gathered.as_ref(),
                 &win_kv_b,
                 &win_kpe_b,
@@ -443,6 +484,10 @@ impl MlaAttention {
                 prefix_topk,
             )?
         } else {
+            let (ref all_kv_a, ref all_kpe_a) = prefix_handoff
+                .full
+                .as_ref()
+                .ok_or_else(|| Exception::custom("prefill_dual requires full Bank A handoff"))?;
             self.attention_prefill_dual(
                 b,
                 l,
@@ -545,6 +590,50 @@ impl MlaAttention {
         Ok((mlx_rs::ops::matmul(&out_latent, &self.unembed_out_t)?, gathered))
     }
 
+    /// ADR 0007 Tier A/B sparse absorb single-bank attention on pre-gathered `(kv_sel, kpe_sel)`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_absorb_single_pre_gathered(
+        &self,
+        l: i32,
+        q_nope: &Array,
+        q_pe: &Array,
+        kv_sel: &Array,
+        kpe_sel: &Array,
+        offset: i32,
+        tk: &Array,
+    ) -> Result<Array, Exception> {
+        let h = self.num_heads_local;
+        let k_sel = tk.shape()[3];
+        let idx_2d = tk.reshape(&[l, k_sel])?;
+        let q_abs = mlx_rs::ops::matmul(q_nope, &self.embed_q_t)?;
+        let qa_b = q_abs
+            .index((0, .., .., ..))
+            .transpose_axes(&[1, 0, 2])?
+            .reshape(&[l, h, 1, self.kv_lora_rank])?;
+        let qp_b = q_pe
+            .index((0, .., .., ..))
+            .transpose_axes(&[1, 0, 2])?
+            .reshape(&[l, h, 1, self.qk_rope_head_dim])?;
+        let scale_bf = Array::from_f32(self.scale).as_dtype(qp_b.dtype())?;
+        let mut pe_scores = mlx_rs::ops::matmul(
+            &qp_b.multiply(&scale_bf)?,
+            &kpe_sel.swap_axes(-1, -2)?,
+        )?
+        .as_dtype(qa_b.dtype())?;
+        if l > 1 {
+            let q_pos = mlx_rs::ops::arange::<_, i32>(offset, offset + l, 1)?.reshape(&[l, 1, 1, 1])?;
+            let valid = idx_2d.reshape(&[l, 1, 1, k_sel])?.le(&q_pos)?;
+            let neg_inf = Array::from_f32(f32::NEG_INFINITY).as_dtype(pe_scores.dtype())?;
+            pe_scores = mlx_rs::ops::r#where(&valid, &pe_scores, &neg_inf)?;
+        }
+        let sdpa = fast_sdpa(&qa_b, kv_sel, kv_sel, self.scale, Some(&pe_scores), false)?;
+        let out_latent = sdpa
+            .reshape(&[l, h, self.kv_lora_rank])?
+            .transpose_axes(&[1, 0, 2])?
+            .reshape(&[1, h, l, self.kv_lora_rank])?;
+        mlx_rs::ops::matmul(&out_latent, &self.unembed_out_t)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attention_absorb_dual(
         &self,
@@ -552,8 +641,7 @@ impl MlaAttention {
         l: i32,
         q_nope: &Array,
         q_pe: &Array,
-        all_kv_a: &Array,
-        all_kpe_a: &Array,
+        full_a: Option<&(Array, Array)>,
         pre_gathered_a: Option<&(Array, Array)>,
         win_kv_b: &Array,
         win_kpe_b: &Array,
@@ -562,7 +650,6 @@ impl MlaAttention {
         prefix_topk: Option<&Array>,
     ) -> Result<Array, Exception> {
         let h = self.num_heads_local;
-        let s_a = all_kv_a.shape()[2];
         let s_b = win_kv_b.shape()[2];
         let q_abs = mlx_rs::ops::matmul(q_nope, &self.embed_q_t)?; // [B, H, L, kv_lora]
         let swa_win = Array::from_int(self.loop_swa_window);
@@ -578,6 +665,9 @@ impl MlaAttention {
             let (kv_a_sel, kpe_a_sel) = if let Some((ref gkv, ref gpe)) = pre_gathered_a {
                 (gkv.clone(), gpe.clone())
             } else {
+                let (ref all_kv_a, ref all_kpe_a) = full_a.ok_or_else(|| {
+                    Exception::custom("dual-bank sparse absorb needs pre_gathered_a or full_a")
+                })?;
                 let kv_a_2d = all_kv_a.index((0, 0, .., ..));
                 let kpe_a_2d = all_kpe_a.index((0, 0, .., ..));
                 (
@@ -633,6 +723,10 @@ impl MlaAttention {
                 .reshape(&[1, h, l, self.kv_lora_rank])?
         } else {
             // S_a <= index_topk: all causal Bank A positions are active
+            let (ref all_kv_a, ref all_kpe_a) = full_a.ok_or_else(|| {
+                Exception::custom("dual-bank dense absorb needs full Bank A handoff")
+            })?;
+            let s_a = all_kv_a.shape()[2];
             let scale_bf = Array::from_f32(self.scale).as_dtype(q_pe.dtype())?;
             let qp_scaled = q_pe.multiply(&scale_bf)?;
 
