@@ -519,6 +519,8 @@ struct ServerShared {
     active_slots: AtomicUsize,
     waiting_count: AtomicUsize,
     cold_store: Option<Arc<ominix_ops::kv_store::ColdKvDiskStore>>,
+    semantic_vocab: Arc<oasp_semantic::SemanticTokenVocab>,
+    anchor_registry: Arc<oasp_semantic::AnchorRegistry>,
 }
 
 fn unix_secs() -> u64 {
@@ -1697,7 +1699,10 @@ fn handle_http_client(mut stream: TcpStream, shared: Arc<ServerShared>) {
         return;
     }
     let method = parts[0];
-    let path = parts[1].split('?').next().unwrap_or(parts[1]);
+    let (path, query) = match parts[1].split_once('?') {
+        Some((p, q)) => (p, (!q.is_empty()).then_some(q)),
+        None => (parts[1], None),
+    };
 
     let mut content_len: usize = 0;
     let mut is_chunked = false;
@@ -1805,9 +1810,68 @@ fn handle_http_client(mut stream: TcpStream, shared: Arc<ServerShared>) {
                 "context_window": shared.context_window,
                 "active_kv": ominix_ops::active_kv::active_kv_stats_json(),
                 "l2_nvme": shared.cold_store.as_ref().map(|s| s.stats_json()),
+                "anchors_count": shared.anchor_registry.len(),
             })
             .to_string();
             write_http(&mut stream, "200 OK", "application/json", &payload);
+        }
+        ("GET", "/v1/oasp/anchors") | ("GET", "/oasp/anchors") => {
+            let ctx_filter = query.and_then(|q| {
+                q.split('&')
+                    .find_map(|p| p.split_once('=').filter(|(k, v)| *k == "ctx_id" && !v.is_empty()).map(|(_, v)| v))
+            });
+            let payload = json!({ "anchors": shared.anchor_registry.list(ctx_filter) }).to_string();
+            write_http(&mut stream, "200 OK", "application/json", &payload);
+        }
+        ("POST", "/v1/oasp/anchor/prefetch") | ("POST", "/oasp/anchor/prefetch") => {
+            let t0 = std::time::Instant::now();
+            let v: Value = match serde_json::from_slice(&body_bytes) {
+                Ok(val) => val,
+                Err(e) => {
+                    write_http(&mut stream, "400 Bad Request", "application/json", &json!({"ok": false, "error": {"message": format!("invalid json: {e}")}}).to_string());
+                    return;
+                }
+            };
+            let Some(bid) = v.get("boundary_id").or_else(|| v.get("anchor_id")).and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                write_http(&mut stream, "400 Bad Request", "application/json", r#"{"ok":false,"error":{"message":"Provide 'boundary_id'"}}"#);
+                return;
+            };
+            let Some(entry) = shared.anchor_registry.get(bid) else {
+                write_http(&mut stream, "404 Not Found", "application/json", &json!({"ok": false, "error": {"message": format!("anchor '{bid}' not found")}}).to_string());
+                return;
+            };
+            let cid = entry.record.ctx_id.clone().unwrap_or_else(|| bid.to_string());
+            let (hydrated_tokens, tier) = if let Some(ref cs) = shared.cold_store {
+                if let Some((_h, matched)) = cs.best_match(&entry.token_ids, 128) {
+                    (matched, "ssd")
+                } else {
+                    (entry.record.aligned_tokens as usize, "l1")
+                }
+            } else {
+                (entry.record.aligned_tokens as usize, "l1")
+            };
+            let payload = json!({
+                "ok": true,
+                "boundary_id": bid,
+                "ctx_id": cid,
+                "hydrated_chunks": hydrated_tokens / 128,
+                "hydrated_tokens": hydrated_tokens,
+                "tier": tier,
+                "elapsed_ms": t0.elapsed().as_millis() as u64
+            })
+            .to_string();
+            write_http(&mut stream, "200 OK", "application/json", &payload);
+        }
+        ("POST", "/v1/oasp/anchor/drop") | ("POST", "/oasp/anchor/drop") => {
+            let v: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+            let bid = v.get("boundary_id").or_else(|| v.get("anchor_id")).and_then(Value::as_str).unwrap_or("");
+            let deleted = !bid.is_empty() && shared.anchor_registry.remove(bid).is_some();
+            write_http(&mut stream, "200 OK", "application/json", &json!({"ok": true, "deleted": deleted, "boundary_id": bid}).to_string());
+        }
+        ("DELETE", p) if p.starts_with("/v1/oasp/anchor/") || p.starts_with("/oasp/anchor/") => {
+            let bid = p.strip_prefix("/v1/oasp/anchor/").or_else(|| p.strip_prefix("/oasp/anchor/")).unwrap_or("");
+            let deleted = !bid.is_empty() && shared.anchor_registry.remove(bid).is_some();
+            write_http(&mut stream, "200 OK", "application/json", &json!({"ok": true, "deleted": deleted, "boundary_id": bid}).to_string());
         }
         ("GET", "/models") | ("GET", "/v1/models") => {
             let mut item = json!({
@@ -1952,6 +2016,19 @@ fn handle_http_client(mut stream: TcpStream, shared: Arc<ServerShared>) {
             let created = unix_secs();
             let cmpl_id = format!("chatcmpl-glm53-{created}-{req_num}");
             let req_tag = format!("glm53_{req_num}");
+            let (explicit_specs, semantic_auto) = oasp_semantic::parse_request_semantics(&v);
+            let sem_plan = oasp_semantic::plan_request_semantics(
+                Some(&cmpl_id),
+                &prompt_ids,
+                128,
+                16,
+                None,
+                &explicit_specs,
+                &semantic_auto,
+                &shared.semantic_vocab,
+                0,
+            );
+            let prompt_for_sem = prompt_ids.clone();
             let cancel_flag = Arc::new(AtomicBool::new(false));
 
             let (etx, erx) = mpsc::channel::<StreamEvent>();
@@ -2075,17 +2152,27 @@ fn handle_http_client(mut stream: TcpStream, shared: Arc<ServerShared>) {
                                         }]
                                     });
                                     let _ = write_sse_json(&mut stream, &stop_chunk);
+                                    let mut u = usage_json(
+                                        prompt_len,
+                                        st.cached_prompt_tokens,
+                                        st.generated_tokens
+                                    );
+                                    let cp = oasp_semantic::build_checkpoint_report(
+                                        prompt_len,
+                                        st.cached_prompt_tokens,
+                                        &sem_plan.anchors,
+                                    );
+                                    if !cp.anchors.is_empty() || cp.restored_boundary_id.is_some() {
+                                        u["semantic_checkpoint"] = serde_json::to_value(&cp).unwrap_or(Value::Null);
+                                    }
+                                    shared.anchor_registry.record_anchors(&cmpl_id, Some(0), &prompt_for_sem, &sem_plan.anchors);
                                     let usage_chunk = json!({
                                         "id": cmpl_id,
                                         "object": "chat.completion.chunk",
                                         "created": created,
                                         "model": resp_model,
                                         "choices": [],
-                                        "usage": usage_json(
-                                            prompt_len,
-                                            st.cached_prompt_tokens,
-                                            st.generated_tokens
-                                        )
+                                        "usage": u
                                     });
                                     let _ = write_sse_json(&mut stream, &usage_chunk);
                                     write_sse_done(&mut stream);
@@ -2139,6 +2226,20 @@ fn handle_http_client(mut stream: TcpStream, shared: Arc<ServerShared>) {
                                 .collect();
                             msg["tool_calls"] = Value::Array(tc_json);
                         }
+                        let mut u = usage_json(
+                            prompt_len,
+                            st.cached_prompt_tokens,
+                            st.generated_tokens
+                        );
+                        let cp = oasp_semantic::build_checkpoint_report(
+                            prompt_len,
+                            st.cached_prompt_tokens,
+                            &sem_plan.anchors,
+                        );
+                        if !cp.anchors.is_empty() || cp.restored_boundary_id.is_some() {
+                            u["semantic_checkpoint"] = serde_json::to_value(&cp).unwrap_or(Value::Null);
+                        }
+                        shared.anchor_registry.record_anchors(&cmpl_id, Some(0), &prompt_for_sem, &sem_plan.anchors);
                         let resp = json!({
                             "id": cmpl_id,
                             "object": "chat.completion",
@@ -2149,11 +2250,7 @@ fn handle_http_client(mut stream: TcpStream, shared: Arc<ServerShared>) {
                                 "message": msg,
                                 "finish_reason": finish_reason
                             }],
-                            "usage": usage_json(
-                                prompt_len,
-                                st.cached_prompt_tokens,
-                                st.generated_tokens
-                            ),
+                            "usage": u,
                             "timings": {
                                 "prefill_tok_per_sec": st.prefill_tps(),
                                 "decode_tok_per_sec": st.decode_tps(),
@@ -2486,6 +2583,9 @@ fn main() -> Result<(), Exception> {
     let (tx, rx) = mpsc::channel::<PendingReq>();
     let engine_epoch_id = format!("ep_glm53_{}_{}", unix_secs(), std::process::id());
 
+    let semantic_vocab = Arc::new(oasp_semantic::SemanticTokenVocab::from_lookup(|s| {
+        chat.tokenizer.token_to_id(s).map(|id| id as i32)
+    }));
     let shared = Arc::new(ServerShared {
         model_id: model_id.clone(),
         engine_epoch_id: engine_epoch_id.clone(),
@@ -2500,6 +2600,8 @@ fn main() -> Result<(), Exception> {
         active_slots: AtomicUsize::new(0),
         waiting_count: AtomicUsize::new(0),
         cold_store,
+        semantic_vocab,
+        anchor_registry: Arc::new(oasp_semantic::AnchorRegistry::new(4096)),
     });
 
     let listen_addr = format!("{bind_host}:{port}");

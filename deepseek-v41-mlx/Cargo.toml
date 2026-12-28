@@ -7,6 +7,8 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 ominix-ops = { path = "../ominix-ops", default-features = false }
+oasp-semantic = { path = "../oasp-semantic" }
+rayon = "1"
 mlx-rs = { path = "../mlx-rs", features = ["metal", "accelerate"] }
 mlx-sys = { path = "../mlx-rs/mlx-sys" }
 lmkdn = { path = "../../LMKDN" }

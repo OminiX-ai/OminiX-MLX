@@ -30,15 +30,21 @@ use deepseek_v41_mlx::{
     serve::{Engine, Op, SliceAt},
     tiered_kdn::TieredKdnStore,
     vision::{
-        encode_base64, preprocess_image_source, PreprocessedImage, VisionConfig, VisionEmbeds,
+        preprocess_image_source, PreprocessedImage, VisionConfig, VisionEmbeds,
         VisionEncoder, IMAGE_TOKEN_ID,
     },
 };
+use lmkdn::dsv41::DSV41_DEFAULT_BLOCK_TOKENS;
 use lmkdn::{
-    ChunkId, DSV41_PROFILE_ID, KvDeviceBridge, MemoryKvStore, SwaRecomputeHint, TcpKvServer,
-    TcpTransportConfig, TransferPolicy,
+    ChunkId, DSV41_PROFILE_ID, KvDeviceBridge, MemoryKvStore, PrefixChainHasher, SwaRecomputeHint,
+    TcpKvServer, TcpTransportConfig, TransferPolicy,
 };
 use mlx_rs::error::Exception;
+use oasp_semantic::{
+    build_checkpoint_report, parse_request_semantics, plan_request_semantics, AnchorRegistry,
+    SemanticScanPlan, SemanticTokenVocab, SpillTierDirective,
+};
+use rayon::prelude::*;
 use serde_json::{json, Value};
 
 extern "C" {
@@ -3344,6 +3350,10 @@ struct Front {
     peer_pool: Arc<deepseek_v41_mlx::kv_peer::PeerKvPool>,
     kdn_bridge: Arc<MlxKdnBridge>,
     tiered_kdn: Arc<TieredKdnStore>,
+    semantic_vocab: Arc<SemanticTokenVocab>,
+    anchor_registry: Arc<AnchorRegistry>,
+    auto_spill_lock: Arc<std::sync::Mutex<()>>,
+    swa_checkpoint_stride_chunks: usize,
     node_id: String,
     kdn_tcp_addr: Option<String>,
 }
@@ -3387,8 +3397,21 @@ impl Drop for ActiveTaskGuard<'_> {
 struct HttpRequest {
     method: String,
     path: String,
+    query: Option<String>,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+}
+
+fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key && !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 fn read_request(c: &mut TcpStream) -> std::io::Result<HttpRequest> {
@@ -3397,7 +3420,11 @@ fn read_request(c: &mut TcpStream) -> std::io::Result<HttpRequest> {
     r.read_line(&mut line)?;
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
-    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("").to_string();
+    let raw_target = parts.next().unwrap_or("");
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), (!q.is_empty()).then(|| q.to_string())),
+        None => (raw_target.to_string(), None),
+    };
     let mut headers = HashMap::new();
     loop {
         let mut h = String::new();
@@ -3411,7 +3438,7 @@ fn read_request(c: &mut TcpStream) -> std::io::Result<HttpRequest> {
     let n: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut body = vec![0u8; n];
     r.read_exact(&mut body)?;
-    Ok(HttpRequest { method, path, headers, body })
+    Ok(HttpRequest { method, path, query, headers, body })
 }
 
 fn respond(c: &mut TcpStream, status: u16, body: &Value) {
@@ -3804,23 +3831,79 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
                 Ok(cids) => cids,
                 Err(e) => return error(&mut c, 400, &e),
             };
+            let sem_plan_opt = export_req.prompt_tokens.as_ref().map(|toks| {
+                let (specs, auto_cfg) = parse_request_semantics(&body);
+                plan_request_semantics(
+                    export_req.ctx_id.as_deref(),
+                    toks,
+                    DSV41_DEFAULT_BLOCK_TOKENS,
+                    16,
+                    None,
+                    &specs,
+                    &auto_cfg,
+                    &front.semantic_vocab,
+                    front.swa_checkpoint_stride_chunks,
+                )
+            });
+            let items: Vec<(usize, ChunkId, SpillTierDirective)> = target_cids
+                .into_iter()
+                .enumerate()
+                .map(|(i, cid)| {
+                    let dir = sem_plan_opt
+                        .as_ref()
+                        .map(|p| p.spill_directive_for_chunk(i))
+                        .unwrap_or(SpillTierDirective::Default);
+                    (i, cid, dir)
+                })
+                .collect();
+            let policy = export_req.policy;
+            let results: Result<Vec<(usize, usize, usize, usize, Option<String>)>, (u16, String)> = items
+                .par_iter()
+                .map(|&(_i, cid, directive)| {
+                    if matches!(directive, SpillTierDirective::SkipSpill | SpillTierDirective::HbmOnly) {
+                        front
+                            .tiered_kdn
+                            .skipped_ephemeral_chunks
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Ok((0usize, 0usize, 1usize, 0usize, None));
+                    }
+                    let frame = front
+                        .kdn_bridge
+                        .export_chunk(cid, policy)
+                        .map_err(|e| (400u16, format!("export chunk {}: {e}", cid.short_hex())))?;
+                    let nbytes = front
+                        .tiered_kdn
+                        .put_frame_with_directive(&frame, directive, force_ssd)
+                        .map_err(|e| (500u16, e))?;
+                    let ram_only = usize::from(directive == SpillTierDirective::RamOnly);
+                    Ok((
+                        nbytes,
+                        frame.token_start.saturating_add(frame.token_count),
+                        0usize,
+                        ram_only,
+                        Some(cid.to_hex()),
+                    ))
+                })
+                .collect();
+            let results = match results {
+                Ok(r) => r,
+                Err((status, msg)) => return error(&mut c, status, &msg),
+            };
             let mut spilled_chunks = 0usize;
+            let mut skipped_chunks = 0usize;
+            let mut ram_only_chunks = 0usize;
             let mut spilled_tokens = 0usize;
             let mut wire_bytes = 0usize;
-            let mut out_cids: Vec<String> = Vec::with_capacity(target_cids.len());
-            for cid in target_cids {
-                let frame = match front.kdn_bridge.export_chunk(cid, export_req.policy) {
-                    Ok(f) => f,
-                    Err(e) => return error(&mut c, 400, &format!("export chunk {}: {e}", cid.short_hex())),
-                };
-                let nbytes = match front.tiered_kdn.put_frame(&frame, force_ssd) {
-                    Ok(n) => n,
-                    Err(e) => return error(&mut c, 500, &e),
-                };
-                spilled_chunks += 1;
-                spilled_tokens = spilled_tokens.max(frame.token_start.saturating_add(frame.token_count));
-                wire_bytes += nbytes;
-                out_cids.push(cid.to_hex());
+            let mut out_cids: Vec<String> = Vec::with_capacity(results.len());
+            for (nb, tok_end, sk, ro, hex_opt) in results {
+                skipped_chunks += sk;
+                ram_only_chunks += ro;
+                if let Some(hex) = hex_opt {
+                    spilled_chunks += 1;
+                    spilled_tokens = spilled_tokens.max(tok_end);
+                    wire_bytes += nb;
+                    out_cids.push(hex);
+                }
             }
             front.tiered_kdn.spills.fetch_add(1, Ordering::Relaxed);
             let (l2_ram_kv, l3_ssd_kv) = front.tiered_kdn.stats_json();
@@ -3831,6 +3914,8 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
                     "ok": true,
                     "tier": if force_ssd { "ssd" } else { "ram" },
                     "spilled_chunks": spilled_chunks,
+                    "skipped_chunks": skipped_chunks,
+                    "ram_only_chunks": ram_only_chunks,
                     "spilled_tokens": spilled_tokens,
                     "wire_bytes": wire_bytes,
                     "chunk_ids": out_cids,
@@ -3858,7 +3943,7 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
             else {
                 return error(&mut c, 400, "prompt_tokens (non-empty integer array) is required");
             };
-            let restored = match front.tiered_kdn.restore_prefix_frames(
+            let restored = match front.tiered_kdn.restore_prefix_frames_b64(
                 front.kdn_bridge.model_id(),
                 front.kdn_bridge.profile_id(),
                 &prompt_tokens,
@@ -3867,7 +3952,7 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
                 Err(e) => return error(&mut c, 500, &e),
             };
             let (l2_ram_kv, l3_ssd_kv) = front.tiered_kdn.stats_json();
-            let Some((frames, hydrated_tokens, from_ram, from_ssd, wire_bytes)) = restored else {
+            let Some((frames_b64, swa_elided, hydrated_tokens, from_ram, from_ssd, wire_bytes)) = restored else {
                 return respond(
                     &mut c,
                     200,
@@ -3885,14 +3970,7 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
                     }),
                 );
             };
-            let swa_elided = frames.last().is_some_and(|f| f.swa_elided);
-            let mut frames_b64 = Vec::with_capacity(frames.len());
-            for f in &frames {
-                match f.to_bytes() {
-                    Ok(raw) => frames_b64.push(encode_base64(&raw)),
-                    Err(e) => return error(&mut c, 500, &format!("encode restored frame: {e}")),
-                }
-            }
+            let hydrated_chunks = frames_b64.len();
             let (ev_tx, _ev_rx) = mpsc::channel();
             let (reply_tx, reply_rx) = mpsc::channel();
             let job = Job {
@@ -3940,7 +4018,7 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
                         "ok": true,
                         "hit": true,
                         "entry_id": entry_id,
-                        "hydrated_chunks": frames.len(),
+                        "hydrated_chunks": hydrated_chunks,
                         "hydrated_tokens": hydrated_tokens,
                         "swa_elided": swa_elided,
                         "from_ram": from_ram,
@@ -3953,6 +4031,181 @@ fn handle(mut c: TcpStream, front: Arc<Front>) {
                 ),
                 Err(e) => error(&mut c, 500, &format!("install restored session failed: {e}")),
             }
+        }
+        ("GET", "/v1/oasp/anchors") => {
+            let ctx_filter = query_param(req.query.as_deref(), "ctx_id");
+            let anchors = front.anchor_registry.list(ctx_filter);
+            respond(&mut c, 200, &json!({"anchors": anchors}));
+        }
+        ("POST", "/v1/oasp/anchor/prefetch") => {
+            let t0 = Instant::now();
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return error(&mut c, 400, &format!("the request body: {e}")),
+            };
+            let Some(bid) = body
+                .get("boundary_id")
+                .or_else(|| body.get("anchor_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return error(&mut c, 400, "Provide 'boundary_id'");
+            };
+            let Some(entry) = front.anchor_registry.get(bid) else {
+                return error(&mut c, 404, &format!("anchor '{bid}' not found"));
+            };
+            let cid = entry.record.ctx_id.clone().unwrap_or_else(|| bid.to_string());
+            let target_toks = entry.token_ids;
+            let aligned_target = (target_toks.len() / DSV41_DEFAULT_BLOCK_TOKENS) * DSV41_DEFAULT_BLOCK_TOKENS;
+
+            // 1. Fast L1 probe on scheduler thread
+            let cached_l1 = {
+                let (ev_tx, _ev_rx) = mpsc::channel();
+                let (reply_tx, reply_rx) = mpsc::channel();
+                let job = Job {
+                    prompt: Vec::new(),
+                    stable: 0,
+                    sampling: Sampling::greedy(),
+                    max_tokens: 0,
+                    thinking: false,
+                    stop: Vec::new(),
+                    events: ev_tx,
+                    one_call: false,
+                    no_cache: false,
+                    warm_only: false,
+                    ignore_eos: false,
+                    set: None,
+                    need: None,
+                    passed: 0,
+                    copy_history: None,
+                    sched: ScheduleMeta::default_agent(),
+                    vision: None,
+                    cache_tokens: None,
+                    encode_vision: None,
+                    kdn_op: Some(KdnSchedulerOp::ProbePrefix {
+                        prompt_tokens: target_toks.clone(),
+                        stable: target_toks.len(),
+                        reply: reply_tx,
+                    }),
+                };
+                if let Ok(guard) = front.jobs.lock() {
+                    if guard.send(job).is_ok() {
+                        reply_rx.recv().unwrap_or(0)
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
+            };
+            if cached_l1 >= aligned_target && aligned_target > 0 {
+                return respond(
+                    &mut c,
+                    200,
+                    &json!({
+                        "ok": true,
+                        "boundary_id": bid,
+                        "ctx_id": cid,
+                        "hydrated_chunks": cached_l1 / DSV41_DEFAULT_BLOCK_TOKENS,
+                        "hydrated_tokens": cached_l1,
+                        "tier": "l1",
+                        "elapsed_ms": t0.elapsed().as_millis() as u64,
+                    }),
+                );
+            }
+            // 2. Transparent parallel restore from branch_ram / L2 RAM / L3 SSD -> L1 Session
+            match front.tiered_kdn.restore_prefix_frames_b64(
+                front.kdn_bridge.model_id(),
+                front.kdn_bridge.profile_id(),
+                &target_toks,
+            ) {
+                Ok(Some((frames_b64, swa_elided, hydrated_tokens, _from_ram, from_ssd, _))) => {
+                    let h_chunks = frames_b64.len();
+                    let tier_str = if from_ssd > 0 { "ssd" } else { "ram" };
+                    let (ev_tx, _ev_rx) = mpsc::channel();
+                    let (reply_tx, reply_rx) = mpsc::channel();
+                    let job = Job {
+                        prompt: Vec::new(),
+                        stable: 0,
+                        sampling: Sampling::greedy(),
+                        max_tokens: 0,
+                        thinking: false,
+                        stop: Vec::new(),
+                        events: ev_tx,
+                        one_call: false,
+                        no_cache: false,
+                        warm_only: false,
+                        ignore_eos: false,
+                        set: None,
+                        need: None,
+                        passed: 0,
+                        copy_history: None,
+                        sched: ScheduleMeta::default_agent(),
+                        vision: None,
+                        cache_tokens: None,
+                        encode_vision: None,
+                        kdn_op: Some(KdnSchedulerOp::InstallSession {
+                            prompt_tokens: target_toks[..hydrated_tokens].to_vec(),
+                            frames_b64,
+                            swa_elided,
+                            reply: reply_tx,
+                        }),
+                    };
+                    let ok_install = front
+                        .jobs
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.send(job).ok())
+                        .and_then(|_| reply_rx.recv().ok())
+                        .is_some_and(|r| r.is_ok());
+                    respond(
+                        &mut c,
+                        200,
+                        &json!({
+                            "ok": true,
+                            "boundary_id": bid,
+                            "ctx_id": cid,
+                            "hydrated_chunks": if ok_install { h_chunks } else { 0 },
+                            "hydrated_tokens": if ok_install { hydrated_tokens } else { 0 },
+                            "tier": if ok_install { tier_str } else { "cold" },
+                            "elapsed_ms": t0.elapsed().as_millis() as u64,
+                        }),
+                    );
+                }
+                _ => {
+                    respond(
+                        &mut c,
+                        200,
+                        &json!({
+                            "ok": true,
+                            "boundary_id": bid,
+                            "ctx_id": cid,
+                            "hydrated_chunks": cached_l1 / DSV41_DEFAULT_BLOCK_TOKENS,
+                            "hydrated_tokens": cached_l1,
+                            "tier": if cached_l1 > 0 { "l1" } else { "cold" },
+                            "elapsed_ms": t0.elapsed().as_millis() as u64,
+                        }),
+                    );
+                }
+            }
+        }
+        ("POST", "/v1/oasp/anchor/drop") => {
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return error(&mut c, 400, &format!("the request body: {e}")),
+            };
+            let bid = body
+                .get("boundary_id")
+                .or_else(|| body.get("anchor_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let deleted = !bid.is_empty() && front.anchor_registry.remove(bid).is_some();
+            respond(&mut c, 200, &json!({"ok": true, "deleted": deleted, "boundary_id": bid}));
+        }
+        ("DELETE", path) if path.starts_with("/v1/oasp/anchor/") => {
+            let bid = &path["/v1/oasp/anchor/".len()..];
+            let deleted = !bid.is_empty() && front.anchor_registry.remove(bid).is_some();
+            respond(&mut c, 200, &json!({"ok": true, "deleted": deleted, "boundary_id": bid}));
         }
         ("POST", "/v1/oasp/kv/l3_flush") => {
             let t0 = Instant::now();
@@ -4313,8 +4566,117 @@ fn build_multimodal_prompt(
     Ok((ids, stable, Some(embeds), Some(cache_tokens)))
 }
 
+/// Serialized background semantic auto-spill (`OminiX-Ascend` PR #3 parity):
+/// honors `SpillTierDirective` (`RamAndSsd` / `RamOnly` / `SkipSpill`), skips already-stored
+/// chunks in O(1) without touching the scheduler thread, and runs `LMKDN001` export + storage
+/// exclusively on CPU worker threads so Metal inference is never blocked.
+fn spawn_auto_tiered_spill(
+    front: Arc<Front>,
+    prompt_tokens: Vec<i32>,
+    ctx_id: String,
+    sem_plan: SemanticScanPlan,
+) {
+    if !front.tiered_kdn.auto_spill_enabled()
+        || prompt_tokens.len() < front.tiered_kdn.auto_spill_min_tokens()
+        || sem_plan.all_skip_spill()
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        let Ok(_guard) = front.auto_spill_lock.try_lock() else {
+            return;
+        };
+        let full_chunks = prompt_tokens.len() / DSV41_DEFAULT_BLOCK_TOKENS;
+        if full_chunks == 0 {
+            return;
+        }
+        let Ok(hasher) = PrefixChainHasher::new(
+            front.kdn_bridge.model_id(),
+            front.kdn_bridge.profile_id(),
+            DSV41_DEFAULT_BLOCK_TOKENS,
+        ) else {
+            return;
+        };
+        let cids = hasher.hash_all_full_blocks(&prompt_tokens[..full_chunks * DSV41_DEFAULT_BLOCK_TOKENS]);
+        let mut missing: Vec<(usize, ChunkId, SpillTierDirective)> = Vec::new();
+        for (idx, &cid) in cids.iter().enumerate() {
+            let dir = sem_plan.spill_directive_for_chunk(idx);
+            if matches!(dir, SpillTierDirective::SkipSpill | SpillTierDirective::HbmOnly) {
+                front
+                    .tiered_kdn
+                    .skipped_ephemeral_chunks
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if front.tiered_kdn.locate(&cid).is_none() {
+                missing.push((idx, cid, dir));
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let (ev_tx, _ev_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let job = Job {
+            prompt: Vec::new(),
+            stable: 0,
+            sampling: Sampling::greedy(),
+            max_tokens: 0,
+            thinking: false,
+            stop: Vec::new(),
+            events: ev_tx,
+            one_call: false,
+            no_cache: false,
+            warm_only: false,
+            ignore_eos: false,
+            set: None,
+            need: None,
+            passed: 0,
+            copy_history: None,
+            sched: ScheduleMeta::default_agent(),
+            vision: None,
+            cache_tokens: None,
+            encode_vision: None,
+            kdn_op: Some(KdnSchedulerOp::StageFromCache {
+                prompt_tokens: prompt_tokens.clone(),
+                ctx_id: Some(ctx_id),
+                include_swa: false,
+                reply: reply_tx,
+            }),
+        };
+        let staged_ok = front
+            .jobs
+            .lock()
+            .ok()
+            .and_then(|g| g.send(job).ok())
+            .and_then(|_| reply_rx.recv().ok())
+            .is_some_and(|r| r.is_ok());
+        if !staged_ok {
+            return;
+        }
+        let written_cnt: usize = missing
+            .par_iter()
+            .map(|&(_idx, cid, dir)| {
+                let Ok(frame) = front
+                    .kdn_bridge
+                    .export_chunk(cid, TransferPolicy::ElideSwaTailLossless)
+                else {
+                    return 0usize;
+                };
+                match front.tiered_kdn.put_frame_with_directive(&frame, dir, false) {
+                    Ok(n) if n > 0 => 1,
+                    _ => 0,
+                }
+            })
+            .sum();
+        if written_cnt > 0 {
+            front.tiered_kdn.auto_spills.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+}
+
 /// A chat or text completion: the prompt's tokens to the scheduler, its events back to the client.
-fn generate(c: &mut TcpStream, front: &Front, body: &Value, chat: bool) -> Result<(), String> {
+fn generate(c: &mut TcpStream, front: &Arc<Front>, body: &Value, chat: bool) -> Result<(), String> {
     let has_tools = chat && body.get("tools").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
     let (prompt, stable, thinking, vision, cache_tokens) = if chat {
         let (thinking, effort) = thinking_of(body);
@@ -4365,14 +4727,27 @@ fn generate(c: &mut TcpStream, front: &Front, body: &Value, chat: bool) -> Resul
     let ignore_eos = body.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false);
     let sched = ScheduleMeta::from_request_body(body);
     let cancel_flag = Arc::clone(&sched.cancel);
+    let id = format!("{}-{}", if chat { "chatcmpl" } else { "cmpl" }, NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let (explicit_specs, semantic_auto) = parse_request_semantics(body);
+    let sem_plan = plan_request_semantics(
+        Some(&id),
+        &prompt,
+        DSV41_DEFAULT_BLOCK_TOKENS,
+        16,
+        None,
+        &explicit_specs,
+        &semantic_auto,
+        &front.semantic_vocab,
+        front.swa_checkpoint_stride_chunks,
+    );
+    let prompt_for_sem = prompt.clone();
     // Pre-build prompt suffix index on the HTTP handler thread (off the GPU scheduler loop) so admits never stall decode.
     let copy_history = Some(CopyHistory::from_tokens(&prompt, std::iter::empty()));
     let job = Job { prompt, stable, sampling: Sampling { temperature: temperature.max(0.0), seed }, max_tokens, thinking, stop, events: tx, one_call, no_cache, warm_only: false, ignore_eos, set: None, need: None, passed: 0, copy_history, sched, vision, cache_tokens, encode_vision: None, kdn_op: None };
     front.jobs.lock().map_err(|_| "the scheduler is gone")?.send(job).map_err(|_| "the scheduler is gone")?;
-    let id = format!("{}-{}", if chat { "chatcmpl" } else { "cmpl" }, NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let created = now_s();
     let usage = |prompt: usize, cached: usize, completion: usize, reasoning: usize| {
-        json!({
+        let mut u = json!({
             "prompt_tokens": prompt,
             "completion_tokens": completion,
             "total_tokens": prompt + completion,
@@ -4380,7 +4755,12 @@ fn generate(c: &mut TcpStream, front: &Front, body: &Value, chat: bool) -> Resul
             "prompt_cache_miss_tokens": prompt.saturating_sub(cached),
             "prompt_tokens_details": {"cached_tokens": cached},
             "completion_tokens_details": {"reasoning_tokens": reasoning}
-        })
+        });
+        let cp = build_checkpoint_report(prompt, cached, &sem_plan.anchors);
+        if !cp.anchors.is_empty() || cp.restored_boundary_id.is_some() {
+            u["semantic_checkpoint"] = serde_json::to_value(&cp).unwrap_or(Value::Null);
+        }
+        u
     };
     if stream {
         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
@@ -4463,6 +4843,12 @@ fn generate(c: &mut TcpStream, front: &Front, body: &Value, chat: bool) -> Resul
                         sse(c, &json!({"id": id, "object": if chat { "chat.completion.chunk" } else { "text_completion" }, "created": created, "model": model, "choices": [], "usage": usage(prompt, cached, completion, reasoning)}));
                     }
                     let _ = c.write_all(b"data: [DONE]\n\n");
+                    front
+                        .anchor_registry
+                        .record_anchors(&id, Some(0), &prompt_for_sem, &sem_plan.anchors);
+                    if !no_cache {
+                        spawn_auto_tiered_spill(Arc::clone(front), prompt_for_sem, id, sem_plan);
+                    }
                     return Ok(());
                 }
                 Event::Failed(e) => {
@@ -4517,6 +4903,12 @@ fn generate(c: &mut TcpStream, front: &Front, body: &Value, chat: bool) -> Resul
                     json!({"id": id, "object": "text_completion", "created": created, "model": model, "choices": [{"index": 0, "text": content_text, "finish_reason": finish}], "usage": u})
                 };
                 respond(c, 200, &v);
+                front
+                    .anchor_registry
+                    .record_anchors(&id, Some(0), &prompt_for_sem, &sem_plan.anchors);
+                if !no_cache {
+                    spawn_auto_tiered_spill(Arc::clone(front), prompt_for_sem, id, sem_plan);
+                }
                 return Ok(());
             }
             Event::Failed(e) => return Err(e),
@@ -4705,7 +5097,7 @@ fn tokenize_oasp_body(front: &Front, body: &Value) -> Result<(Vec<i32>, usize), 
     Err((400, "Provide 'input', 'messages', or 'prompt'".into()))
 }
 
-fn generate_responses(c: &mut TcpStream, front: &Front, body: &Value) -> Result<(), (u16, String)> {
+fn generate_responses(c: &mut TcpStream, front: &Arc<Front>, body: &Value) -> Result<(), (u16, String)> {
     let prev_anchor = if let Some(prev_id) = body.get("previous_response_id").and_then(Value::as_str) {
         let found = front
             .responses
@@ -4836,6 +5228,19 @@ fn generate_responses(c: &mut TcpStream, front: &Front, body: &Value) -> Result<
     let _active_guard = ActiveTaskGuard::register(front, reg_keys, &sched.cancel, &sched.priority);
 
     let prompt_len = prompt.len();
+    let (explicit_specs, semantic_auto) = parse_request_semantics(body);
+    let sem_plan = plan_request_semantics(
+        Some(&id),
+        &prompt,
+        DSV41_DEFAULT_BLOCK_TOKENS,
+        16,
+        None,
+        &explicit_specs,
+        &semantic_auto,
+        &front.semantic_vocab,
+        front.swa_checkpoint_stride_chunks,
+    );
+    let prompt_for_sem = prompt.clone();
     let copy_history = if warm_only {
         None
     } else {
@@ -4880,8 +5285,11 @@ fn generate_responses(c: &mut TcpStream, front: &Front, body: &Value) -> Result<
             "output_tokens_details": {"reasoning_tokens": reasoning},
             "kv_tier": kv_tier,
         });
-        if let Some(cp) = select_semantic_checkpoint(body, prompt, cached) {
-            u["semantic_checkpoint"] = cp;
+        let cp = build_checkpoint_report(prompt, cached, &sem_plan.anchors);
+        if !cp.anchors.is_empty() || cp.restored_boundary_id.is_some() {
+            u["semantic_checkpoint"] = serde_json::to_value(&cp).unwrap_or(Value::Null);
+        } else if let Some(legacy) = select_semantic_checkpoint(body, prompt, cached) {
+            u["semantic_checkpoint"] = legacy;
         }
         u
     };
@@ -5017,6 +5425,12 @@ fn generate_responses(c: &mut TcpStream, front: &Front, body: &Value) -> Result<
                         }),
                     );
                     let _ = c.write_all(b"data: [DONE]\n\n");
+                    front
+                        .anchor_registry
+                        .record_anchors(&id, Some(0), &prompt_for_sem, &sem_plan.anchors);
+                    if !no_cache {
+                        spawn_auto_tiered_spill(Arc::clone(front), prompt_for_sem, id, sem_plan);
+                    }
                     return Ok(());
                 }
                 Event::Failed(e) => {
@@ -5082,6 +5496,12 @@ fn generate_responses(c: &mut TcpStream, front: &Front, body: &Value) -> Result<
                     resp_json["oasp"] = json!({"preempted_count": preempted_count});
                 }
                 respond(c, 200, &resp_json);
+                front
+                    .anchor_registry
+                    .record_anchors(&id, Some(0), &prompt_for_sem, &sem_plan.anchors);
+                if !no_cache {
+                    spawn_auto_tiered_spill(Arc::clone(front), prompt_for_sem, id, sem_plan);
+                }
                 return Ok(());
             }
             Event::Failed(e) => {
@@ -5276,11 +5696,19 @@ fn main() -> Result<(), Exception> {
     });
     let tiered_kdn = TieredKdnStore::from_env(&node_id)
         .map_err(|e| Exception::custom(format!("init TieredKdnStore: {e}")))?;
+    let semantic_vocab = Arc::new(SemanticTokenVocab::from_lookup(|s| {
+        tokens.tok.token_to_id(s).map(|id| id as i32)
+    }));
+    let swa_checkpoint_stride_chunks: usize = std::env::var("DSV41_SWA_CHECKPOINT_STRIDE_CHUNKS")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
     log(&format!(
-        "tiered LMKDN store ready at {} (hydrated {} .kdn files on startup; active_fp4_kv={})",
+        "tiered LMKDN store ready at {} (hydrated {} .kdn files on startup; active_fp4_kv={}; auto_spill={}; oasp.semantic.v1 ready)",
         tiered_kdn.ssd_dir().display(),
         tiered_kdn.hydrated_on_startup.load(Ordering::Relaxed),
         ominix_ops::active_kv::active_fp4_enabled(),
+        tiered_kdn.auto_spill_enabled(),
     ));
     let front = Arc::new(Front {
         tpl: Template::new().map_err(Exception::custom)?,
@@ -5299,6 +5727,10 @@ fn main() -> Result<(), Exception> {
         peer_pool: eng.peer_pool().clone(),
         kdn_bridge: kdn_bridge.clone(),
         tiered_kdn,
+        semantic_vocab,
+        anchor_registry: Arc::new(AnchorRegistry::new(4096)),
+        auto_spill_lock: Arc::new(std::sync::Mutex::new(())),
+        swa_checkpoint_stride_chunks,
         node_id,
         kdn_tcp_addr,
     });

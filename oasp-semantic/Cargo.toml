@@ -1,0 +1,10 @@
+[package]
+name = "oasp-semantic"
+version = "0.1.0"
+edition = "2021"
+description = "Generic OASP/1.0-draft semantic boundary, FreeToken auto-anchor & 3-tier KV spillover planner shared across OminiX-MLX engines"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
