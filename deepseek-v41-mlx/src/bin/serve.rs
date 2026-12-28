@@ -3483,7 +3483,7 @@ fn is_known_switch(name: &str) -> bool {
         "tree_draft", "tree_margin_pm",
         "kv_disk", "kv_disk_flush", "kv_disk_nocache_read", "cache_budget",
         "kv_disk_mb", "kv_disk_gb", "kv_disk_striped",
-        "kv_ram_stripe", "kv_ram_stripe_mb", "kv_fp4", "active_fp4_kv", "force_active_sparse_kv",
+        "kv_ram_stripe", "kv_ram_stripe_mb", "kv_fp4", "active_fp4_kv", "force_active_sparse_kv", "rope_quant_fused",
         "kv_disk_threads", "kv_disk_prefetch", "kv_disk_evict_save",
         "swa_replay", "swa_replay_window", "swa_replay_min",
         "wo_b_nax", "moe_no_post", "moe_dedup", "moe_up_q", "topk_whole_bpt",
@@ -6128,7 +6128,7 @@ mod tests {
             "kv_disk_mb", "kv_disk_gb", "kv_disk_striped", "kv_ram_stripe", "kv_ram_stripe_mb",
             "kv_disk_threads", "kv_disk_prefetch", "kv_disk_evict_save",
             "wo_b_nax", "moe_no_post", "moe_dedup", "moe_up_q", "topk_whole_bpt", "lone_row_tie",
-            "tree_draft", "tree_margin_pm", "active_fp4_kv", "force_active_sparse_kv",
+            "tree_draft", "tree_margin_pm", "active_fp4_kv", "force_active_sparse_kv", "rope_quant_fused",
         ] {
             assert!(deepseek_v41_mlx::serve::set_switch(name, 1), "{name} missing from serve::set_switch");
             assert!(super::is_known_switch(name), "{name} missing from /x/set allowlist");

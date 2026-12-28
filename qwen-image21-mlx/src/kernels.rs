@@ -485,25 +485,29 @@ const VAE_RMSNORM_SILU_NHWC_SRC: &str = r#"
 "#;
 
 // NHWC VAE DupUp 2x spatial shortcut residual add:
-// x_in: [1, H, W, IN_C] BF16, y_in: [1, 2H, 2W, OUT_C] BF16 -> out: [1, 2H, 2W, OUT_C] BF16
+// x_in: [B, H, W, IN_C] BF16, y_in: [B, 2H, 2W, OUT_C] BF16 -> out: [B, 2H, 2W, OUT_C] BF16
+// params = [H, W, total_elements] — explicitly bounds-checked for arbitrary unaligned totals.
 const VAE_DUPUP_ADD_NHWC_SRC: &str = r#"
     uint idx = thread_position_in_grid.x;
     uint H = (uint)params[0];
     uint W = (uint)params[1];
+    uint total = (uint)params[2];
+    if (idx >= total) return;
     uint W2 = W * 2u;
     constexpr uint REPEATS = (uint)((OUT_C * 4) / IN_C);
 
     uint oc = idx % (uint)OUT_C;
     uint p2 = idx / (uint)OUT_C;
     uint x2 = p2 % W2;
-    uint y2 = p2 / W2;
+    uint y2 = (p2 / W2) % (H * 2u);
+    uint b  = p2 / (W2 * H * 2u);
 
     uint h = y2 >> 1;
     uint w = x2 >> 1;
     uint dy = y2 & 1u;
     uint sc = (oc * 4u + dy * 2u) / REPEATS;
 
-    float add_v = float(x_in[(h * W + w) * (uint)IN_C + sc]);
+    float add_v = float(x_in[((b * H + h) * W + w) * (uint)IN_C + sc]);
     out[idx] = bfloat16_t(float(y_in[idx]) + add_v);
 "#;
 
@@ -868,13 +872,18 @@ pub fn fused_vae_dupup_add(x_in_nhwc: &Array, y_nhwc: &Array) -> Result<Array, E
     let (h, w, in_c) = (xsh[1], xsh[2], xsh[3]);
     let out_c = ysh[3];
     let total = ysh[0] * ysh[1] * ysh[2] * out_c;
-    let params = Array::from_slice(&[h, w], &[2]);
+    if total == 0 {
+        return Ok(y_nhwc.clone());
+    }
+    let params = Array::from_slice(&[h, w, total], &[3]);
+    let tg = 256i32;
+    let grid = ((total + tg - 1) / tg) * tg;
     Ok(k.apply(
         &[x_in_nhwc, y_nhwc, &params],
         &Launch {
             outputs: &[(&[ysh[0], ysh[1], ysh[2], out_c], Dtype::Bfloat16)],
-            grid: [total, 1, 1],
-            threadgroup: [256.min(total.max(1)), 1, 1],
+            grid: [grid, 1, 1],
+            threadgroup: [tg, 1, 1],
             ints: &[("IN_C", in_c), ("OUT_C", out_c)],
             dtypes: &[],
             bools: &[],
@@ -882,4 +891,39 @@ pub fn fused_vae_dupup_add(x_in_nhwc: &Array, y_nhwc: &Array) -> Result<Array, E
     )?
     .pop()
     .unwrap())
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    #[test]
+    fn vae_dupup_add_unaligned_and_batched_bounds() {
+        // Exercises odd spatial dims (H=3, W=5) where total is not a multiple of 256 and B=2
+        let (b, h, w, in_c, out_c) = (2i32, 3i32, 5i32, 8i32, 4i32);
+        let x_vals: Vec<f32> = (0..(b * h * w * in_c) as usize).map(|i| (i % 13) as f32 * 0.25).collect();
+        let y_vals: Vec<f32> = (0..(b * 2 * h * 2 * w * out_c) as usize).map(|i| (i % 11) as f32 * 0.5).collect();
+        let x = Array::from_slice(&x_vals, &[b, h, w, in_c]).as_dtype(Dtype::Bfloat16).unwrap();
+        let y = Array::from_slice(&y_vals, &[b, 2 * h, 2 * w, out_c]).as_dtype(Dtype::Bfloat16).unwrap();
+        let out = fused_vae_dupup_add(&x, &y).unwrap().as_dtype(Dtype::Float32).unwrap();
+        out.eval().unwrap();
+        assert_eq!(out.shape(), &[b, 2 * h, 2 * w, out_c]);
+        let got = out.as_slice::<f32>();
+        assert!(got.iter().all(|v| v.is_finite()), "non-finite values in dupup_add output");
+        // Verify exact formula on batch 1 (previously broken when b > 0 due to unmasked y2 = p2 / W2!)
+        let repeats = (out_c * 4) / in_c;
+        for bi in 0..b as usize {
+            for y2 in 0..(2 * h) as usize {
+                for x2 in 0..(2 * w) as usize {
+                    for oc in 0..out_c as usize {
+                        let idx = (((bi * (2 * h as usize) + y2) * (2 * w as usize) + x2) * out_c as usize) + oc;
+                        let sc = (oc * 4 + (y2 & 1) * 2) / repeats as usize;
+                        let x_idx = (((bi * h as usize + (y2 >> 1)) * w as usize + (x2 >> 1)) * in_c as usize) + sc;
+                        let expected = y_vals[idx] + x_vals[x_idx];
+                        assert!((got[idx] - expected).abs() < 1e-2, "mismatch at b={bi} y2={y2} x2={x2} oc={oc}: got={} want={expected}", got[idx]);
+                    }
+                }
+            }
+        }
+    }
 }
