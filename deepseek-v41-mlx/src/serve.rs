@@ -467,6 +467,7 @@ pub fn set_switch(name: &str, value: i64) -> bool {
         "active_fp4_kv" => ominix_ops::active_kv::ACTIVE_FP4_KV_SWITCH.store((value != 0) as u8, Relaxed),
         "force_active_sparse_kv" => ominix_ops::active_kv::FORCE_ACTIVE_SPARSE_SWITCH.store((value != 0) as u8, Relaxed),
         "rope_quant_fused" => crate::attn::ROPE_QUANT_FUSED.store((value != 0) as u8, Relaxed),
+        "vision_fused" => crate::vision::VISION_FUSED.store((value != 0) as u8, Relaxed),
         "engram_wkv_nax" => crate::engram::ENGRAM_WKV_NAX.store((value != 0) as u8, Relaxed),
         "main_proj_nax" => crate::model::MAIN_PROJ_NAX.store((value != 0) as u8, Relaxed),
         "prompt_groups_min" => crate::model::PROMPT_GROUPS_MIN.store(value.clamp(256, 8192) as i32, Relaxed),
