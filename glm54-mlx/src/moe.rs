@@ -21,11 +21,7 @@ impl DenseMlp {
     ) -> Result<Array, Exception> {
         let g = fp8.linear(x, &self.gate_proj)?;
         let u = fp8.linear(x, &self.up_proj)?;
-        let g32 = g.as_dtype(Dtype::Float32)?;
-        let act = g32
-            .multiply(mlx_rs::ops::sigmoid(&g32)?)?
-            .multiply(&u.as_dtype(Dtype::Float32)?)?
-            .as_dtype(Dtype::Bfloat16)?;
+        let act = fp8.swiglu_pair(&g, &u)?;
         let y = fp8.linear(&act, &self.down_proj)?;
         maybe_all_sum(group, y)
     }
@@ -85,6 +81,16 @@ impl MoeGate {
         }
 
         let k = self.top_k;
+        let e = scores.shape()[1];
+        if m > 0 && e <= 512 && k <= 16 {
+            return fp8.route_topk_from_scores(
+                &orig_scores,
+                &scores,
+                &self.scale_buf,
+                k,
+                self.norm_topk_prob,
+            );
+        }
         let neg_scores = scores.negative()?;
         let inds = mlx_rs::ops::argpartition_axis(&neg_scores, k - 1, -1)?
             .index((.., ..k))

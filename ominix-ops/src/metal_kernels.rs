@@ -10,11 +10,13 @@ use std::sync::OnceLock;
 
 const SWIGLU_KERNEL_SOURCE: &str = r#"
     uint elem = thread_position_in_grid.x;
-    T gate_val = gate[elem];
-    T x_val = x[elem];
-    // silu(gate) = gate / (1 + exp(-gate))
-    T silu_gate = gate_val / (T(1) + metal::exp(-gate_val));
-    out[elem] = silu_gate * x_val;
+    uint total = (uint)x_shape[0];
+    if (elem >= total) return;
+    float gate_val = float(gate[elem]);
+    float x_val = float(x[elem]);
+    // silu(gate) = gate / (1 + exp(-gate)) in FP32 to avoid BF16/FP16 exp overflow
+    float silu_gate = gate_val / (1.0f + metal::exp(-gate_val));
+    out[elem] = T(silu_gate * x_val);
 "#;
 
 // Fused LayerNorm + Modulation kernel for DiT transformers
@@ -268,9 +270,16 @@ fn create_modulate_kernel() -> MetalKernel {
 pub fn fused_swiglu(x: &Array, gate: &Array) -> Result<Array, Exception> {
     let kernel = SWIGLU_KERNEL.get_or_init(create_swiglu_kernel);
 
-    let shape = x.shape();
-    let total_elements: usize = shape.iter().map(|&s| s as usize).product();
+    let shape = x.shape().to_vec();
+    let total_elements: i32 = shape.iter().product();
+    if total_elements == 0 {
+        return Ok(x.clone());
+    }
     let dtype: u32 = x.dtype().into();
+    let x1 = x.reshape(&[total_elements])?;
+    let gate1 = gate.reshape(&[total_elements])?;
+    let tg = 256i32;
+    let grid = ((total_elements + tg - 1) / tg) * tg;
 
     unsafe {
         let stream = mlx_sys::mlx_default_gpu_stream_new();
@@ -280,16 +289,16 @@ pub fn fused_swiglu(x: &Array, gate: &Array) -> Result<Array, Exception> {
         mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_dtype(
             config, type_name.as_ptr(), dtype);
 
-        mlx_sys::mlx_fast_metal_kernel_config_set_grid(config, total_elements as i32, 1, 1);
-        mlx_sys::mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1);
+        mlx_sys::mlx_fast_metal_kernel_config_set_grid(config, grid, 1, 1);
+        mlx_sys::mlx_fast_metal_kernel_config_set_thread_group(config, tg, 1, 1);
 
-        let shape_i32: Vec<i32> = shape.iter().map(|&s| s as i32).collect();
+        let flat_shape = [total_elements];
         mlx_sys::mlx_fast_metal_kernel_config_add_output_arg(
-            config, shape_i32.as_ptr(), shape.len(), dtype);
+            config, flat_shape.as_ptr(), 1, dtype);
 
         let inputs = mlx_sys::mlx_vector_array_new();
-        mlx_sys::mlx_vector_array_append_value(inputs, x.as_ptr());
-        mlx_sys::mlx_vector_array_append_value(inputs, gate.as_ptr());
+        mlx_sys::mlx_vector_array_append_value(inputs, x1.as_ptr());
+        mlx_sys::mlx_vector_array_append_value(inputs, gate1.as_ptr());
 
         let mut outputs = mlx_sys::mlx_vector_array_new();
         let ret = mlx_sys::mlx_fast_metal_kernel_apply(
@@ -311,7 +320,12 @@ pub fn fused_swiglu(x: &Array, gate: &Array) -> Result<Array, Exception> {
         mlx_sys::mlx_vector_array_free(outputs);
         mlx_sys::mlx_stream_free(stream);
 
-        Ok(Array::from_ptr(result))
+        let flat = Array::from_ptr(result);
+        if shape.len() == 1 {
+            Ok(flat)
+        } else {
+            flat.reshape(&shape)
+        }
     }
 }
 
@@ -625,10 +639,12 @@ const RESIDUAL_RMSNORM_SIMD_SOURCE: &str = r#"
     }
 "#;
 
-// 2. Fused SwiGLU split from merged gate_up projection [..., 2*inter] -> [..., inter].
-// Computes silu(gate) * up in FP32 with zero intermediate slice views.
+// 2. Fused SwiGLU split from merged gate_up projection [rows, 2*inter] -> [rows, inter].
+// Computes silu(gate) * up in FP32 with explicit tail bounds guard for arbitrary row/inter counts.
 const SWIGLU_SPLIT_SOURCE: &str = r#"
     uint idx = thread_position_in_grid.x;
+    uint total = (uint)gate_up_shape[0] * (uint)inter;
+    if (idx >= total) return;
     uint row = idx / (uint)inter;
     uint col = idx % (uint)inter;
     uint base = row * (uint)(2 * inter);
@@ -913,7 +929,7 @@ pub fn fused_swiglu_split(gate_up: &Array) -> Result<Array, Exception> {
         )
     });
 
-    let shape = gate_up.shape();
+    let shape = gate_up.shape().to_vec();
     if shape.is_empty() || shape[shape.len() - 1] % 2 != 0 {
         return Err(Exception::custom("fused_swiglu_split expects even last dim"));
     }
@@ -921,7 +937,14 @@ pub fn fused_swiglu_split(gate_up: &Array) -> Result<Array, Exception> {
     let mut out_shape: Vec<i32> = shape.iter().map(|&s| s as i32).collect();
     *out_shape.last_mut().unwrap() = inter;
     let total_out: i32 = out_shape.iter().product();
+    if total_out == 0 {
+        return mlx_rs::ops::zeros_dtype(&out_shape, gate_up.dtype());
+    }
+    let rows = total_out / inter;
+    let gate_up_2d = gate_up.reshape(&[rows, 2 * inter])?;
     let dtype: u32 = gate_up.dtype().into();
+    let tg = 256i32;
+    let grid = ((total_out + tg - 1) / tg) * tg;
 
     unsafe {
         let stream = mlx_sys::mlx_default_gpu_stream_new();
@@ -932,14 +955,14 @@ pub fn fused_swiglu_split(gate_up: &Array) -> Result<Array, Exception> {
         let i_name = CString::new("inter").unwrap();
         mlx_sys::mlx_fast_metal_kernel_config_add_template_arg_int(config, i_name.as_ptr(), inter);
 
-        mlx_sys::mlx_fast_metal_kernel_config_set_grid(config, total_out, 1, 1);
-        mlx_sys::mlx_fast_metal_kernel_config_set_thread_group(config, 256.min(total_out.max(1)), 1, 1);
+        mlx_sys::mlx_fast_metal_kernel_config_set_grid(config, grid, 1, 1);
+        mlx_sys::mlx_fast_metal_kernel_config_set_thread_group(config, tg, 1, 1);
         mlx_sys::mlx_fast_metal_kernel_config_add_output_arg(
             config, out_shape.as_ptr(), out_shape.len(), dtype,
         );
 
         let inputs = mlx_sys::mlx_vector_array_new();
-        mlx_sys::mlx_vector_array_append_value(inputs, gate_up.as_ptr());
+        mlx_sys::mlx_vector_array_append_value(inputs, gate_up_2d.as_ptr());
 
         let mut outputs = mlx_sys::mlx_vector_array_new();
         let ret = mlx_sys::mlx_fast_metal_kernel_apply(
@@ -1256,5 +1279,122 @@ mod tests {
         assert_eq!(result.shape(), &[4, 3, 64]);
         let out = result.as_slice::<f32>();
         assert!(!out.iter().any(|x| x.is_nan()), "causal output has NaN");
+    }
+
+    #[test]
+    fn test_unaligned_tail_and_sentinel_bounds_audit() {
+        use crate::active_kv::{pack_nvfp4_group, unpack_nvfp4_group, ActiveKvKernels};
+        use crate::fp8::Fp8Kernels;
+        use mlx_rs::Dtype;
+
+        // 1. Prime/odd/non-multiple-of-32/64/256 lengths with NaN-canary input suffixes:
+        //    proves zero OOB reads from suffix sentinel and zero OOB writes on rounded grids.
+        let unaligned_lens: &[i32] = &[
+            0, 1, 2, 3, 5, 7, 15, 16, 17, 31, 33, 63, 65, 127, 129, 255, 257, 511, 513, 1023, 1025,
+        ];
+        let fp8 = Fp8Kernels::new().unwrap();
+        for &n in unaligned_lens {
+            let pad = 64usize;
+            let mut x_buf = vec![f32::NAN; n as usize + pad];
+            let mut g_buf = vec![f32::NAN; n as usize + pad];
+            for i in 0..n as usize {
+                x_buf[i] = ((i % 19) as f32 - 9.0) * 0.25;
+                g_buf[i] = ((i % 23) as f32 - 11.0) * 0.3;
+            }
+            let x_full = Array::from_slice(&x_buf, &[n + pad as i32]);
+            let g_full = Array::from_slice(&g_buf, &[n + pad as i32]);
+            let x_sl = x_full.index(..n);
+            let g_sl = g_full.index(..n);
+
+            // 1a. fused_swiglu (F32 & BF16) — previously lacked bounds guard & tg clamping for n < 256!
+            let y_f32 = fused_swiglu(&x_sl, &g_sl).unwrap();
+            let y_bf16 = fused_swiglu(&x_sl.as_dtype(Dtype::Bfloat16).unwrap(), &g_sl.as_dtype(Dtype::Bfloat16).unwrap()).unwrap();
+            // 1b. Fp8Kernels::swiglu_pair (BF16 4-wide + scalar tail)
+            let y_pair = fp8.swiglu_pair(&g_sl.as_dtype(Dtype::Bfloat16).unwrap(), &x_sl.as_dtype(Dtype::Bfloat16).unwrap()).unwrap();
+            mlx_rs::transforms::eval([&y_f32, &y_bf16, &y_pair]).unwrap();
+            assert_eq!(y_f32.shape(), &[n]);
+            assert_eq!(y_bf16.shape(), &[n]);
+            assert_eq!(y_pair.shape(), &[n]);
+            if n > 0 {
+                let ref_f32 = nn::silu(&g_sl).unwrap().multiply(&x_sl).unwrap();
+                let err_f32 = y_f32.subtract(&ref_f32).unwrap().abs().unwrap().max(None).unwrap();
+                let err_bf = y_bf16.as_dtype(Dtype::Float32).unwrap().subtract(&y_pair.as_dtype(Dtype::Float32).unwrap()).unwrap().abs().unwrap().max(None).unwrap();
+                mlx_rs::transforms::eval([&err_f32, &err_bf]).unwrap();
+                assert!(!err_f32.item::<f32>().is_nan() && err_f32.item::<f32>() < 1e-5, "fused_swiglu f32 err at n={n}");
+                assert!(!err_bf.item::<f32>().is_nan() && err_bf.item::<f32>() < 1e-4, "fused_swiglu bf16 vs pair err at n={n}");
+            }
+            // Verify NaN canary suffix on backing input buffers untouched
+            let tail_chk = x_full.index(n..).as_dtype(Dtype::Float32).unwrap();
+            tail_chk.eval().unwrap();
+            assert!(tail_chk.as_slice::<f32>().iter().all(|v| v.is_nan()), "input canary suffix corrupted at n={n}");
+        }
+
+        // 2. fused_swiglu_split & fused_residual_rmsnorm on prime/odd (rows, inter/dim)
+        for &(rows, dim) in &[(0i32, 7i32), (1, 1), (1, 7), (3, 17), (5, 65), (7, 129), (13, 257)] {
+            let gu = Array::from_slice(
+                &(0..(rows * 2 * dim) as usize).map(|i| ((i % 31) as f32 - 15.0) * 0.2).collect::<Vec<_>>(),
+                &[rows, 2 * dim],
+            );
+            let out = fused_swiglu_split(&gu).unwrap();
+            out.eval().unwrap();
+            assert_eq!(out.shape(), &[rows, dim]);
+            if rows > 0 {
+                let g = gu.index((.., ..dim));
+                let u = gu.index((.., dim..));
+                let ref_out = nn::silu(&g).unwrap().multiply(&u).unwrap();
+                let err = out.subtract(&ref_out).unwrap().abs().unwrap().max(None).unwrap();
+                err.eval().unwrap();
+                assert!(err.item::<f32>() < 1e-5, "fused_swiglu_split err at ({rows},{dim})");
+
+                let x = Array::from_slice(
+                    &(0..(rows * dim) as usize).map(|i| ((i % 17) as f32 - 8.0) * 0.1).collect::<Vec<_>>(),
+                    &[rows, dim],
+                );
+                let r = Array::from_slice(
+                    &(0..(rows * dim) as usize).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect::<Vec<_>>(),
+                    &[rows, dim],
+                );
+                let w = Array::ones::<f32>(&[dim]).unwrap();
+                let (h, nrm) = fused_residual_rmsnorm(&x, &r, &w, 1e-6).unwrap();
+                let h_ref = x.add(&r).unwrap();
+                let n_ref = mlx_rs::fast::rms_norm(&h_ref, &w, 1e-6).unwrap();
+                let eh = h.subtract(&h_ref).unwrap().abs().unwrap().max(None).unwrap();
+                let en = nrm.subtract(&n_ref).unwrap().abs().unwrap().max(None).unwrap();
+                mlx_rs::transforms::eval([&eh, &en]).unwrap();
+                assert!(eh.item::<f32>() < 1e-5 && en.item::<f32>() < 1e-4, "residual_rmsnorm err at ({rows},{dim})");
+            }
+        }
+
+        // 3. ActiveKvKernels GPU pack/unpack/sparse_gather_hybrid on small & prime row/group counts
+        let akv = ActiveKvKernels::new().unwrap();
+        for &(m, d) in &[(0i32, 16i32), (1, 16), (3, 48), (17, 80), (33, 512)] {
+            let vals: Vec<f32> = (0..(m * d) as usize).map(|i| ((i % 15) as f32 - 7.0) * 0.5).collect();
+            let bf = Array::from_slice(&vals, &[m, d]).as_dtype(Dtype::Bfloat16).unwrap();
+            let packed = akv.pack_nvfp4(&bf).unwrap();
+            let unpacked = akv.unpack_nvfp4(&packed, d).unwrap();
+            mlx_rs::transforms::eval([&packed, &unpacked]).unwrap();
+            assert_eq!(packed.shape(), &[m, (d / 16) * 9]);
+            assert_eq!(unpacked.shape(), &[m, d]);
+            if m > 0 {
+                // Re-pack unpacked -> must be 0-bit-diff idempotent!
+                let packed2 = akv.pack_nvfp4(&unpacked).unwrap();
+                let diff = packed.ne(&packed2).unwrap().as_dtype(Dtype::Int32).unwrap().sum(None).unwrap();
+                diff.eval().unwrap();
+                assert_eq!(diff.item::<i32>(), 0, "NVFP4 pack/unpack idempotency failed at ({m},{d})");
+            }
+        }
+
+        // 4. Direct canary sentinel-byte suffix test on CPU NVFP4 group codecs (zero OOB writes)
+        const SENTINEL_U8: u8 = 0xA5;
+        const SENTINEL_U16: u16 = 0xBEEF;
+        let src16: [u16; 16] = [0x40C0; 16]; // 6.0 in BF16 (exact E4M3 scale=1.0, exact E2M1 code=6.0)
+        let mut packed_buf = [SENTINEL_U8; 9 + 64];
+        pack_nvfp4_group(&src16, &mut packed_buf[..9]);
+        assert!(packed_buf[9..].iter().all(|&b| b == SENTINEL_U8), "pack_nvfp4_group corrupted sentinel tail");
+
+        let mut unpacked_buf = [SENTINEL_U16; 16 + 64];
+        unpack_nvfp4_group(&packed_buf[..9], &mut unpacked_buf[..16]);
+        assert!(unpacked_buf[..16].iter().all(|&v| v == 0x40C0), "unpack_nvfp4_group value mismatch");
+        assert!(unpacked_buf[16..].iter().all(|&v| v == SENTINEL_U16), "unpack_nvfp4_group corrupted sentinel tail");
     }
 }

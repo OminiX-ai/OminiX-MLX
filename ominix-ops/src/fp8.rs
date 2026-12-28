@@ -28,6 +28,8 @@ pub struct Fp8Kernels {
     moe_gate_up: MetalKernel,
     moe_down_combine: MetalKernel,
     moe_grouped_nax: MetalKernel,
+    bf16_swiglu_pair: MetalKernel,
+    moe_restore_combine_add: MetalKernel,
     dequant: MetalKernel,
 }
 
@@ -126,6 +128,20 @@ impl Fp8Kernels {
                 include_str!("../metal/fp8_moe_grouped_nax.metal"),
                 FP8_NAX_HDR,
             )?,
+            bf16_swiglu_pair: MetalKernel::new(
+                "ominix_bf16_swiglu_pair",
+                &["g", "u"],
+                &["out"],
+                include_str!("../metal/bf16_swiglu_pair.metal"),
+                FP8_COMMON_HDR,
+            )?,
+            moe_restore_combine_add: MetalKernel::new(
+                "ominix_moe_restore_combine_add",
+                &["d_sorted", "inv_perm", "scores", "shared"],
+                &["out"],
+                include_str!("../metal/moe_restore_combine_add.metal"),
+                FP8_COMMON_HDR,
+            )?,
             dequant: MetalKernel::new(
                 "glm53_fp8_dequant_bf16",
                 &["w", "s"],
@@ -175,6 +191,149 @@ impl Fp8Kernels {
         )?;
         let mut it = outs.into_iter();
         Ok((it.next().unwrap(), it.next().unwrap()))
+    }
+
+    /// Zero-TG-memory pure-register warp Top-EK selector for arbitrary batch `M` (prefill & decode)
+    /// given precomputed `orig_scores [M, E]` and `biased_scores [M, E]` (Float32).
+    pub fn route_topk_from_scores(
+        &self,
+        orig_scores: &Array,
+        biased_scores: &Array,
+        scale_buf: &Array,
+        top_k: i32,
+        norm_topk_prob: bool,
+    ) -> Result<(Array, Array), Exception> {
+        let m = orig_scores.shape()[0];
+        let e = orig_scores.shape()[1];
+        let orig_c = mlx_rs::ops::contiguous(&if orig_scores.dtype() == Dtype::Float32 {
+            orig_scores.clone()
+        } else {
+            orig_scores.as_dtype(Dtype::Float32)?
+        })?;
+        let biased_c = mlx_rs::ops::contiguous(&if biased_scores.dtype() == Dtype::Float32 {
+            biased_scores.clone()
+        } else {
+            biased_scores.as_dtype(Dtype::Float32)?
+        })?;
+        let outs = self.moe_route_topk.apply(
+            &[&orig_c, &biased_c, scale_buf],
+            &Launch {
+                outputs: &[(&[m, top_k], Dtype::Int32), (&[m, top_k], Dtype::Float32)],
+                grid: [32, 1, m],
+                threadgroup: [32, 1, 1],
+                ints: &[("E", e), ("EK", top_k)],
+                dtypes: &[],
+                bools: &[("NORM", norm_topk_prob)],
+            },
+        )?;
+        let mut it = outs.into_iter();
+        Ok((it.next().unwrap(), it.next().unwrap()))
+    }
+
+    /// Fused BF16 SwiGLU over two equal-shape tensors: `bf16(silu_f32(g) * f32(u))`.
+    /// Replaces 5 stock MLX ops with 1 bounds-checked Metal launch (supports arbitrary shapes & unaligned lengths).
+    pub fn swiglu_pair(&self, g: &Array, u: &Array) -> Result<Array, Exception> {
+        let shape = g.shape().to_vec();
+        let total: i32 = shape.iter().product();
+        if total == 0 {
+            return if g.dtype() == Dtype::Bfloat16 {
+                Ok(g.clone())
+            } else {
+                g.as_dtype(Dtype::Bfloat16)
+            };
+        }
+        let g_bf = if g.dtype() == Dtype::Bfloat16 {
+            g.clone()
+        } else {
+            g.as_dtype(Dtype::Bfloat16)?
+        };
+        let u_bf = if u.dtype() == Dtype::Bfloat16 {
+            u.clone()
+        } else {
+            u.as_dtype(Dtype::Bfloat16)?
+        };
+        let g1 = mlx_rs::ops::contiguous(&g_bf)?.reshape(&[total])?;
+        let u1 = mlx_rs::ops::contiguous(&u_bf)?.reshape(&[total])?;
+        let n_vec = (total + 3) / 4;
+        let tg = 256;
+        let grid = ((n_vec + tg - 1) / tg) * tg;
+        let out1 = self
+            .bf16_swiglu_pair
+            .apply(
+                &[&g1, &u1],
+                &Launch {
+                    outputs: &[(&[total], Dtype::Bfloat16)],
+                    grid: [grid, 1, 1],
+                    threadgroup: [tg, 1, 1],
+                    ints: &[],
+                    dtypes: &[],
+                    bools: &[],
+                },
+            )?
+            .into_iter()
+            .next()
+            .unwrap();
+        if shape.len() == 1 {
+            Ok(out1)
+        } else {
+            out1.reshape(&shape)
+        }
+    }
+
+    /// Fused MoE restore + weighted combine + shared-expert add in 1 Metal launch:
+    /// `out[m, h] = bf16(sum_k f32(d_sorted[inv_perm[m, k], h]) * scores[m, k] + f32(shared[m, h]))`.
+    pub fn moe_restore_combine_add(
+        &self,
+        d_sorted: &Array,
+        inv_perm: &Array,
+        scores: &Array,
+        shared: &Array,
+    ) -> Result<Array, Exception> {
+        let m = inv_perm.shape()[0];
+        let h = shared.shape()[1];
+        if m == 0 || h == 0 {
+            return Ok(shared.clone());
+        }
+        let d_c = mlx_rs::ops::contiguous(&if d_sorted.dtype() == Dtype::Bfloat16 {
+            d_sorted.clone()
+        } else {
+            d_sorted.as_dtype(Dtype::Bfloat16)?
+        })?;
+        let inv_c = mlx_rs::ops::contiguous(&if inv_perm.dtype() == Dtype::Int32 {
+            inv_perm.clone()
+        } else {
+            inv_perm.as_dtype(Dtype::Int32)?
+        })?;
+        let sc_c = mlx_rs::ops::contiguous(&if scores.dtype() == Dtype::Float32 {
+            scores.clone()
+        } else {
+            scores.as_dtype(Dtype::Float32)?
+        })?;
+        let sh_c = mlx_rs::ops::contiguous(&if shared.dtype() == Dtype::Bfloat16 {
+            shared.clone()
+        } else {
+            shared.as_dtype(Dtype::Bfloat16)?
+        })?;
+        let n_vec = (h + 3) / 4;
+        let tg = 256;
+        let gx = ((n_vec + tg - 1) / tg) * tg;
+        let out = self
+            .moe_restore_combine_add
+            .apply(
+                &[&d_c, &inv_c, &sc_c, &sh_c],
+                &Launch {
+                    outputs: &[(&[m, h], Dtype::Bfloat16)],
+                    grid: [gx, m, 1],
+                    threadgroup: [tg, 1, 1],
+                    ints: &[],
+                    dtypes: &[],
+                    bools: &[],
+                },
+            )?
+            .into_iter()
+            .next()
+            .unwrap();
+        Ok(out)
     }
 
     /// Dequantize an FP8 E4M3 [128,128] matrix `[N, K]` -> `BF16 [N, K]` (used once at startup for `kv_b_proj`).
@@ -538,10 +697,7 @@ impl Fp8Kernels {
             .next()
             .unwrap();
 
-        let g_f32 = g_out.as_dtype(Dtype::Float32)?;
-        let u_f32 = u_out.as_dtype(Dtype::Float32)?;
-        let silu_g = g_f32.multiply(mlx_rs::ops::sigmoid(&g_f32)?)?;
-        let act = silu_g.multiply(&u_f32)?.as_dtype(Dtype::Bfloat16)?;
+        let act = self.swiglu_pair(&g_out, &u_out)?;
 
         let gx_hid = ((hidden + 63) / 64) * 32;
         let d_sorted = self
@@ -561,24 +717,12 @@ impl Fp8Kernels {
             .next()
             .unwrap();
 
-        let d_tok = d_sorted.take_axis(&inv_perm_arr, 0)?;
-        let sc_exp = scores.as_dtype(Dtype::Float32)?.reshape(&[m as i32, ek as i32, 1])?;
-        let routed = d_tok
-            .as_dtype(Dtype::Float32)?
-            .multiply(&sc_exp)?
-            .sum_axis(1, false)?
-            .as_dtype(Dtype::Bfloat16)?;
-
         let sg_out = self.linear(&x2d, s_gate)?;
         let su_out = self.linear(&x2d, s_up)?;
-        let sg_f32 = sg_out.as_dtype(Dtype::Float32)?;
-        let s_act = sg_f32
-            .multiply(mlx_rs::ops::sigmoid(&sg_f32)?)?
-            .multiply(&su_out.as_dtype(Dtype::Float32)?)?
-            .as_dtype(Dtype::Bfloat16)?;
+        let s_act = self.swiglu_pair(&sg_out, &su_out)?;
         let shared = self.linear(&s_act, s_down)?;
 
-        routed.add(&shared)
+        self.moe_restore_combine_add(&d_sorted, &inv_perm_arr, scores, &shared)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -600,5 +744,224 @@ impl Fp8Kernels {
         } else {
             self.moe_prefill_nax(x, inds, scores, gate, up, down, s_gate, s_up, s_down)
         }
+    }
+}
+
+#[cfg(test)]
+mod moe_fusion_tests {
+    use super::*;
+    use mlx_rs::ops::indexing::IndexOp;
+
+    fn gen_f32(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut s = seed ^ 0x517c_c1b7_2722_0a95;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let u = ((s & 0xFFFF) as f32) / 32768.0 - 1.0;
+            let mult = if i % 29 == 0 { 0.0 } else { scale };
+            out.push(u * mult);
+        }
+        out
+    }
+
+    fn ref_swiglu(g: &Array, u: &Array) -> Array {
+        let g32 = g.as_dtype(Dtype::Float32).unwrap();
+        g32.multiply(mlx_rs::ops::sigmoid(&g32).unwrap())
+            .unwrap()
+            .multiply(&u.as_dtype(Dtype::Float32).unwrap())
+            .unwrap()
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap()
+    }
+
+    fn ref_restore_combine_add(d_sorted: &Array, inv_perm: &Array, scores: &Array, shared: &Array) -> Array {
+        let m = inv_perm.shape()[0];
+        let ek = inv_perm.shape()[1];
+        let d_tok = d_sorted.take_axis(inv_perm, 0).unwrap();
+        let sc = scores.as_dtype(Dtype::Float32).unwrap().reshape(&[m, ek, 1]).unwrap();
+        let routed = d_tok
+            .as_dtype(Dtype::Float32)
+            .unwrap()
+            .multiply(&sc)
+            .unwrap()
+            .sum_axis(1, false)
+            .unwrap()
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        routed.add(shared).unwrap()
+    }
+
+    fn max_abs_diff(a: &Array, b: &Array) -> f32 {
+        let d = a
+            .as_dtype(Dtype::Float32)
+            .unwrap()
+            .subtract(&b.as_dtype(Dtype::Float32).unwrap())
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max(None)
+            .unwrap();
+        d.eval().unwrap();
+        d.item::<f32>()
+    }
+
+    #[test]
+    fn glm_moe_fusions_parity_unaligned_and_abba() {
+        let k = Fp8Kernels::new().unwrap();
+
+        // 1. SwiGLU pair parity across unaligned/prime lengths + empty + 3D shapes
+        for (idx, &n) in [0i32, 1, 2, 3, 4, 5, 7, 15, 16, 17, 31, 33, 63, 65, 127, 129, 255, 257, 1023, 1025, 6144].iter().enumerate() {
+            let g = Array::from_slice(&gen_f32(n as usize, 10 + idx as u64, 4.0), &[n]).as_dtype(Dtype::Bfloat16).unwrap();
+            let u = Array::from_slice(&gen_f32(n as usize, 100 + idx as u64, 2.0), &[n]).as_dtype(Dtype::Bfloat16).unwrap();
+            let got = k.swiglu_pair(&g, &u).unwrap();
+            if n == 0 {
+                assert_eq!(got.shape(), &[0]);
+                continue;
+            }
+            let want = ref_swiglu(&g, &u);
+            let md = max_abs_diff(&got, &want);
+            assert!(md <= 0.0625, "swiglu_pair mismatch n={n}: max_abs_diff={md}");
+        }
+        // 3D shape check (DenseMlp [B, L, D])
+        let g3 = Array::from_slice(&gen_f32(2 * 17 * 129, 777, 3.0), &[2, 17, 129]).as_dtype(Dtype::Bfloat16).unwrap();
+        let u3 = Array::from_slice(&gen_f32(2 * 17 * 129, 888, 2.0), &[2, 17, 129]).as_dtype(Dtype::Bfloat16).unwrap();
+        assert_eq!(k.swiglu_pair(&g3, &u3).unwrap().shape(), &[2, 17, 129]);
+        assert!(max_abs_diff(&k.swiglu_pair(&g3, &u3).unwrap(), &ref_swiglu(&g3, &u3)) <= 0.0625);
+
+        // 2. Restore + combine + shared_add parity across aligned AND unaligned/prime (M, EK, H)
+        for (idx, &(m, ek, h)) in [
+            (1i32, 1i32, 1i32),
+            (1, 3, 7),
+            (7, 8, 17),
+            (17, 8, 65),
+            (33, 4, 129),
+            (19, 8, 257),
+            (13, 8, 1025),
+            (64, 8, 6144),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let pairs = (m * ek) as usize;
+            let d_sorted = Array::from_slice(&gen_f32(pairs * h as usize, 300 + idx as u64, 1.5), &[m * ek, h])
+                .as_dtype(Dtype::Bfloat16)
+                .unwrap();
+            // Deterministic bijection permutation
+            let mut inv_perm = Vec::with_capacity(pairs);
+            for i in 0..pairs {
+                inv_perm.push(((i * 37 + 13) % pairs) as i32);
+            }
+            let inv_arr = Array::from_slice(&inv_perm, &[m, ek]);
+            let sc_vals: Vec<f32> = gen_f32(pairs, 400 + idx as u64, 0.25)
+                .into_iter()
+                .map(|v| v.abs() + 0.05)
+                .collect();
+            let sc_arr = Array::from_slice(&sc_vals, &[m, ek]);
+            let shared = Array::from_slice(&gen_f32((m * h) as usize, 500 + idx as u64, 1.5), &[m, h])
+                .as_dtype(Dtype::Bfloat16)
+                .unwrap();
+
+            let got = k.moe_restore_combine_add(&d_sorted, &inv_arr, &sc_arr, &shared).unwrap();
+            let want = ref_restore_combine_add(&d_sorted, &inv_arr, &sc_arr, &shared);
+            let md = max_abs_diff(&got, &want);
+            // Fused avoids intermediate BF16 rounding of `routed` before `+ shared` (higher accuracy, <= 1 BF16 ULP)
+            assert!(md <= 0.125, "restore_combine_add mismatch m={m} ek={ek} h={h}: max_abs_diff={md}");
+        }
+
+        // 3. route_topk_from_scores parity at M=64, E=256, EK=8
+        {
+            let (m, e, ek) = (64i32, 256i32, 8i32);
+            let orig = Array::from_slice(&gen_f32((m * e) as usize, 601, 0.4).into_iter().map(|v| v.abs() + 0.01).collect::<Vec<_>>(), &[m, e]);
+            let bias = Array::from_slice(&gen_f32(e as usize, 602, 0.1), &[1, e]);
+            let biased = orig.add(&bias).unwrap();
+            let scale_buf = Array::from_slice(&[2.5f32], &[1]);
+            let (got_i, got_s) = k.route_topk_from_scores(&orig, &biased, &scale_buf, ek, true).unwrap();
+            let neg = biased.negative().unwrap();
+            let ref_i = mlx_rs::ops::argpartition_axis(&neg, ek - 1, -1).unwrap().index((.., ..ek)).as_dtype(Dtype::Int32).unwrap();
+            let ref_s = orig.take_along_axis(&ref_i, -1).unwrap();
+            let denom = ref_s.sum_axis(-1, true).unwrap();
+            let ref_s = ref_s.divide(&denom).unwrap().multiply(Array::from_f32(2.5)).unwrap();
+            let gi_sorted = mlx_rs::ops::sort_axis(&got_i, -1).unwrap();
+            let ri_sorted = mlx_rs::ops::sort_axis(&ref_i, -1).unwrap();
+            let idiff = gi_sorted.ne(&ri_sorted).unwrap().as_dtype(Dtype::Int32).unwrap().sum(None).unwrap();
+            let gs_sum = got_s.sum_axis(-1, false).unwrap();
+            let rs_sum = ref_s.sum_axis(-1, false).unwrap();
+            let sdiff = gs_sum.subtract(&rs_sum).unwrap().abs().unwrap().max(None).unwrap();
+            mlx_rs::transforms::eval([&idiff, &sdiff]).unwrap();
+            assert_eq!(idiff.item::<i32>(), 0, "route_topk_from_scores index set mismatch");
+            assert!(sdiff.item::<f32>() < 1e-5, "route_topk_from_scores score sum mismatch: {}", sdiff.item::<f32>());
+        }
+
+        // 4. Paired ABBA microbenchmarks on M5 Ultra (real GLM-5.4 shapes)
+        let bench_abba = |label: &str, iters: usize, run_ref: &dyn Fn() -> Array, run_fused: &dyn Fn() -> Array| {
+            for _ in 0..4 {
+                run_ref().eval().unwrap();
+                run_fused().eval().unwrap();
+            }
+            let measure = |f: &dyn Fn() -> Array| -> f64 {
+                let t0 = std::time::Instant::now();
+                let mut acc = Vec::with_capacity(iters);
+                for _ in 0..iters {
+                    acc.push(f());
+                }
+                mlx_rs::transforms::eval(acc.iter()).unwrap();
+                t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+            };
+            let a1 = measure(run_ref);
+            let b1 = measure(run_fused);
+            let b2 = measure(run_fused);
+            let a2 = measure(run_ref);
+            let u_us = 0.5 * (a1 + a2);
+            let f_us = 0.5 * (b1 + b2);
+            eprintln!("[ABBA glm_moe] {label}: unfused={u_us:.1}us fused={f_us:.1}us speedup={:.2}x (A={a1:.1}/{a2:.1} B={b1:.1}/{b2:.1})", u_us / f_us);
+        };
+
+        // 4a. Routed MoE SwiGLU [512*8, 1536]
+        let g_moe = Array::from_slice(&gen_f32(512 * 8 * 1536, 901, 2.0), &[512 * 8, 1536]).as_dtype(Dtype::Bfloat16).unwrap();
+        let u_moe = Array::from_slice(&gen_f32(512 * 8 * 1536, 902, 2.0), &[512 * 8, 1536]).as_dtype(Dtype::Bfloat16).unwrap();
+        mlx_rs::transforms::eval([&g_moe, &u_moe]).unwrap();
+        bench_abba("swiglu_routed [4096,1536]", 10, &|| ref_swiglu(&g_moe, &u_moe), &|| k.swiglu_pair(&g_moe, &u_moe).unwrap());
+
+        // 4b. DenseMlp SwiGLU [512, 18432]
+        let g_den = Array::from_slice(&gen_f32(512 * 18432, 903, 2.0), &[512, 18432]).as_dtype(Dtype::Bfloat16).unwrap();
+        let u_den = Array::from_slice(&gen_f32(512 * 18432, 904, 2.0), &[512, 18432]).as_dtype(Dtype::Bfloat16).unwrap();
+        mlx_rs::transforms::eval([&g_den, &u_den]).unwrap();
+        bench_abba("swiglu_dense [512,18432]", 10, &|| ref_swiglu(&g_den, &u_den), &|| k.swiglu_pair(&g_den, &u_den).unwrap());
+
+        // 4c. Restore + combine + shared_add [512*8, 6144]
+        let (m, ek, h) = (512i32, 8i32, 6144i32);
+        let pairs = (m * ek) as usize;
+        let d_s = Array::from_slice(&gen_f32(pairs * h as usize, 905, 1.0), &[m * ek, h]).as_dtype(Dtype::Bfloat16).unwrap();
+        let inv_p: Vec<i32> = (0..pairs).map(|i| ((i * 997 + 17) % pairs) as i32).collect();
+        let inv_a = Array::from_slice(&inv_p, &[m, ek]);
+        let sc_a = Array::from_slice(&gen_f32(pairs, 906, 0.2).into_iter().map(|v| v.abs() + 0.05).collect::<Vec<_>>(), &[m, ek]);
+        let sh_a = Array::from_slice(&gen_f32((m * h) as usize, 907, 1.0), &[m, h]).as_dtype(Dtype::Bfloat16).unwrap();
+        mlx_rs::transforms::eval([&d_s, &inv_a, &sc_a, &sh_a]).unwrap();
+        bench_abba(
+            "restore_combine_add [512,8,6144]",
+            10,
+            &|| ref_restore_combine_add(&d_s, &inv_a, &sc_a, &sh_a),
+            &|| k.moe_restore_combine_add(&d_s, &inv_a, &sc_a, &sh_a).unwrap(),
+        );
+
+        // 4d. Prefill router top-K [512, 256] -> EK=8
+        let orig512 = Array::from_slice(&gen_f32(512 * 256, 908, 0.4).into_iter().map(|v| v.abs() + 0.01).collect::<Vec<_>>(), &[512, 256]);
+        let bias512 = orig512.add(&Array::from_slice(&gen_f32(256, 909, 0.1), &[1, 256])).unwrap();
+        let sc_buf = Array::from_slice(&[2.5f32], &[1]);
+        mlx_rs::transforms::eval([&orig512, &bias512, &sc_buf]).unwrap();
+        bench_abba(
+            "route_topk_prefill [512,256]->8",
+            20,
+            &|| {
+                let neg = bias512.negative().unwrap();
+                let inds = mlx_rs::ops::argpartition_axis(&neg, 7, -1).unwrap().index((.., ..8)).as_dtype(Dtype::Int32).unwrap();
+                let sel = orig512.take_along_axis(&inds, -1).unwrap();
+                let den = sel.sum_axis(-1, true).unwrap();
+                sel.divide(&den).unwrap().multiply(Array::from_f32(2.5)).unwrap()
+            },
+            &|| k.route_topk_from_scores(&orig512, &bias512, &sc_buf, 8, true).unwrap().1,
+        );
     }
 }

@@ -103,6 +103,25 @@ pub fn set_unrounded_probabilities(on: bool) {
     UNROUNDED_P.with(|f| f.set(on));
 }
 
+/// Fuse partial RoPE + FP4/FP8 activation rounding into single Metal launches (`dsv41_rope_quant_fp4`,
+/// `dsv41_rope_quant_fp8`), and use the single-launch `dsv41_rope` on prompt-width `server_flavour()` calls:
+/// 0 off, 1 on (default), 2 not decided yet (`DSV41_ROPE_QUANT_FUSED=0` disables; server `rope_quant_fused` switch).
+/// Preserves the exact intermediate BF16 rounding of `dsv41_rope` before quantization (0-bit-diff parity).
+pub static ROPE_QUANT_FUSED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn rope_quant_fused() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match ROPE_QUANT_FUSED.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_ROPE_QUANT_FUSED").map(|v| v != "0").unwrap_or(true);
+            ROPE_QUANT_FUSED.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
 /// Rotary position embedding over the last `dim` values of each vector (reference `_rope_freqs`,
 /// `_rope_table`, `_rope_apply`; the plain-theta variant the sliding-window layers use, no YaRN).
 #[derive(Clone)]
@@ -170,12 +189,121 @@ impl Rope {
     }
 
     /// Rotate the last `dim` values of every vector of `x` ([tokens, vectors per token, width]): one Metal launch
-    /// where the thread runs the fast forms (`quant::set_fast`), else the stock-op chain it is checked against.
+    /// where the thread runs the fast forms (`quant::set_fast` or `server_flavour` with `rope_quant_fused`), else
+    /// the stock-op chain it is checked against.
     pub fn apply(&self, x: &Array, cos: &Array, sin: &Array, inverse: bool) -> Result<Array, Exception> {
-        if crate::quant::fast() && x.shape()[2] <= 1024 {
+        if (crate::quant::fast() || (server_flavour() && rope_quant_fused())) && x.shape()[2] <= 1024 {
             return self.apply_launch(x, cos, sin, inverse);
         }
         self.apply_ops(x, cos, sin, inverse)
+    }
+
+    /// Fused partial RoPE + 4-bit E2M1 activation rounding (`quantize_activation_fp4(rope.apply(x), gs, e4m3)`):
+    /// single Metal launch (`kernels/rope_quant_fp4.metal`) with 0-bit-diff parity against the unfused path.
+    pub fn apply_quant_fp4(&self, x: &Array, cos: &Array, sin: &Array, inverse: bool, group_size: i32, e4m3_scale: bool) -> Result<Array, Exception> {
+        let shape = x.shape();
+        if (crate::quant::fast() || server_flavour())
+            && rope_quant_fused()
+            && shape.len() == 3
+            && shape[0] > 0
+            && shape[1] > 0
+            && (group_size == 16 || group_size == 32)
+            && shape[2] >= self.dim
+            && shape[2] % group_size == 0
+            && self.dim % group_size == 0
+        {
+            return self.apply_quant_fp4_launch(x, cos, sin, inverse, group_size, e4m3_scale);
+        }
+        let rotated = self.apply(x, cos, sin, inverse)?;
+        crate::quant::quantize_activation_fp4(&rotated, group_size, e4m3_scale)
+    }
+
+    /// Single-launch fused `dsv41_rope_quant_fp4`: threadgroup = `[GS, 1, 1]`, grid = `[D, M, T]`.
+    pub fn apply_quant_fp4_launch(&self, x: &Array, cos: &Array, sin: &Array, inverse: bool, group_size: i32, e4m3_scale: bool) -> Result<Array, Exception> {
+        thread_local! {
+            static KERNEL: std::cell::RefCell<Option<crate::fastk::MetalKernel>> = const { std::cell::RefCell::new(None) };
+        }
+        let shape = x.shape().to_vec();
+        let (t, m, d, r) = (shape[0], shape[1], shape[2], self.dim);
+        assert!(group_size == 16 || group_size == 32, "rope_quant_fp4 requires group_size 16 or 32");
+        assert!(d >= r && d % group_size == 0 && r % group_size == 0, "rope_quant_fp4 requires D, R divisible by group_size");
+        KERNEL.with(|k| {
+            let mut k = k.borrow_mut();
+            if k.is_none() {
+                *k = Some(crate::fastk::MetalKernel::new(
+                    "dsv41_rope_quant_fp4",
+                    &["x", "cs", "sn"],
+                    &["out"],
+                    include_str!("kernels/rope_quant_fp4.metal"),
+                    include_str!("kernels/fp8_header.metal"),
+                )?);
+            }
+            let y = k.as_ref().expect("kernel").apply(
+                &[x, cos, sin],
+                &crate::fastk::Launch {
+                    outputs: &[(&shape, x.dtype())],
+                    grid: [d, m, t],
+                    threadgroup: [group_size, 1, 1],
+                    ints: &[("M", m), ("D", d), ("R", r)],
+                    dtypes: &[("T", x.dtype())],
+                    bools: &[("INV", inverse), ("E4M3", e4m3_scale)],
+                },
+            )?;
+            Ok(y[0].clone())
+        })
+    }
+
+    /// Fused partial RoPE + FP8 E4M3 activation rounding (`quantize_activation(rope.apply(x))`):
+    /// single Metal launch (`kernels/rope_quant_fp8.metal`) with 0-bit-diff parity against the unfused path.
+    pub fn apply_quant_fp8(&self, x: &Array, cos: &Array, sin: &Array, inverse: bool) -> Result<Array, Exception> {
+        let shape = x.shape();
+        if (crate::quant::fast() || server_flavour())
+            && rope_quant_fused()
+            && shape.len() == 3
+            && shape[0] > 0
+            && shape[1] > 0
+            && shape[2] >= self.dim
+            && shape[2] % 32 == 0
+            && self.dim % 32 == 0
+        {
+            return self.apply_quant_fp8_launch(x, cos, sin, inverse);
+        }
+        let rotated = self.apply(x, cos, sin, inverse)?;
+        quantize_activation(&rotated)
+    }
+
+    /// Single-launch fused `dsv41_rope_quant_fp8`: threadgroup = `[32, 1, 1]`, grid = `[D, M, T]`.
+    pub fn apply_quant_fp8_launch(&self, x: &Array, cos: &Array, sin: &Array, inverse: bool) -> Result<Array, Exception> {
+        thread_local! {
+            static KERNEL: std::cell::RefCell<Option<crate::fastk::MetalKernel>> = const { std::cell::RefCell::new(None) };
+        }
+        let shape = x.shape().to_vec();
+        let (t, m, d, r) = (shape[0], shape[1], shape[2], self.dim);
+        assert!(d >= r && d % 32 == 0 && r % 32 == 0, "rope_quant_fp8 requires D, R divisible by 32");
+        KERNEL.with(|k| {
+            let mut k = k.borrow_mut();
+            if k.is_none() {
+                *k = Some(crate::fastk::MetalKernel::new(
+                    "dsv41_rope_quant_fp8",
+                    &["x", "cs", "sn"],
+                    &["out"],
+                    include_str!("kernels/rope_quant_fp8.metal"),
+                    include_str!("kernels/fp8_header.metal"),
+                )?);
+            }
+            let y = k.as_ref().expect("kernel").apply(
+                &[x, cos, sin],
+                &crate::fastk::Launch {
+                    outputs: &[(&shape, x.dtype())],
+                    grid: [d, m, t],
+                    threadgroup: [32, 1, 1],
+                    ints: &[("M", m), ("D", d), ("R", r)],
+                    dtypes: &[("T", x.dtype())],
+                    bools: &[("INV", inverse)],
+                },
+            )?;
+            Ok(y[0].clone())
+        })
     }
 
     /// `apply` as one launch (`kernels/rope.metal`): a thread a value.
@@ -538,7 +666,7 @@ impl WindowAttention {
 
         // one key/value vector per token, shared by all heads, stored rounded (FP8 values, one scale per 32)
         let kv_new = rms_norm(&self.wkv.project(&xq)?, &self.kv_norm, self.norm_eps)?.reshape(&[t, 1, d])?;
-        let kv_new = quantize_activation(&self.rope.apply(&kv_new, cos, sin, false)?.reshape(&[t, d])?)?;
+        let kv_new = self.rope.apply_quant_fp8(&kv_new, cos, sin, false)?.reshape(&[t, d])?;
         let kv_all = match old {
             Some(old) => concatenate_axis(&[old.clone(), kv_new.clone()], 0)?,
             None => kv_new.clone(),
@@ -572,7 +700,7 @@ impl WindowAttention {
         let o = numerator.divide(denominator.expand_dims(-1)?)?.as_dtype(x.dtype())?; // [t, h, d]
 
         // output: rotate back, round, grouped low-rank projection
-        let grouped = quantize_activation(&self.rope.apply(&o, cos, sin, true)?)?
+        let grouped = self.rope.apply_quant_fp8(&o, cos, sin, true)?
             .as_dtype(Dtype::Float32)?
             .reshape(&[t, self.o_groups, 1, h * d / self.o_groups])?;
         let low = grouped.matmul(&self.wo_a_t)?.as_dtype(x.dtype())?.reshape(&[t, -1])?;
@@ -634,7 +762,7 @@ impl WindowAttention {
         let qr = rms_norm(&self.wq_a.project(x)?, &self.q_norm, self.norm_eps)?;
         let q = self.rope.apply(&self.wq_b.project(&qr)?.reshape(&[t, h, d])?, cos, sin, false)?;
         let kv_new = rms_norm(&self.wkv.project(x)?, &self.kv_norm, self.norm_eps)?.reshape(&[t, 1, d])?;
-        let kv_new = quantize_activation(&self.rope.apply(&kv_new, cos, sin, false)?.reshape(&[t, d])?)?;
+        let kv_new = self.rope.apply_quant_fp8(&kv_new, cos, sin, false)?.reshape(&[t, d])?;
         let kv_all = match old {
             Some(old) => concatenate_axis(&[old.clone(), kv_new.clone()], 0)?,
             None => kv_new.clone(),
@@ -933,7 +1061,7 @@ impl WindowAttention {
                 let qr = rms_norm(&self.wq_a.project(&xq)?, &self.q_norm, self.norm_eps)?;
                 let q = self.wq_b.project(&quantize_activation(&qr)?)?.reshape(&[t, h, d])?;
                 let kv_new = rms_norm(&self.wkv.project(&xq)?, &self.kv_norm, self.norm_eps)?.reshape(&[t, 1, d])?;
-                (self.rope.apply(&q, cos, sin, false)?, quantize_activation(&self.rope.apply(&kv_new, cos, sin, false)?.reshape(&[t, d])?)?)
+                (self.rope.apply(&q, cos, sin, false)?, self.rope.apply_quant_fp8(&kv_new, cos, sin, false)?.reshape(&[t, d])?)
             }
         };
         let kv_all = match old {
@@ -1009,7 +1137,7 @@ impl WindowAttention {
         // output: rotate back, round, grouped low-rank projection (as `core_with`). The products are `core_with`'s; the
         // launch reads the factor as stored (bf16) and sums in float32 in its own order, where the op chain multiplies a
         // transposed float32 view of it (134 MB a token a layer; `DSV41_WO_A_OPS=1` keeps that chain).
-        let rounded = if ablate("unrope") { o.clone() } else { quantize_activation(&self.rope.apply(&o, cos, sin, true)?)? };
+        let rounded = if ablate("unrope") { o.clone() } else { self.rope.apply_quant_fp8(&o, cos, sin, true)? };
         let low = if rounded.dtype() == Dtype::Bfloat16 && std::env::var("DSV41_WO_A_OPS").is_err() {
             let (e, sgs) = (self.wo_a16.shape()[0], 8);
             let xg = rounded.reshape(&[t, self.o_groups, h * d / self.o_groups])?;
@@ -1426,16 +1554,14 @@ impl Indexer {
         let n = latent.shape()[0];
         let k = rms_norm(&latent.matmul(self.wk_t.as_ref().expect("key-source indexer"))?, self.k_norm.as_ref().expect("key norm"), norm_eps)?;
         let (cos, sin) = rope.table(firsts.iter().copied());
-        let k = rope.apply(&k.reshape(&[n, 1, self.dim])?, &cos, &sin, false)?.reshape(&[n, self.dim])?;
-        crate::quant::quantize_activation_fp4(&k, 32, false)
+        rope.apply_quant_fp4(&k.reshape(&[n, 1, self.dim])?, &cos, &sin, false, 32, false)?.reshape(&[n, self.dim])
     }
 
     pub fn keys(&self, latent: &Array, first: i32, ratio: i32, rope: &Rope, norm_eps: f32) -> Result<Array, Exception> {
         let n = latent.shape()[0];
         let k = rms_norm(&latent.matmul(self.wk_t.as_ref().expect("key-source indexer"))?, self.k_norm.as_ref().expect("key norm"), norm_eps)?;
         let (cos, sin) = rope.table((0..n).map(|i| first + i * ratio));
-        let k = rope.apply(&k.reshape(&[n, 1, self.dim])?, &cos, &sin, false)?.reshape(&[n, self.dim])?;
-        crate::quant::quantize_activation_fp4(&k, 32, false)
+        rope.apply_quant_fp4(&k.reshape(&[n, 1, self.dim])?, &cos, &sin, false, 32, false)?.reshape(&[n, self.dim])
     }
 
     /// Scores of every compressed row for every query, [queries, rows] float32 (values on the bf16 grid),
@@ -1445,7 +1571,7 @@ impl Indexer {
         let t = x.shape()[0];
         let (cos, sin) = rope.table(start..start + t);
         let q = self.wq_b.project(&quantize_activation(qr)?)?.reshape(&[t, self.heads, self.dim])?;
-        let q = crate::quant::quantize_activation_fp4(&rope.apply(&q, &cos, &sin, false)?, 32, false)?.as_dtype(Dtype::Float32)?;
+        let q = rope.apply_quant_fp4(&q, &cos, &sin, false, 32, false)?.as_dtype(Dtype::Float32)?;
         self.scores_from(&x.matmul(&self.weights_proj_t)?, &q, keys, start, ratio)
     }
 
@@ -1813,7 +1939,7 @@ impl WindowAttention {
         let (cos, sin) = self.rope.table(positions.iter().copied());
         let kv_p = if crate::model::main_proj_nax() { self.wkv.project_dec(x)? } else { self.wkv.project(x)? };
         let kv = rms_norm(&kv_p, &self.kv_norm, self.norm_eps)?.reshape(&[n, 1, d])?;
-        quantize_activation(&self.rope.apply(&kv, &cos, &sin, false)?.reshape(&[n, d])?)
+        self.rope.apply_quant_fp8(&kv, &cos, &sin, false)?.reshape(&[n, d])
     }
 
     /// A DSpark stage's attention over a draft block of b rows at `pos..pos + b` (`p`: the stage's fused input
@@ -2069,8 +2195,7 @@ impl SparseAttention {
                     Some(latent) => {
                         let m = latent.shape()[0];
                         let (cos, sin) = self.base.rope.table((0..m).map(|i| kept * r + i * r));
-                        let rotated = self.base.rope.apply(&latent.reshape(&[m, 1, d])?, &cos, &sin, false)?.reshape(&[m, d])?;
-                        let packed = crate::quant::quantize_activation_fp4(&rotated, 16, true)?;
+                        let packed = self.base.rope.apply_quant_fp4(&latent.reshape(&[m, 1, d])?, &cos, &sin, false, 16, true)?.reshape(&[m, d])?;
                         st.kv.put_active(kept, &packed)?;
                     }
                     None => {
@@ -2295,8 +2420,7 @@ impl SparseAttention {
                     None => None,
                 };
                 let (cos, sin) = self.base.rope.table(firsts.iter().copied());
-                let rotated = self.base.rope.apply(&latent.reshape(&[m, 1, d])?, &cos, &sin, false)?.reshape(&[m, d])?;
-                let packed = crate::quant::quantize_activation_fp4(&rotated, 16, true)?;
+                let packed = self.base.rope.apply_quant_fp4(&latent.reshape(&[m, 1, d])?, &cos, &sin, false, 16, true)?.reshape(&[m, d])?;
                 let skip_kv16 = no_kv16() && packed.dtype() == Dtype::Bfloat16;
                 let packed16 = if skip_kv16 { None } else { Some(packed.as_dtype(Dtype::Bfloat16)?) };
                 // each session's new rows, in position order, appended in one concatenation
@@ -2418,8 +2542,7 @@ impl SparseAttention {
                     None => None,
                 };
                 let (cos, sin) = self.base.rope.table(firsts.iter().copied());
-                let rotated = self.base.rope.apply(&latent.reshape(&[m, 1, d])?, &cos, &sin, false)?.reshape(&[m, d])?;
-                let packed = crate::quant::quantize_activation_fp4(&rotated, 16, true)?;
+                let packed = self.base.rope.apply_quant_fp4(&latent.reshape(&[m, 1, d])?, &cos, &sin, false, 16, true)?.reshape(&[m, d])?;
                 let skip_kv16 = no_kv16() && packed.dtype() == Dtype::Bfloat16;
                 let packed16 = if skip_kv16 { None } else { Some(packed.as_dtype(Dtype::Bfloat16)?) };
                 let row = |all: &Array, j: i32| if m == 1 { all.clone() } else { all.index((j..j + 1, ..)) };
@@ -2643,8 +2766,7 @@ impl SparseAttention {
         if let Some(latent) = latent {
             let n = latent.shape()[0];
             let (cos, sin) = self.base.rope.table((0..n).map(|i| kept * r + i * r));
-            let rotated = self.base.rope.apply(&latent.reshape(&[n, 1, d])?, &cos, &sin, false)?.reshape(&[n, d])?;
-            let packed = crate::quant::quantize_activation_fp4(&rotated, 16, true)?;
+            let packed = self.base.rope.apply_quant_fp4(&latent.reshape(&[n, 1, d])?, &cos, &sin, false, 16, true)?.reshape(&[n, d])?;
             state.kv.put_active(kept, &packed)?;
         }
         Ok(())
@@ -2678,8 +2800,7 @@ impl SparseAttention {
                 Some(latent) => {
                     let n = latent.shape()[0];
                     let (cos, sin) = self.base.rope.table((0..n).map(|i| kept * r + i * r));
-                    let rotated = self.base.rope.apply(&latent.reshape(&[n, 1, d])?, &cos, &sin, false)?.reshape(&[n, d])?;
-                    let packed = crate::quant::quantize_activation_fp4(&rotated, 16, true)?;
+                    let packed = self.base.rope.apply_quant_fp4(&latent.reshape(&[n, 1, d])?, &cos, &sin, false, 16, true)?.reshape(&[n, d])?;
                     state.kv.put_active(kept, &packed)?;
                 }
                 None => {
@@ -2724,7 +2845,7 @@ impl SparseAttention {
                 let qr = rms_norm(&self.base.wq_a.project(x)?, &self.base.q_norm, self.base.norm_eps)?;
                 let (cos, sin) = self.base.rope.table(start..start + t);
                 let qi = indexer.wq_b.project(&qr)?.reshape(&[t, indexer.heads, indexer.dim])?;
-                let qi = crate::quant::quantize_activation_fp4(&self.base.rope.apply(&qi, &cos, &sin, false)?, 32, false)?.as_dtype(Dtype::Float32)?;
+                let qi = self.base.rope.apply_quant_fp4(&qi, &cos, &sin, false, 32, false)?.as_dtype(Dtype::Float32)?;
                 let iw = x.matmul(&indexer.weights_proj_t)?;
                 // chunks of rows, so the scores of a long prompt stay [1024, rows] at a time
                 let chunk = 1024;
@@ -2971,5 +3092,172 @@ impl SparseAttention {
         let n = kv_all.shape()[0];
         state.window.kv = Some(kv_all.index(((n - w).max(0).., ..)));
         Ok(y)
+    }
+}
+
+#[cfg(test)]
+mod rope_quant_tests {
+    use super::*;
+    use crate::quant::{
+        quantize_activation_fp4_launch, quantize_activation_fp4_ops, quantize_activation_launch,
+        quantize_activation_ops,
+    };
+
+    fn make_bf16(shape: &[i32], seed: u64) -> Array {
+        let total: usize = shape.iter().map(|&x| x as usize).product();
+        let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let mut vals = Vec::with_capacity(total);
+        for i in 0..total {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            // Mix wide dynamic ranges (near-zero, normal, large, negatives, exact powers of two)
+            let u = ((s & 0xFFFF) as f32) / 32768.0 - 1.0;
+            let scale = match i % 11 {
+                0 => 0.0,
+                1 => 1e-4,
+                2 => 0.25,
+                3 => 6.0,
+                4 => 45.0,
+                _ => 3.5,
+            };
+            vals.push(u * scale);
+        }
+        Array::from_slice(&vals, shape).as_dtype(Dtype::Bfloat16).unwrap()
+    }
+
+    fn bf16_bit_diffs(a: &Array, b: &Array) -> usize {
+        let aa = a.view_dtype(Dtype::Uint16).unwrap().contiguous().unwrap();
+        let bb = b.view_dtype(Dtype::Uint16).unwrap().contiguous().unwrap();
+        mlx_rs::transforms::eval([&aa, &bb]).unwrap();
+        aa.as_slice::<u16>()
+            .iter()
+            .zip(bb.as_slice::<u16>())
+            .filter(|(x, y)| x != y)
+            .count()
+    }
+
+    #[test]
+    fn rope_quant_fused_zero_bit_diff_and_abba() {
+        let rope = Rope::new(64, 1_000_000.0);
+
+        // 1. Exhaustive 0-bit-diff parity check across decode, prefill, inverse, NVFP4 (gs=16, e4m3),
+        //    MXFP4 (gs=32, pow2), and FP8 (gs=32, pow2) against stock ops AND 2-launch Metal.
+        let fp4_cases = [
+            ([1, 1, 512], 16, true, false),
+            ([6, 1, 512], 16, true, false),
+            ([64, 1, 512], 16, true, false),
+            ([257, 1, 512], 16, true, false),
+            ([1, 1, 128], 32, false, false),
+            ([6, 32, 128], 32, false, false),
+            ([128, 32, 128], 32, false, false),
+            ([17, 3, 128], 32, false, true),
+        ];
+        for (idx, &(shape, gs, e4m3, inv)) in fp4_cases.iter().enumerate() {
+            let x = make_bf16(&shape, 100 + idx as u64);
+            let (cos, sin) = rope.table(1000..1000 + shape[0]);
+            let ref_ops = quantize_activation_fp4_ops(&rope.apply_ops(&x, &cos, &sin, inv).unwrap(), gs, e4m3).unwrap();
+            let ref_2k = quantize_activation_fp4_launch(&rope.apply_launch(&x, &cos, &sin, inv).unwrap(), gs, e4m3).unwrap();
+            let fused = rope.apply_quant_fp4_launch(&x, &cos, &sin, inv, gs, e4m3).unwrap();
+            let d_ops = bf16_bit_diffs(&fused, &ref_ops);
+            let d_2k = bf16_bit_diffs(&fused, &ref_2k);
+            assert_eq!(d_ops, 0, "FP4 fused vs ops mismatch for shape={shape:?} gs={gs} e4m3={e4m3} inv={inv}");
+            assert_eq!(d_2k, 0, "FP4 fused vs 2-launch mismatch for shape={shape:?} gs={gs} e4m3={e4m3} inv={inv}");
+        }
+
+        let fp8_cases = [
+            ([1, 1, 512], false),
+            ([6, 1, 512], false),
+            ([64, 1, 512], false),
+            ([1, 16, 512], true),
+            ([6, 16, 512], true),
+            ([257, 1, 512], false),
+            ([17, 32, 512], true),
+        ];
+        for (idx, &(shape, inv)) in fp8_cases.iter().enumerate() {
+            let x = make_bf16(&shape, 200 + idx as u64);
+            let (cos, sin) = rope.table(2000..2000 + shape[0]);
+            let ref_ops = quantize_activation_ops(&rope.apply_ops(&x, &cos, &sin, inv).unwrap()).unwrap();
+            let ref_2k = quantize_activation_launch(&rope.apply_launch(&x, &cos, &sin, inv).unwrap()).unwrap();
+            let fused = rope.apply_quant_fp8_launch(&x, &cos, &sin, inv).unwrap();
+            let d_2k = bf16_bit_diffs(&fused, &ref_2k);
+            let d_ops_val = fused.ne(&ref_ops).unwrap().as_dtype(Dtype::Int32).unwrap().sum(None).unwrap();
+            d_ops_val.eval().unwrap();
+            assert_eq!(d_2k, 0, "FP8 fused vs 2-launch raw-bit mismatch for shape={shape:?} inv={inv}");
+            assert_eq!(d_ops_val.item::<i32>(), 0, "FP8 fused vs ops value mismatch for shape={shape:?} inv={inv}");
+        }
+
+        // 2. Paired ABBA latency benchmark on M5 Ultra (40-layer-equivalent batches)
+        let bench_abba = |label: &str, iters: usize, run_unfused: &dyn Fn() -> Array, run_fused: &dyn Fn() -> Array| {
+            // Warmup
+            for _ in 0..5 {
+                run_unfused().eval().unwrap();
+                run_fused().eval().unwrap();
+            }
+            let measure = |f: &dyn Fn() -> Array| -> f64 {
+                let t0 = std::time::Instant::now();
+                let mut acc = Vec::with_capacity(iters);
+                for _ in 0..iters {
+                    acc.push(f());
+                }
+                mlx_rs::transforms::eval(acc.iter()).unwrap();
+                t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+            };
+            let a1 = measure(run_unfused);
+            let b1 = measure(run_fused);
+            let b2 = measure(run_fused);
+            let a2 = measure(run_unfused);
+            let u_us = 0.5 * (a1 + a2);
+            let f_us = 0.5 * (b1 + b2);
+            eprintln!("[ABBA rope_quant] {label}: unfused={u_us:.1}us fused={f_us:.1}us speedup={:.2}x (A={a1:.1}/{a2:.1} B={b1:.1}/{b2:.1})", u_us / f_us);
+        };
+
+        // Decode: compressed KV [6, 1, 512] FP4 gs=16 e4m3 (vs 2-launch Metal)
+        let x_dec_kv = make_bf16(&[6, 1, 512], 301);
+        let (c_dec, s_dec) = rope.table(5000..5006);
+        mlx_rs::transforms::eval([&x_dec_kv, &c_dec, &s_dec]).unwrap();
+        bench_abba(
+            "decode_kv_fp4 [6,1,512] vs 2-launch",
+            40,
+            &|| quantize_activation_fp4_launch(&rope.apply_launch(&x_dec_kv, &c_dec, &s_dec, false).unwrap(), 16, true).unwrap(),
+            &|| rope.apply_quant_fp4_launch(&x_dec_kv, &c_dec, &s_dec, false, 16, true).unwrap(),
+        );
+
+        // Prefill: indexer query qi [1024, 32, 128] FP4 gs=32 pow2 (vs prior stock ops & vs 2-launch)
+        let x_pref_qi = make_bf16(&[1024, 32, 128], 302);
+        let (c_pref, s_pref) = rope.table(0..1024);
+        mlx_rs::transforms::eval([&x_pref_qi, &c_pref, &s_pref]).unwrap();
+        bench_abba(
+            "prefill_qi_fp4 [1024,32,128] vs prior-ops",
+            10,
+            &|| quantize_activation_fp4_ops(&rope.apply_ops(&x_pref_qi, &c_pref, &s_pref, false).unwrap(), 32, false).unwrap(),
+            &|| rope.apply_quant_fp4_launch(&x_pref_qi, &c_pref, &s_pref, false, 32, false).unwrap(),
+        );
+        bench_abba(
+            "prefill_qi_fp4 [1024,32,128] vs 2-launch",
+            10,
+            &|| quantize_activation_fp4_launch(&rope.apply_launch(&x_pref_qi, &c_pref, &s_pref, false).unwrap(), 32, false).unwrap(),
+            &|| rope.apply_quant_fp4_launch(&x_pref_qi, &c_pref, &s_pref, false, 32, false).unwrap(),
+        );
+
+        // Prefill: q [1024, 32, 512] single-launch rope vs prior apply_ops
+        let x_pref_q = make_bf16(&[1024, 32, 512], 303);
+        mlx_rs::transforms::eval([&x_pref_q]).unwrap();
+        bench_abba(
+            "prefill_q_rope [1024,32,512] launch vs ops",
+            10,
+            &|| rope.apply_ops(&x_pref_q, &c_pref, &s_pref, false).unwrap(),
+            &|| rope.apply_launch(&x_pref_q, &c_pref, &s_pref, false).unwrap(),
+        );
+
+        // Prefill: SWA kv_new [1024, 1, 512] FP8 vs 2-launch
+        let x_pref_kv = make_bf16(&[1024, 1, 512], 304);
+        mlx_rs::transforms::eval([&x_pref_kv]).unwrap();
+        bench_abba(
+            "prefill_kv_fp8 [1024,1,512] vs 2-launch",
+            20,
+            &|| quantize_activation_launch(&rope.apply_launch(&x_pref_kv, &c_pref, &s_pref, false).unwrap()).unwrap(),
+            &|| rope.apply_quant_fp8_launch(&x_pref_kv, &c_pref, &s_pref, false).unwrap(),
+        );
     }
 }
