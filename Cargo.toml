@@ -28,6 +28,7 @@ members = [
     "mlx-rs-core",
     "jaccl-a2a",
     "ominix-ops",
+    "oasp-semantic",
     # Backend-agnostic core crates
     "qwen3-tts-core",
     # FFI bindings (only built when targeting GGML/Ascend)
