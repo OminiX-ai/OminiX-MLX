@@ -184,7 +184,6 @@ impl AudioVAEDecoder {
             } else {
                 w.transpose_axes(&[0, 2, 1])?.as_dtype(conv_dtype)?.contiguous()?
             };
-            w_mlx.eval()?;
             Ok(w_mlx)
         };
 
@@ -227,7 +226,6 @@ impl AudioVAEDecoder {
             let down_pad_left = dk / 2 - down_even;
             let down_pad_right = dk / 2;
 
-            mlx_rs::transforms::eval([&alpha, &inv_beta, &up_filter, &down_filter])?;
             Ok(Activation1dLayer {
                 alpha,
                 inv_beta,
@@ -308,6 +306,35 @@ impl AudioVAEDecoder {
             padding: 3,
             dilation: 1,
         };
+
+        // Single batched GPU materialization across all 135 folded weight-norm convs + 127 activation
+        // filters instead of ~262 serial per-tensor `eval()` roundtrips.
+        let mut to_eval: Vec<&Array> = Vec::with_capacity(768);
+        to_eval.push(&dec_in_proj.weight);
+        if let Some(ref b) = dec_in_proj.bias { to_eval.push(b); }
+        to_eval.push(&conv_pre.weight);
+        if let Some(ref b) = conv_pre.bias { to_eval.push(b); }
+        for u in &ups {
+            to_eval.push(&u.weight);
+            to_eval.push(&u.bias);
+        }
+        for rb in &resblocks {
+            for c in &rb.convs1 {
+                to_eval.push(&c.weight);
+                if let Some(ref b) = c.bias { to_eval.push(b); }
+            }
+            for c in &rb.convs2 {
+                to_eval.push(&c.weight);
+                if let Some(ref b) = c.bias { to_eval.push(b); }
+            }
+            for a in &rb.acts {
+                to_eval.extend([&a.alpha, &a.inv_beta, &a.up_filter, &a.down_filter]);
+            }
+        }
+        to_eval.extend([&act_post.alpha, &act_post.inv_beta, &act_post.up_filter, &act_post.down_filter]);
+        to_eval.push(&conv_post.weight);
+        if let Some(ref b) = conv_post.bias { to_eval.push(b); }
+        mlx_rs::transforms::eval(to_eval)?;
 
         Ok(Self {
             sample_rate,

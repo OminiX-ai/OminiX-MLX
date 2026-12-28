@@ -34,10 +34,46 @@ use mlx_rs::{
     ops::{concatenate_axis, indexing::IndexOp, pad},
     Array, Dtype,
 };
+use rayon::prelude::*;
 use serde_json::Value;
 
 use crate::hc::rms_norm;
 use crate::kv_disk::sha256_bytes;
+
+/// Fused Metal GPU path for the 32-layer DeepSeek-V4.1 Vision Transformer + 3x3 downsample:
+/// 0 off (stock MLX ops), 1 on (default), 2 not decided yet (`DSV41_VISION_FUSED=0` disables;
+/// server `/x/set vision_fused` switch).
+pub static VISION_FUSED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn vision_fused() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match VISION_FUSED.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_VISION_FUSED").map(|v| v != "0").unwrap_or(true);
+            VISION_FUSED.store(on as u8, Relaxed);
+            on
+        }
+    }
+}
+
+/// Force serial CPU image resize/patchify (`DSV41_VISION_CPU_SERIAL=1`, matching Ascend's switch):
+/// 0 parallel rayon (default), 1 serial, 2 not decided yet.
+pub static VISION_CPU_SERIAL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn vision_cpu_serial() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match VISION_CPU_SERIAL.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let serial = std::env::var("DSV41_VISION_CPU_SERIAL").map(|v| v == "1").unwrap_or(false);
+            VISION_CPU_SERIAL.store(serial as u8, Relaxed);
+            serial
+        }
+    }
+}
 
 /// Special image placeholder token ID in DeepSeek-V4.1's tokenizer (`<｜deepseek_image｜>`).
 pub const IMAGE_TOKEN_ID: i32 = 129264;
@@ -603,9 +639,8 @@ pub fn resize_bicubic(src: &RgbImage, dst_w: usize, dst_h: usize) -> RgbImage {
         }
         x_taps.push((dx, ws));
     }
-    for y in 0..src.height {
+    let horiz_row = |y: usize, dst_slice: &mut [f32]| {
         let src_row = y * src.width * 3;
-        let dst_row = y * dst_w * 3;
         for (dx, ws) in &x_taps {
             let (mut r, mut g, mut b) = (0.0f64, 0.0f64, 0.0f64);
             for &(sx, w) in ws {
@@ -614,11 +649,21 @@ pub fn resize_bicubic(src: &RgbImage, dst_w: usize, dst_h: usize) -> RgbImage {
                 g += (src.pixels[p + 1] as f64) * w;
                 b += (src.pixels[p + 2] as f64) * w;
             }
-            let o = dst_row + dx * 3;
-            tmp[o] = r as f32;
-            tmp[o + 1] = g as f32;
-            tmp[o + 2] = b as f32;
+            let o = dx * 3;
+            dst_slice[o] = r as f32;
+            dst_slice[o + 1] = g as f32;
+            dst_slice[o + 2] = b as f32;
         }
+    };
+    let use_par = !vision_cpu_serial() && (src.width * src.height).max(dst_w * dst_h) >= 500_000;
+    if !use_par {
+        for (y, row_buf) in tmp.chunks_exact_mut(dst_w * 3).enumerate() {
+            horiz_row(y, row_buf);
+        }
+    } else {
+        tmp.par_chunks_exact_mut(dst_w * 3)
+            .enumerate()
+            .for_each(|(y, row_buf)| horiz_row(y, row_buf));
     }
 
     // Vertical pass: tmp (dst_w, src_h) -> out (dst_w, dst_h) in u8
@@ -626,6 +671,7 @@ pub fn resize_bicubic(src: &RgbImage, dst_w: usize, dst_h: usize) -> RgbImage {
     let y_scale = (src.height as f64) / (dst_h as f64);
     let y_support = 2.0 * y_scale.max(1.0);
     let y_inv_filter = 1.0 / y_scale.max(1.0);
+    let mut y_taps: Vec<Vec<(usize, f64)>> = Vec::with_capacity(dst_h);
     for dy in 0..dst_h {
         let center = (dy as f64 + 0.5) * y_scale;
         let top = ((center - y_support).floor() as isize).max(0) as usize;
@@ -647,20 +693,33 @@ pub fn resize_bicubic(src: &RgbImage, dst_w: usize, dst_h: usize) -> RgbImage {
             let sy = ((center.floor() as isize).clamp(0, src.height as isize - 1)) as usize;
             ws.push((sy, 1.0));
         }
-        let dst_row = dy * dst_w * 3;
+        y_taps.push(ws);
+    }
+    let vert_row = |dy: usize, dst_slice: &mut [u8]| {
+        let ws = &y_taps[dy];
         for dx in 0..dst_w {
             let (mut r, mut g, mut b) = (0.0f64, 0.0f64, 0.0f64);
-            for &(sy, w) in &ws {
+            for &(sy, w) in ws {
                 let p = (sy * dst_w + dx) * 3;
                 r += (tmp[p] as f64) * w;
                 g += (tmp[p + 1] as f64) * w;
                 b += (tmp[p + 2] as f64) * w;
             }
-            let o = dst_row + dx * 3;
-            pixels[o] = r.round().clamp(0.0, 255.0) as u8;
-            pixels[o + 1] = g.round().clamp(0.0, 255.0) as u8;
-            pixels[o + 2] = b.round().clamp(0.0, 255.0) as u8;
+            let o = dx * 3;
+            dst_slice[o] = r.round().clamp(0.0, 255.0) as u8;
+            dst_slice[o + 1] = g.round().clamp(0.0, 255.0) as u8;
+            dst_slice[o + 2] = b.round().clamp(0.0, 255.0) as u8;
         }
+    };
+    if !use_par {
+        for (dy, row_buf) in pixels.chunks_exact_mut(dst_w * 3).enumerate() {
+            vert_row(dy, row_buf);
+        }
+    } else {
+        pixels
+            .par_chunks_exact_mut(dst_w * 3)
+            .enumerate()
+            .for_each(|(dy, row_buf)| vert_row(dy, row_buf));
     }
     RgbImage { width: dst_w, height: dst_h, pixels }
 }
@@ -721,9 +780,9 @@ pub fn preprocess_rgb(
     let mut patches = vec![0.0f32; n_patches * patch_dim];
     // (px / 255.0 - 0.5) / 0.5 == px * (2.0 / 255.0) - 1.0
     const SCALE: f32 = 2.0 / 255.0;
-    for gy in 0..plan.n_vit_h {
+    let patch_row = |gy: usize, row_out: &mut [f32]| {
         for gx in 0..plan.n_vit_w {
-            let patch_base = (gy * plan.n_vit_w + gx) * patch_dim;
+            let patch_base = gx * patch_dim;
             for py in 0..p {
                 let sy = gy * p + py;
                 let row_off = sy * canvas.width;
@@ -733,12 +792,23 @@ pub fn preprocess_rgb(
                     let spatial = py * p + px;
                     // Verified against real checkpoint `vision.patch_embed.proj.weight` autocorrelation:
                     // CHW [3, 14, 14] layout (`c * 196 + py * 14 + px`).
-                    patches[patch_base + spatial] = (canvas.pixels[rgb_off] as f32) * SCALE - 1.0;
-                    patches[patch_base + pp + spatial] = (canvas.pixels[rgb_off + 1] as f32) * SCALE - 1.0;
-                    patches[patch_base + 2 * pp + spatial] = (canvas.pixels[rgb_off + 2] as f32) * SCALE - 1.0;
+                    row_out[patch_base + spatial] = (canvas.pixels[rgb_off] as f32) * SCALE - 1.0;
+                    row_out[patch_base + pp + spatial] = (canvas.pixels[rgb_off + 1] as f32) * SCALE - 1.0;
+                    row_out[patch_base + 2 * pp + spatial] = (canvas.pixels[rgb_off + 2] as f32) * SCALE - 1.0;
                 }
             }
         }
+    };
+    let row_elems = plan.n_vit_w * patch_dim;
+    if vision_cpu_serial() || n_patches < 2500 {
+        for (gy, row_out) in patches.chunks_exact_mut(row_elems).enumerate() {
+            patch_row(gy, row_out);
+        }
+    } else {
+        patches
+            .par_chunks_exact_mut(row_elems)
+            .enumerate()
+            .for_each(|(gy, row_out)| patch_row(gy, row_out));
     }
     Ok(PreprocessedImage { patches, plan, sha256 })
 }
@@ -1026,6 +1096,179 @@ struct VisionBlock {
     ffn_w2_t: Array,
 }
 
+struct VisionMetalKernels {
+    qkv_rope_bnsd: crate::fastk::MetalKernel,
+    res_rmsnorm: crate::fastk::MetalKernel,
+    swiglu_split: crate::fastk::MetalKernel,
+    downsample_3x3: crate::fastk::MetalKernel,
+}
+
+impl VisionMetalKernels {
+    fn new() -> Result<Self, Exception> {
+        Ok(Self {
+            qkv_rope_bnsd: crate::fastk::MetalKernel::new(
+                "dsv41_vision_qkv_rope_bnsd",
+                &["qkv", "bias", "cos", "sin"],
+                &["q_out", "k_out", "v_out"],
+                include_str!("kernels/vision_qkv_rope_bnsd.metal"),
+                "",
+            )?,
+            res_rmsnorm: crate::fastk::MetalKernel::new(
+                "dsv41_vision_res_rmsnorm",
+                &["proj", "bias", "res", "norm_w"],
+                &["x_out", "normed_out"],
+                include_str!("kernels/vision_res_rmsnorm.metal"),
+                "",
+            )?,
+            swiglu_split: crate::fastk::MetalKernel::new(
+                "dsv41_vision_swiglu_split",
+                &["gate_up"],
+                &["out"],
+                include_str!("kernels/vision_swiglu_split.metal"),
+                "",
+            )?,
+            downsample_3x3: crate::fastk::MetalKernel::new(
+                "dsv41_vision_downsample_3x3",
+                &["x", "meta"],
+                &["out"],
+                include_str!("kernels/vision_downsample_3x3.metal"),
+                "",
+            )?,
+        })
+    }
+
+    fn qkv_rope_bnsd(
+        &self,
+        qkv: &Array,
+        bias: &Array,
+        cos: &Array,
+        sin: &Array,
+        n_heads: i32,
+        head_dim: i32,
+    ) -> Result<(Array, Array, Array), Exception> {
+        let n = qkv.shape()[0];
+        let half = head_dim / 2;
+        let mut outs = self.qkv_rope_bnsd.apply(
+            &[qkv, bias, cos, sin],
+            &crate::fastk::Launch {
+                outputs: &[
+                    (&[1, n_heads, n, head_dim], Dtype::Bfloat16),
+                    (&[1, n_heads, n, head_dim], Dtype::Bfloat16),
+                    (&[1, n_heads, n, head_dim], Dtype::Bfloat16),
+                ],
+                grid: [half, 3 * n_heads, n],
+                threadgroup: [half, 1, 1],
+                ints: &[("NUM_HEADS", n_heads), ("HEAD_DIM", head_dim)],
+                dtypes: &[],
+                bools: &[],
+            },
+        )?;
+        let v = outs.pop().unwrap();
+        let k = outs.pop().unwrap();
+        let q = outs.pop().unwrap();
+        Ok((q, k, v))
+    }
+
+    fn res_rmsnorm(
+        &self,
+        proj: &Array,
+        bias: Option<&Array>,
+        res: &Array,
+        norm_w: &Array,
+        eps: f32,
+    ) -> Result<(Array, Array), Exception> {
+        let sh = proj.shape();
+        let (n, d) = (sh[0], sh[1]);
+        let (do_bias, bias_arr) = match bias {
+            Some(b) => (true, b),
+            None => (false, norm_w),
+        };
+        let mut outs = self.res_rmsnorm.apply(
+            &[proj, bias_arr, res, norm_w],
+            &crate::fastk::Launch {
+                outputs: &[(&[n, d], Dtype::Bfloat16), (&[n, d], Dtype::Bfloat16)],
+                grid: [n * 256, 1, 1],
+                threadgroup: [256, 1, 1],
+                ints: &[("D", d), ("EPS_BITS", eps.to_bits() as i32)],
+                dtypes: &[],
+                bools: &[("DO_BIAS", do_bias)],
+            },
+        )?;
+        let normed = outs.pop().unwrap();
+        let x_out = outs.pop().unwrap();
+        Ok((x_out, normed))
+    }
+
+    fn swiglu_split(&self, gate_up: &Array, inter: i32) -> Result<Array, Exception> {
+        let n = gate_up.shape()[0];
+        let n_vec = (inter + 3) / 4;
+        let tg = 256i32;
+        let gx = ((n_vec + tg - 1) / tg) * tg;
+        Ok(self
+            .swiglu_split
+            .apply(
+                &[gate_up],
+                &crate::fastk::Launch {
+                    outputs: &[(&[n, inter], Dtype::Bfloat16)],
+                    grid: [gx, n, 1],
+                    threadgroup: [tg, 1, 1],
+                    ints: &[("INTER", inter)],
+                    dtypes: &[],
+                    bools: &[],
+                },
+            )?
+            .pop()
+            .unwrap())
+    }
+
+    fn downsample_3x3(
+        &self,
+        x: &Array,
+        n_h: i32,
+        n_w: i32,
+        n_llm_h: i32,
+        n_llm_w: i32,
+        r: i32,
+    ) -> Result<Array, Exception> {
+        let c = x.shape()[1];
+        let cells = n_llm_h * n_llm_w;
+        let meta = Array::from_slice(&[n_h, n_w, n_llm_h, n_llm_w, r], &[5]);
+        let tg = 256i32;
+        let gx = ((c + tg - 1) / tg) * tg;
+        Ok(self
+            .downsample_3x3
+            .apply(
+                &[x, &meta],
+                &crate::fastk::Launch {
+                    outputs: &[(&[cells, c * r * r], Dtype::Bfloat16)],
+                    grid: [gx, cells, 1],
+                    threadgroup: [tg, 1, 1],
+                    ints: &[("C", c)],
+                    dtypes: &[],
+                    bools: &[],
+                },
+            )?
+            .pop()
+            .unwrap())
+    }
+}
+
+thread_local! {
+    static VISION_KERNELS: std::cell::RefCell<Option<VisionMetalKernels>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_vision_kernels<R>(
+    f: impl FnOnce(&VisionMetalKernels) -> Result<R, Exception>,
+) -> Result<R, Exception> {
+    VISION_KERNELS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(VisionMetalKernels::new()?);
+        }
+        f(guard.as_ref().expect("vision metal kernels"))
+    })
+}
+
 /// Complete DeepSeek-V4.1 multimodal vision tower (32-layer ViT + 3x3 downsample + GELU Aligner + sentinels).
 pub struct VisionEncoder {
     pub config: VisionConfig,
@@ -1190,6 +1433,94 @@ impl VisionEncoder {
     ///
     /// Returns an evaluated BF16 MLX `Array` of shape `[img.plan.num_tokens, llm_hidden_size]`.
     pub fn encode(&self, img: &PreprocessedImage) -> Result<Array, Exception> {
+        let head_dim = self.config.head_dim();
+        if vision_fused()
+            && !self.blocks.is_empty()
+            && head_dim % 2 == 0
+            && head_dim / 2 <= 1024
+            && img.plan.n_vit_h > 0
+            && img.plan.n_vit_w > 0
+        {
+            self.encode_fused(img)
+        } else {
+            self.encode_reference(img)
+        }
+    }
+
+    /// Fused Metal path for the 32-layer ViT + 3x3 downsample (replaces ~1,440 stock MLX launches with ~320).
+    pub fn encode_fused(&self, img: &PreprocessedImage) -> Result<Array, Exception> {
+        let cfg = &self.config;
+        let n_h = img.plan.n_vit_h;
+        let n_w = img.plan.n_vit_w;
+        let n = (n_h * n_w) as i32;
+        let h = cfg.hidden_size as i32;
+        let n_heads = cfg.num_attention_heads as i32;
+        let head_dim = cfg.head_dim() as i32;
+        let inter = cfg.intermediate_size as i32;
+        let patch_in = cfg.patch_in_dim() as i32;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        if img.patches.len() != (n as usize) * (patch_in as usize) {
+            return Err(err(format!(
+                "vision::encode: patch buffer len {} != {} * {}",
+                img.patches.len(),
+                n,
+                patch_in
+            )));
+        }
+
+        // 1. Patch embedding: [N, 588] -> [N, 1024] BF16
+        let patches = Array::from_slice(&img.patches, &[n, patch_in]).as_dtype(Dtype::Bfloat16)?;
+        let mut x = patches.matmul(&self.patch_proj_t)?.add(&self.patch_proj_bias)?;
+
+        // 2. 2D axial RoPE tables: [N, 1, 32] f32
+        let (cos, sin) = vision_rope_cos_sin(n_h, n_w, cfg.rope_dim(), cfg.rope_theta);
+
+        // 3. 32 ViT blocks + fused final `vision.norm`
+        let n_blocks = self.blocks.len();
+        let down = with_vision_kernels(|vk| {
+            let mut h1 = rms_norm(&x, &self.blocks[0].norm1, cfg.norm_eps)?;
+            for (bi, blk) in self.blocks.iter().enumerate() {
+                let qkv = h1.matmul(&blk.wqkv_t)?;
+                let (q, k, v) = vk.qkv_rope_bnsd(&qkv, &blk.wqkv_bias, &cos, &sin, n_heads, head_dim)?;
+                let attn_out = mlx_rs::fast::scaled_dot_product_attention(q, k, v, scale, None)?;
+                let attn_flat = attn_out
+                    .squeeze_axes(&[0])?
+                    .transpose_axes(&[1, 0, 2])?
+                    .reshape(&[n, h])?;
+                let attn_proj = attn_flat.matmul(&blk.wo_t)?;
+                let (x_mid, h2) =
+                    vk.res_rmsnorm(&attn_proj, Some(&blk.wo_bias), &x, &blk.norm2, cfg.norm_eps)?;
+
+                let gu = h2.matmul(&blk.ffn_w1_t)?;
+                let act = vk.swiglu_split(&gu, inter)?;
+                let ffn_out = act.matmul(&blk.ffn_w2_t)?;
+
+                let next_norm = if bi + 1 < n_blocks {
+                    &self.blocks[bi + 1].norm1
+                } else {
+                    &self.norm
+                };
+                let (x_next, h_next) = vk.res_rmsnorm(&ffn_out, None, &x_mid, next_norm, cfg.norm_eps)?;
+                x = x_next;
+                h1 = h_next;
+            }
+            // `h1` now holds final `rms_norm(x, self.norm)`! Run single-launch 3x3 downsample.
+            vk.downsample_3x3(
+                &h1,
+                n_h as i32,
+                n_w as i32,
+                img.plan.n_llm_h as i32,
+                img.plan.n_llm_w as i32,
+                cfg.downsample_ratio as i32,
+            )
+        })?;
+
+        self.finish_aligner_and_sentinels(&down, img.plan.n_llm_h as i32, img.plan.n_llm_w as i32)
+    }
+
+    /// Reference stock-op ViT + 3x3 downsample path (`DSV41_VISION_FUSED=0`).
+    pub fn encode_reference(&self, img: &PreprocessedImage) -> Result<Array, Exception> {
         let cfg = &self.config;
         let n_h = img.plan.n_vit_h;
         let n_w = img.plan.n_vit_w;
@@ -1255,11 +1586,7 @@ impl VisionEncoder {
         // 4. Final vision norm: [N, 1024]
         x = rms_norm(&x, &self.norm, cfg.norm_eps)?;
 
-        // 5. 3x3 spatial downsample (channel-major `F.unfold` layout verified against checkpoint weights):
-        //    [n_h, n_w, C] -> right-pad to [n_llm_h * r, n_llm_w * r, C]
-        //    -> reshape [n_llm_h, r, n_llm_w, r, C]
-        //    -> transpose [0, 2, 4, 1, 3] => [n_llm_h, n_llm_w, C, r, r]
-        //    -> reshape [n_llm_h * n_llm_w, C * r * r]
+        // 5. 3x3 spatial downsample (channel-major `F.unfold` layout verified against checkpoint weights)
         let r = cfg.downsample_ratio;
         let pad_h = (r - (n_h % r)) % r;
         let pad_w = (r - (n_w % r)) % r;
@@ -1276,14 +1603,20 @@ impl VisionEncoder {
             .transpose_axes(&[0, 2, 4, 1, 3])?
             .reshape(&[n_llm_h * n_llm_w, cfg.aligner_in_dim() as i32])?;
 
-        // 6. Aligner MLP: w1 -> exact GELU -> w2 => [n_llm_h * n_llm_w, 5120]
-        let llm_h = cfg.llm_hidden_size as i32;
+        self.finish_aligner_and_sentinels(&down, n_llm_h, n_llm_w)
+    }
+
+    fn finish_aligner_and_sentinels(
+        &self,
+        down: &Array,
+        n_llm_h: i32,
+        n_llm_w: i32,
+    ) -> Result<Array, Exception> {
+        let llm_h = self.config.llm_hidden_size as i32;
         let aligned = down.matmul(&self.aligner_w1_t)?.add(&self.aligner_w1_bias)?;
         let aligned = mlx_rs::nn::gelu(&aligned)?;
         let aligned = aligned.matmul(&self.aligner_w2_t)?.add(&self.aligner_w2_bias)?;
 
-        // 7. Insert `image_start`, row-end `image_newline`, and `image_end` sentinels:
-        //    [n_llm_h, n_llm_w, 5120] ++ [n_llm_h, 1, 5120] -> [n_llm_h * (n_llm_w + 1), 5120]
         let rows_3d = aligned.reshape(&[n_llm_h, n_llm_w, llm_h])?;
         let nl = mlx_rs::ops::broadcast_to(
             self.image_newline.reshape(&[1, 1, llm_h])?,
@@ -1385,7 +1718,7 @@ pub fn encode_test_png(img: &RgbImage) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    const DEFAULT_MODEL_DIR: &str = "/Users/Shared/models/DeepSeek-V4.1-Flash-1017-oQ4e-ngram-mtp";
+    const DEFAULT_MODEL_DIR: &str = "/Users/Shared/models/DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp";
 
     #[test]
     fn base64_round_trip_and_data_url() {
@@ -1612,5 +1945,183 @@ mod tests {
         let diff = arr.subtract(&arr2).unwrap().abs().unwrap().max(None).unwrap();
         diff.eval().unwrap();
         assert!(diff.item::<f32>() > 1e-2, "distinct images must produce distinct embeddings");
+    }
+
+    #[test]
+    fn vision_fused_kernels_parity_and_real_checkpoint_abba() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        // 1. CPU parallel vs serial preprocessing: 0-bit-diff parity + timing on 1920x1080 & 3840x2160
+        let cfg = VisionConfig::default();
+        let make_pattern = |w: usize, h: usize| -> RgbImage {
+            let mut pixels = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let o = (y * w + x) * 3;
+                    pixels[o] = ((x * 251 + y * 13) & 0xFF) as u8;
+                    pixels[o + 1] = ((y * 197 + x * 7) & 0xFF) as u8;
+                    pixels[o + 2] = (((x ^ y) * 37) & 0xFF) as u8;
+                }
+            }
+            RgbImage { width: w, height: h, pixels }
+        };
+        for &(w, h) in &[(64usize, 64usize), (672, 544), (1024, 1024), (1920, 1080)] {
+            let img = make_pattern(w, h);
+            let sha = [0u8; 32];
+            VISION_CPU_SERIAL.store(1, Relaxed);
+            let t0 = std::time::Instant::now();
+            let p_ser = preprocess_rgb(&img, sha, &cfg).unwrap();
+            let ser_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            VISION_CPU_SERIAL.store(0, Relaxed);
+            let t1 = std::time::Instant::now();
+            let p_par = preprocess_rgb(&img, sha, &cfg).unwrap();
+            let par_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+            assert_eq!(p_ser.plan, p_par.plan);
+            assert_eq!(p_ser.patches.len(), p_par.patches.len());
+            let diffs = p_ser
+                .patches
+                .iter()
+                .zip(p_par.patches.iter())
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(diffs, 0, "CPU parallel preprocess must be 0-bit-diff at {w}x{h}");
+            eprintln!(
+                "[ABBA vision_cpu] {w}x{h} -> {}x{} ({} patches): serial={ser_ms:.2}ms parallel={par_ms:.2}ms speedup={:.2}x (0-bit-diff)",
+                p_par.plan.best_width,
+                p_par.plan.best_height,
+                p_par.plan.n_vit_h * p_par.plan.n_vit_w,
+                ser_ms / par_ms.max(0.01),
+            );
+        }
+
+        // 2. Unit-level 0-bit-diff check of `vision_qkv_rope_bnsd` and `vision_downsample_3x3` (including odd grid!)
+        with_vision_kernels(|vk| {
+            let (n_h, n_w, h_dim, n_heads, head_dim) = (7usize, 5usize, 1024i32, 16i32, 64i32);
+            let n = (n_h * n_w) as i32;
+            let qkv_vals: Vec<f32> = (0..(n * 3 * h_dim) as usize).map(|i| ((i % 29) as f32 - 14.0) * 0.1).collect();
+            let bias_vals: Vec<f32> = (0..(3 * h_dim) as usize).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+            let qkv = Array::from_slice(&qkv_vals, &[n, 3 * h_dim]).as_dtype(Dtype::Bfloat16)?;
+            let bias = Array::from_slice(&bias_vals, &[3 * h_dim]).as_dtype(Dtype::Bfloat16)?;
+            let (cos, sin) = vision_rope_cos_sin(n_h, n_w, 32, 10_000.0);
+
+            let (fq, fk, fv) = vk.qkv_rope_bnsd(&qkv, &bias, &cos, &sin, n_heads, head_dim)?;
+            let qkv_b = qkv.add(&bias)?;
+            let rq = apply_rotary(&qkv_b.index((.., ..h_dim)).reshape(&[n, n_heads, head_dim])?, &cos, &sin)?
+                .transpose_axes(&[1, 0, 2])?
+                .expand_dims(0)?;
+            let rk = apply_rotary(&qkv_b.index((.., h_dim..2 * h_dim)).reshape(&[n, n_heads, head_dim])?, &cos, &sin)?
+                .transpose_axes(&[1, 0, 2])?
+                .expand_dims(0)?;
+            let rv = qkv_b.index((.., 2 * h_dim..3 * h_dim)).reshape(&[n, n_heads, head_dim])?
+                .transpose_axes(&[1, 0, 2])?
+                .expand_dims(0)?;
+            for (name, a, b) in [("Q", &fq, &rq), ("K", &fk, &rk), ("V", &fv, &rv)] {
+                let d = a.ne(b)?.as_dtype(Dtype::Int32)?.sum(None)?;
+                d.eval()?;
+                assert_eq!(d.item::<i32>(), 0, "vision_qkv_rope_bnsd {name} value mismatch");
+            }
+
+            // Check res_rmsnorm & swiglu_split individually on exact values
+            let proj_v: Vec<f32> = (0..(n * h_dim) as usize).map(|i| ((i % 23) as f32 - 11.0) * 0.2).collect();
+            let res_v: Vec<f32> = (0..(n * h_dim) as usize).map(|i| ((i % 19) as f32 - 9.0) * 0.3).collect();
+            let b_v: Vec<f32> = (0..h_dim as usize).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+            let nw_v: Vec<f32> = (0..h_dim as usize).map(|i| 0.5 + (i % 11) as f32 * 0.1).collect();
+            let proj_a = Array::from_slice(&proj_v, &[n, h_dim]).as_dtype(Dtype::Bfloat16)?;
+            let res_a = Array::from_slice(&res_v, &[n, h_dim]).as_dtype(Dtype::Bfloat16)?;
+            let b_a = Array::from_slice(&b_v, &[h_dim]).as_dtype(Dtype::Bfloat16)?;
+            let nw_a = Array::from_slice(&nw_v, &[h_dim]).as_dtype(Dtype::Bfloat16)?;
+            let (fx, fnrm) = vk.res_rmsnorm(&proj_a, Some(&b_a), &res_a, &nw_a, 1e-6)?;
+            let rx = res_a.add(&proj_a.add(&b_a)?)?;
+            let rnrm = rms_norm(&rx, &nw_a, 1e-6)?;
+            let dx = fx.ne(&rx)?.as_dtype(Dtype::Int32)?.sum(None)?;
+            let dn_cnt = fnrm.ne(&rnrm)?.as_dtype(Dtype::Int32)?.sum(None)?;
+            let dn_max = fnrm.as_dtype(Dtype::Float32)?.subtract(&rnrm.as_dtype(Dtype::Float32)?)?.abs()?.max(None)?;
+            let gu_v: Vec<f32> = (0..(n * 2 * 2816) as usize).map(|i| ((i % 37) as f32 - 18.0) * 0.2).collect();
+            let gu_a = Array::from_slice(&gu_v, &[n, 2 * 2816]).as_dtype(Dtype::Bfloat16)?;
+            let fsw = vk.swiglu_split(&gu_a, 2816)?;
+            let rsw = mlx_rs::nn::silu(&gu_a.index((.., ..2816)))?.multiply(&gu_a.index((.., 2816..)))?;
+            let dsw_cnt = fsw.ne(&rsw)?.as_dtype(Dtype::Int32)?.sum(None)?;
+            let dsw_max = fsw.as_dtype(Dtype::Float32)?.subtract(&rsw.as_dtype(Dtype::Float32)?)?.abs()?.max(None)?;
+            mlx_rs::transforms::eval([&dx, &dn_cnt, &dn_max, &dsw_cnt, &dsw_max])?;
+            assert_eq!(dx.item::<i32>(), 0, "res_rmsnorm x_out mismatch");
+            assert_eq!(dn_cnt.item::<i32>(), 0, "res_rmsnorm normed_out mismatch");
+            assert_eq!(dsw_cnt.item::<i32>(), 0, "swiglu_split mismatch");
+
+            // Downsample 3x3 on uneven 7x5 -> 3x2 cells
+            let x_vals: Vec<f32> = (0..(n * h_dim) as usize).map(|i| ((i % 41) as f32 - 20.0) * 0.25).collect();
+            let x_bf = Array::from_slice(&x_vals, &[n, h_dim]).as_dtype(Dtype::Bfloat16)?;
+            let fd = vk.downsample_3x3(&x_bf, n_h as i32, n_w as i32, 3, 2, 3)?;
+            let pad_h = (3 - (n_h % 3)) % 3;
+            let pad_w = (3 - (n_w % 3)) % 3;
+            let rd = pad(&x_bf.reshape(&[n_h as i32, n_w as i32, h_dim])?, &[(0, pad_h as i32), (0, pad_w as i32), (0, 0)][..], None, None)?
+                .reshape(&[3, 3, 2, 3, h_dim])?
+                .transpose_axes(&[0, 2, 4, 1, 3])?
+                .reshape(&[6, h_dim * 9])?;
+            let dd = fd.ne(&rd)?.as_dtype(Dtype::Int32)?.sum(None)?;
+            dd.eval()?;
+            assert_eq!(dd.item::<i32>(), 0, "vision_downsample_3x3 mismatch on uneven 7x5 grid");
+            Ok(())
+        }).unwrap();
+
+        // 3. Full 32-layer real-checkpoint VisionEncoder parity + paired ABBA on M5 Ultra
+        let model_dir = std::env::var("DSV41_TEST_MODEL_DIR")
+            .unwrap_or_else(|_| DEFAULT_MODEL_DIR.to_string());
+        if !VisionEncoder::has_vision_weights(&model_dir) {
+            eprintln!("skipping real vision ABBA: {model_dir} not found");
+            return;
+        }
+        let enc = VisionEncoder::load(&model_dir).expect("load 266 vision tensors");
+
+        for &(w, h) in &[(64usize, 64usize), (672, 544), (1024, 1024), (1920, 1080)] {
+            let prep = preprocess_rgb(&make_pattern(w, h), [0u8; 32], &enc.config).unwrap();
+            // Warmup both paths + numerical parity check
+            let ref_out = enc.encode_reference(&prep).unwrap();
+            let fus_out = enc.encode_fused(&prep).unwrap();
+            let ref_f = ref_out.as_dtype(Dtype::Float32).unwrap();
+            let fus_f = fus_out.as_dtype(Dtype::Float32).unwrap();
+            let max_d = ref_f.subtract(&fus_f).unwrap().abs().unwrap().max(None).unwrap();
+            let mean_d = ref_f.subtract(&fus_f).unwrap().abs().unwrap().mean(None).unwrap();
+            let ref_rms = ref_f.square().unwrap().mean(None).unwrap().sqrt().unwrap();
+            let dot = ref_f.multiply(&fus_f).unwrap().sum(None).unwrap();
+            let n1 = ref_f.square().unwrap().sum(None).unwrap().sqrt().unwrap();
+            let n2 = fus_f.square().unwrap().sum(None).unwrap().sqrt().unwrap();
+            let cos_sim = dot.divide(&n1.multiply(&n2).unwrap()).unwrap();
+            mlx_rs::transforms::eval([&max_d, &mean_d, &ref_rms, &cos_sim]).unwrap();
+            assert!(
+                cos_sim.item::<f32>() > 0.999,
+                "vision cosine similarity too low at {w}x{h}: {}",
+                cos_sim.item::<f32>()
+            );
+
+            // Paired ABBA timing
+            let time_ref = || -> f64 {
+                let t = std::time::Instant::now();
+                let _ = enc.encode_reference(&prep).unwrap();
+                t.elapsed().as_secs_f64() * 1e3
+            };
+            let time_fus = || -> f64 {
+                let t = std::time::Instant::now();
+                let _ = enc.encode_fused(&prep).unwrap();
+                t.elapsed().as_secs_f64() * 1e3
+            };
+            let a1 = time_ref();
+            let b1 = time_fus();
+            let b2 = time_fus();
+            let a2 = time_ref();
+            let r_ms = 0.5 * (a1 + a2);
+            let f_ms = 0.5 * (b1 + b2);
+            eprintln!(
+                "[ABBA vision_gpu] {w}x{h} ({} patches -> {} tok): ref={r_ms:.1}ms fused={f_ms:.1}ms speedup={:.2}x (A={a1:.1}/{a2:.1} B={b1:.1}/{b2:.1}) | cos={:.6} mean_diff={:.2e} max_diff={:.2e} rms={:.3}",
+                prep.plan.n_vit_h * prep.plan.n_vit_w,
+                prep.plan.num_tokens,
+                r_ms / f_ms,
+                cos_sim.item::<f32>(),
+                mean_d.item::<f32>(),
+                max_d.item::<f32>(),
+                ref_rms.item::<f32>(),
+            );
+        }
     }
 }
