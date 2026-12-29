@@ -324,11 +324,20 @@ fn main() -> Result<(), Exception> {
     )?;
     let mut cached_ts = default_ts;
 
-    // 3. Resident DWD Head (8L TP=4 W8A8 NAX) + TinyVAE (22 MB) + BF16 AudioVAE (on rank 1 when world>1 so it overlaps with rank 0 SR+write!)
+    // 3. Resident DWD Head (8L TP=4 W8A8 NAX) + TinyVAE (22 MB) + BF16 AudioVAE
+    //    (split stereo across rank 1 [L] + rank 2 [R] when world>=3 for ~2x faster audio decode
+    //     overlapped with rank 0 DWD gather/unpatch + RGB disk write!)
     let dwd_head = pi.build_dwd_head(&dist, Dtype::Bfloat16)?;
     let tiny_vae = TinyH3VideoDecoder::load(&tiny_vae_path, Dtype::Float16)?;
-    let audio_rank = if dist.world() > 1 { 1 } else { 0 };
-    let avae = if rank == audio_rank {
+    let stereo_split_audio = dist.world() >= 3;
+    let loads_audio = if stereo_split_audio {
+        rank == 1 || rank == 2
+    } else if dist.world() > 1 {
+        rank == 1
+    } else {
+        rank == 0
+    };
+    let avae = if loads_audio {
         Some(AudioVAEDecoder::load_with_dtype(format!("{model_dir}/audio_vae"), Dtype::Bfloat16)?)
     } else {
         None
@@ -706,9 +715,38 @@ fn main() -> Result<(), Exception> {
         let dit_s = t_dit0.elapsed().as_secs_f64();
 
         // Phase 3: Video Decode (DWD 8L or TinyVAE 22MB)
+        // Determine on rank 0 whether we can take the direct 4-Mac sharded Uint8 DWD path
+        // (zero full-video FP32 allocation, skips all_gather(BF16) -> 4x sharded proj_out + fused u8)
+        // and broadcast 1 i32 flag so all 4 ranks stay in exact lockstep.
+        let ane_model_path = PathBuf::from(&ane_model_dir)
+            .join(format!("sr2x_span_{width}x{height}.mlmodelc"));
+        let use_ane_sr_r0 = rank == 0
+            && req.sr_mode.eq_ignore_ascii_case("ane")
+            && req.mux_mp4
+            && req.upscale_w == Some(width * 2)
+            && req.upscale_h == Some(height * 2)
+            && ane_model_path.exists()
+            && PathBuf::from(&ane_mux_bin).exists();
+        let use_dwd_u8 = if use_dwd {
+            let flag_r0 = if rank == 0 {
+                let want_u8 = req.preview_only
+                    || use_ane_sr_r0
+                    || req.upscale_w.is_none()
+                    || req.upscale_h.is_none();
+                Some(Array::from_slice(&[if want_u8 { 1i32 } else { 0i32 }], &[1]))
+            } else {
+                None
+            };
+            let flag = dist.broadcast_from_rank0(flag_r0.as_ref(), &[1], Dtype::Int32)?;
+            flag.eval()?;
+            flag.as_slice::<i32>()[0] != 0
+        } else {
+            false
+        };
+
         let t_vdec0 = Instant::now();
-        let rgb_f32 = if use_dwd {
-            dwd_head.decode_from_dit_hidden(
+        let (rgb_f32_opt, rgb_u8_opt) = if use_dwd_u8 {
+            let u8_arr = dwd_head.decode_from_dit_hidden_u8(
                 final_vid_hidden.as_ref().unwrap(),
                 &cached_mod.dwd_scale.as_ref().unwrap().index(final_vt_idx),
                 &cached_mod.dwd_shift.as_ref().unwrap().index(final_vt_idx),
@@ -717,7 +755,20 @@ fn main() -> Result<(), Exception> {
                 lw / 2,
                 frames,
                 &dist,
-            )?
+            )?;
+            (None, Some(u8_arr))
+        } else if use_dwd {
+            let f32_arr = dwd_head.decode_from_dit_hidden(
+                final_vid_hidden.as_ref().unwrap(),
+                &cached_mod.dwd_scale.as_ref().unwrap().index(final_vt_idx),
+                &cached_mod.dwd_shift.as_ref().unwrap().index(final_vt_idx),
+                lf,
+                lh / 2,
+                lw / 2,
+                frames,
+                &dist,
+            )?;
+            (Some(f32_arr), None)
         } else {
             let targ_fallback = if n_cond_v > 0 {
                 video_rows.index(n_cond_v..)
@@ -726,7 +777,7 @@ fn main() -> Result<(), Exception> {
             };
             let v_src = preview_x0_video.as_ref().unwrap_or(&targ_fallback);
             let vlat = unpatchify_video_tokens(v_src, lf, lh, lw, 24, [1, 2, 2])?;
-            tiny_vae.decode_distributed(&vlat, frames, &dist)?
+            (Some(tiny_vae.decode_distributed(&vlat, frames, &dist)?), None)
         };
         let vdec_s = t_vdec0.elapsed().as_secs_f64();
 
@@ -742,13 +793,22 @@ fn main() -> Result<(), Exception> {
                 };
                 let mut paths = Vec::with_capacity(n_pf);
                 for (k, &fi) in indices.iter().enumerate() {
-                    let frame_u8 = rgb_f32
-                        .index(fi as i32)
-                        .multiply(Array::from_f32(255.0))?
-                        .round(None)?
-                        .as_dtype(Dtype::Uint8)?
-                        .contiguous()?;
-                    frame_u8.eval()?;
+                    let frame_u8 = if let Some(ref u8_all) = rgb_u8_opt {
+                        let f = u8_all.index(fi as i32).contiguous()?;
+                        f.eval()?;
+                        f
+                    } else {
+                        let f = rgb_f32_opt
+                            .as_ref()
+                            .unwrap()
+                            .index(fi as i32)
+                            .multiply(Array::from_f32(255.0))?
+                            .round(None)?
+                            .as_dtype(Dtype::Uint8)?
+                            .contiguous()?;
+                        f.eval()?;
+                        f
+                    };
                     let p = PathBuf::from(&req.out_dir).join(format!("preview_{k}_f{fi:03}.ppm"));
                     write_ppm_rgb(&p, frame_u8.as_slice::<u8>(), width, height)?;
                     paths.push(p.to_string_lossy().to_string());
@@ -791,8 +851,16 @@ fn main() -> Result<(), Exception> {
             continue;
         }
 
-        // Phase 4: Overlap rank-1 BF16 AudioVAE decode WITH rank-0 Metal 2x SR + uint8 + RGB disk write!
-        if dist.world() > 1 && rank == 1 {
+        // Phase 4: Overlap parallel BF16 AudioVAE decode (rank 1 = L, rank 2 = R when world>=3)
+        //          WITH rank-0 DWD unpatch + SR + RGB disk write!
+        if stereo_split_audio && (rank == 1 || rank == 2) {
+            let ch = (rank - 1) as i32;
+            let audio_latents = unpack_audio_tokens(&audio_rows, la)?.index(ch..(ch + 1));
+            let av = avae.as_ref().unwrap();
+            let wav_ch = av.decode(&av.denormalize(&audio_latents)?)?.contiguous()?;
+            let sent = dist.send(&wav_ch, 0)?;
+            sent.eval()?;
+        } else if !stereo_split_audio && dist.world() > 1 && rank == 1 {
             let audio_latents = unpack_audio_tokens(&audio_rows, la)?;
             let av = avae.as_ref().unwrap();
             let wav = av.decode(&av.denormalize(&audio_latents)?)?.contiguous()?;
@@ -801,49 +869,53 @@ fn main() -> Result<(), Exception> {
         }
 
         if rank == 0 {
-            let mut rgb = rgb_f32;
             let mut out_w = width;
             let mut out_h = height;
             let mut rgb_w = width;
             let mut rgb_h = height;
             let mut sr_s = 0.0;
+            let use_ane_sr = use_ane_sr_r0;
 
-            let ane_model_path = PathBuf::from(&ane_model_dir)
-                .join(format!("sr2x_span_{width}x{height}.mlmodelc"));
-            let use_ane_sr = req.sr_mode.eq_ignore_ascii_case("ane")
-                && req.mux_mp4
-                && req.upscale_w == Some(width * 2)
-                && req.upscale_h == Some(height * 2)
-                && ane_model_path.exists()
-                && PathBuf::from(&ane_mux_bin).exists();
-
-            let sr_backend = if use_ane_sr {
-                // Skip Metal GPU 2x SR completely! Write 4x-smaller LR video.rgb and run
-                // Dual-ANE CoreML SPAN-2x Neural SR + VideoToolbox H.264/AAC on H11ANE+H11ANE1
-                // with 0% Metal GPU contention (100% overlapped in mux_async mode!).
-                out_w = width * 2;
-                out_h = height * 2;
-                "ane_span2x".to_string()
-            } else if let (Some(uw), Some(uh)) = (req.upscale_w, req.upscale_h) {
-                let tsr = Instant::now();
-                rgb = upscale_rgb_metal(&rgb, uh as i32, uw as i32)?;
-                rgb.eval()?;
-                sr_s = tsr.elapsed().as_secs_f64();
-                out_w = uw;
-                out_h = uh;
-                rgb_w = uw;
-                rgb_h = uh;
-                "metal".to_string()
+            let (sr_backend, rgb_u8) = if let Some(u8_direct) = rgb_u8_opt {
+                let backend = if use_ane_sr {
+                    out_w = width * 2;
+                    out_h = height * 2;
+                    "ane_span2x".to_string()
+                } else {
+                    "none".to_string()
+                };
+                (backend, u8_direct)
             } else {
-                "none".to_string()
-            };
+                let mut rgb = rgb_f32_opt.unwrap();
+                let backend = if use_ane_sr {
+                    // Skip Metal GPU 2x SR completely! Write 4x-smaller LR video.rgb and run
+                    // Dual-ANE CoreML SPAN-2x Neural SR + VideoToolbox H.264/AAC on H11ANE+H11ANE1
+                    // with 0% Metal GPU contention (100% overlapped in mux_async mode!).
+                    out_w = width * 2;
+                    out_h = height * 2;
+                    "ane_span2x".to_string()
+                } else if let (Some(uw), Some(uh)) = (req.upscale_w, req.upscale_h) {
+                    let tsr = Instant::now();
+                    rgb = upscale_rgb_metal(&rgb, uh as i32, uw as i32)?;
+                    rgb.eval()?;
+                    sr_s = tsr.elapsed().as_secs_f64();
+                    out_w = uw;
+                    out_h = uh;
+                    rgb_w = uw;
+                    rgb_h = uh;
+                    "metal".to_string()
+                } else {
+                    "none".to_string()
+                };
 
-            let rgb_u8 = rgb
-                .multiply(Array::from_f32(255.0))?
-                .round(None)?
-                .as_dtype(Dtype::Uint8)?
-                .contiguous()?;
-            rgb_u8.eval()?;
+                let u8_conv = rgb
+                    .multiply(Array::from_f32(255.0))?
+                    .round(None)?
+                    .as_dtype(Dtype::Uint8)?
+                    .contiguous()?;
+                u8_conv.eval()?;
+                (backend, u8_conv)
+            };
 
             // Wait for any previous async mux before starting next write/mux
             if let Some(h) = prev_mux_handle.take() {
@@ -866,7 +938,14 @@ fn main() -> Result<(), Exception> {
             };
 
             let ta = Instant::now();
-            let wav = if dist.world() > 1 {
+            let wav = if stereo_split_audio {
+                let n_samples = (la * 800) as i32;
+                let wl = dist.recv(&[1, 1, n_samples], Dtype::Float32, 1)?;
+                wl.eval()?;
+                let wr = dist.recv(&[1, 1, n_samples], Dtype::Float32, 2)?;
+                wr.eval()?;
+                concatenate_axis(&[&wl, &wr], 0)?
+            } else if dist.world() > 1 {
                 let r = dist.recv(&[2, 1, (la * 800) as i32], Dtype::Float32, 1)?;
                 r.eval()?;
                 r

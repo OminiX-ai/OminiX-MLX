@@ -9,11 +9,13 @@ use std::path::Path;
 use mlx_rs::{
     error::Exception,
     ops::{
-        broadcast_to, clip, conv1d, conv_transpose1d, exp, indexing::IndexOp, pad, sin, square,
+        broadcast_to, clip, conv1d, conv_transpose1d, exp, pad, square,
         PadMode,
     },
     Array, Dtype,
 };
+
+use crate::kernels::fused_slice_snake_beta;
 
 struct Conv1dLayer {
     weight: Array,
@@ -61,18 +63,14 @@ struct Activation1dLayer {
 
 impl Activation1dLayer {
     fn forward(&self, x: &Array) -> Result<Array, Exception> {
-        let dtype = x.dtype();
-        // Upsample 2x (alias-free Kaiser sinc)
+        // Upsample 2x (alias-free Kaiser sinc; factor 2.0 is folded into `up_filter` at load)
         let x_up = pad(x, &[(0, 0), (self.up_pad, self.up_pad), (0, 0)][..], None, PadMode::Edge)?;
-        let y_up = conv_transpose1d(&x_up, &self.up_filter, 2, 0, 1, 0, self.channels)?
-            .multiply(Array::from_f32(2.0).as_dtype(dtype)?)?;
+        let y_up = conv_transpose1d(&x_up, &self.up_filter, 2, 0, 1, 0, self.channels)?;
         let up_len = y_up.shape()[1];
-        let y_up = y_up.index((.., self.up_pad_left..(up_len - self.up_pad_right), ..));
+        let out_len = up_len - self.up_pad_left - self.up_pad_right;
 
-        // SnakeBeta in F32 (preserves exact harmonic precision!) -> cast back to conv dtype
-        let y32 = y_up.as_dtype(Dtype::Float32)?;
-        let s = square(&sin(&y32.multiply(&self.alpha)?)?)?;
-        let y_act = y32.add(&s.multiply(&self.inv_beta)?)?.as_dtype(dtype)?;
+        // Fused slice + FP32 SnakeBeta (`y + sin(alpha * y)^2 * inv_beta`) in 1 Metal pass!
+        let y_act = fused_slice_snake_beta(&y_up, &self.alpha, &self.inv_beta, self.up_pad_left, out_len)?;
 
         // Downsample 2x (alias-free Kaiser sinc)
         let y_dp = pad(
@@ -208,7 +206,8 @@ impl AudioVAEDecoder {
             let uf = raw
                 .get(&format!("{prefix}.upsample.filter"))
                 .ok_or_else(|| Exception::custom(format!("missing {prefix}.upsample.filter")))?
-                .as_dtype(Dtype::Float32)?;
+                .as_dtype(Dtype::Float32)?
+                .multiply(Array::from_f32(2.0))?;
             let uk = uf.shape()[uf.ndim() - 1];
             let up_filter = broadcast_to(&uf.reshape(&[1, uk, 1])?, &[ch, uk, 1])?.as_dtype(conv_dtype)?.contiguous()?;
 
@@ -376,7 +375,7 @@ impl AudioVAEDecoder {
                 });
             }
             h = acc.unwrap().multiply(&inv_k)?;
-            h.eval()?;
+            mlx_rs::transforms::async_eval([&h])?;
         }
         let h = self.conv_post.forward(&self.act_post.forward(&h)?)?.as_dtype(Dtype::Float32)?;
         let out = clip(&h, (-1.0f32, 1.0f32))?.transpose_axes(&[0, 2, 1])?;
