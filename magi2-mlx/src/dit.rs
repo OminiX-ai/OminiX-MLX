@@ -10,7 +10,7 @@ use std::time::Instant;
 use mlx_rs::{
     error::Exception,
     ops::{
-        abs, argpartition_axis, argsort, concatenate_axis, floor_divide,
+        abs, argpartition_axis, argsort, concatenate_axis,
         indexing::{take_along_axis, IndexOp},
         maximum, quantize, quantized_matmul, sigmoid, zeros,
     },
@@ -22,9 +22,10 @@ use crate::{
     dist::Dist,
     kernels::{
         fused_magi2_partial_rope, fused_mhc_post_spread, fused_mhc_pre_mix,
-        fused_mhc_sinkhorn_4x4, fused_swiglu7,
+        fused_mhc_sinkhorn_4x4, fused_moe_combine_t, fused_moe_gather_scale, fused_swiglu7,
+        fused_swiglu7_scaled,
     },
-    nvfp4::{nvfp4_gather_qmm, sdpa_with_sinks, RBA_NVFP4_INV_GAIN},
+    nvfp4::{nvfp4_gather_qmm, resolve_sol_keep_frac, sdpa_with_sinks_sol, RBA_NVFP4_INV_GAIN},
     safetensors_io::SafetensorsFile,
     sequence::{compute_fourier_rope_cpu, AUDIO, NUM_MODALITY, TEXT, VIDEO},
 };
@@ -33,7 +34,7 @@ fn moe_token_chunk() -> i32 {
     std::env::var("MAGI2_MOE_CHUNK")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(65536)
+        .unwrap_or(32768)
 }
 
 fn profile_enabled() -> bool {
@@ -68,10 +69,19 @@ pub struct ForwardContext {
     pub inv_perm: Array,     // [s_local] i32
     pub sizes: [i32; 3],     // [n_vid, n_aud, n_txt]
     pub valid: i32,          // total valid tokens across all ranks
+    pub video_tokens: i32,   // leading video tokens [0..video_tokens) for Sol-Sage2 suffix pinning
+    pub rows_per_frame: i32, // spatial tokens per video latent frame (H_lat * W_lat)
+    pub step_idx: usize,     // current Euler step index (step 0 uses dense Sage2 for clean global layout)
 }
 
 impl ForwardContext {
-    pub fn build(modality_local: &[i32], valid: usize) -> Self {
+    pub fn build(
+        modality_local: &[i32],
+        valid: usize,
+        video_tokens: usize,
+        rows_per_frame: usize,
+        step_idx: usize,
+    ) -> Self {
         let s = modality_local.len();
         let mut idx: Vec<usize> = (0..s).collect();
         idx.sort_by_key(|&i| modality_local[i]); // Rust sort_by_key is guaranteed stable!
@@ -91,6 +101,9 @@ impl ForwardContext {
             inv_perm: Array::from_slice(&inv_i32, &[s as i32]),
             sizes,
             valid: valid as i32,
+            video_tokens: video_tokens as i32,
+            rows_per_frame: rows_per_frame as i32,
+            step_idx,
         }
     }
 }
@@ -338,10 +351,27 @@ impl Magi2Attention {
         let k_v = k_h.index(..valid).transpose_axes(&[1, 0, 2])?.reshape(&[1, hkv_loc, valid, d])?;
         let v_v = v_h.index(..valid).transpose_axes(&[1, 0, 2])?.reshape(&[1, hkv_loc, valid, d])?;
         let scale = (d as f32).powf(-0.5);
+        // Step 0 starts from pure Gaussian noise (zero spatial coherence for centroid routing):
+        // always run exact dense NAX-Sage2 on step 0 to establish global 3D structure cleanly,
+        // then engage Sol-Sage2 block-sparse attention on all subsequent steps!
+        let sol_keep = if ctx.step_idx == 0 {
+            0.0
+        } else {
+            resolve_sol_keep_frac(valid)
+        };
 
-        let attn_v = sdpa_with_sinks(&q_v, &k_v, &v_v, scale, &self.local_sinks)?
-            .index(0)
-            .transpose_axes(&[1, 0, 2])?; // [valid, hq_loc, d] bf16
+        let attn_v = sdpa_with_sinks_sol(
+            &q_v,
+            &k_v,
+            &v_v,
+            scale,
+            &self.local_sinks,
+            ctx.video_tokens,
+            ctx.rows_per_frame,
+            sol_keep,
+        )?
+        .index(0)
+        .transpose_axes(&[1, 0, 2])?; // [valid, hq_loc, d] bf16
 
         let attn_all = if valid < s_all {
             let z = zeros::<f32>(&[s_all - valid, hq_loc, d])?.as_dtype(Dtype::Bfloat16)?;
@@ -539,8 +569,6 @@ impl MultiHeadNvfp4MoE {
             MoEStorage::Streaming(_) => streamed_bank.as_ref().unwrap(),
         };
 
-        let inv_gain_bf = Array::from_f32(RBA_NVFP4_INV_GAIN).as_dtype(Dtype::Bfloat16)?;
-        let top_k_arr = Array::from_int(self.top_k);
         let d_exp = bank.w_gu_u32.shape()[1] / 2; // 2048
         let chunk_sz = moe_token_chunk();
 
@@ -565,17 +593,14 @@ impl MultiHeadNvfp4MoE {
                 .reshape(&[flat_n])?; // [lH*cs*k] u32
             let pr_c = probs
                 .index((.., s0..s1, ..))
-                .reshape(&[rows_c, self.top_k, 1])?; // [lH*cs, k, 1] f32
+                .reshape(&[rows_c, self.top_k])?; // [lH*cs, k] f32
 
             let order = argsort(&id_c)?;
-            let inv_order = argsort(&order)?;
             let sorted_rhs = id_c.take_axis(&order, 0)?.reshape(&[flat_n, 1])?;
-            let sorted_row = floor_divide(&order, &top_k_arr)?;
-            let x_in = x_c
-                .multiply(&inv_gain_bf)?
-                .take_axis(&sorted_row, 0)?
+            // Fused bfloat4 gather + inv_gain -> contiguous x_in so MLX hits 12.3x faster lhs_indices=None NAX GEMM!
+            let x_in = fused_moe_gather_scale(&x_c, &order, self.top_k, RBA_NVFP4_INV_GAIN)?
                 .reshape(&[flat_n, 1, 1, self.d_head])?;
-            if prof { mlx_rs::transforms::eval([&x_in, &sorted_rhs, &inv_order])?; tp_sort += ts.elapsed().as_secs_f64() * 1000.0; }
+            if prof { mlx_rs::transforms::eval([&x_in, &sorted_rhs, &order])?; tp_sort += ts.elapsed().as_secs_f64() * 1000.0; }
 
             let tg = Instant::now();
             let gu = nvfp4_gather_qmm(
@@ -591,8 +616,8 @@ impl MultiHeadNvfp4MoE {
             if prof { gu.eval()?; tp_gu += tg.elapsed().as_secs_f64() * 1000.0; }
 
             let ta = Instant::now();
-            let act = fused_swiglu7(&gu)?
-                .multiply(&inv_gain_bf)?
+            // Register-fused SwiGLU7 * inv_gain (eliminates a full [flat_n, 2048] BF16 read+write pass!)
+            let act = fused_swiglu7_scaled(&gu, RBA_NVFP4_INV_GAIN)?
                 .reshape(&[flat_n, 1, 1, d_exp])?;
             if prof { act.eval()?; tp_act += ta.elapsed().as_secs_f64() * 1000.0; }
 
@@ -610,15 +635,17 @@ impl MultiHeadNvfp4MoE {
             if prof { dn.eval()?; tp_dn += td.elapsed().as_secs_f64() * 1000.0; }
 
             let tu = Instant::now();
-            let out_c = dn
-                .take_axis(&inv_order, 0)?
-                .reshape(&[rows_c, self.top_k, self.d_head])?
-                .as_dtype(Dtype::Float32)?
-                .multiply(&pr_c)?
-                .sum_axis(1, false)?
-                .as_dtype(Dtype::Bfloat16)?
-                .reshape(&[self.local_heads, cs, self.d_head])?
-                .transpose_axes(&[1, 0, 2])?; // [cs, lH, d_head]
+            // Single-pass Metal O(N) invert_perm + vectorized bfloat4 gather-weighted-sum-transpose!
+            // Eliminates the 2nd argsort(&order), unsorted [flat_n, 512] copy, FP32 buffer, & transpose!
+            let out_c = fused_moe_combine_t(
+                &dn,
+                &order,
+                &pr_c,
+                self.local_heads,
+                cs,
+                self.top_k,
+                self.d_head,
+            )?;
             if prof { out_c.eval()?; tp_unp += tu.elapsed().as_secs_f64() * 1000.0; }
             chunks.push(out_c);
             s0 = s1;
@@ -1006,9 +1033,20 @@ impl Magi2Transformer {
         let x_loc = x_all.index((start as i32)..(end as i32));
         let tf_loc = time_features_all.index((start as i32)..(end as i32));
 
+        // Infer leading video token count & spatial frame size from modality_all / coords_all
+        let video_tokens = modality_all.iter().take_while(|&&m| m == VIDEO).count();
+        let c_stride = if self.cfg.use_multimodal_rope { 10 } else { 9 };
+        let rows_per_frame = if video_tokens > 0 && coords_all.len() >= c_stride {
+            let first = if self.cfg.use_multimodal_rope { 1 } else { 0 };
+            let h = coords_all[first + 4].round().max(1.0) as usize;
+            let w = coords_all[first + 5].round().max(1.0) as usize;
+            h * w
+        } else {
+            0
+        };
+
         // FourierRope for this rank's rows (96-dim partial RoPE = hidden / num_heads_q)
         let rope_dim = self.cfg.hidden_size / self.cfg.num_heads_q;
-        let c_stride = if self.cfg.use_multimodal_rope { 10 } else { 9 };
         let rope_vec = compute_fourier_rope_cpu(
             &coords_all[start * c_stride..end * c_stride],
             s_loc as usize,
@@ -1019,7 +1057,7 @@ impl Magi2Transformer {
         let rope = Array::from_slice(&rope_vec, &[s_loc, rope_w]);
 
         // PreAdapter: sort by modality, embed each contiguous modality slice, then overwrite [:, :time_dim]
-        let ctx = ForwardContext::build(mod_loc, valid);
+        let ctx = ForwardContext::build(mod_loc, valid, video_tokens, rows_per_frame, step_idx);
         let x_sorted = x_loc.take_axis(&ctx.perm, 0)?;
         let mut emb_parts: Vec<Array> = Vec::with_capacity(3);
         let mut off = 0i32;

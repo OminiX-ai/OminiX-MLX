@@ -20,26 +20,33 @@ const SWIGLU7_SRC: &str = r#"
     uint row = thread_position_in_grid.y;
     uint rows = params[0];
     uint f    = params[1];
+    float out_scale = as_type<float>(params[2]);
     if (col >= f || row >= rows) return;
 
     ulong base = ulong(row) * ulong(2u * f);
     float g = min(float(x[base + ulong(col)]), 7.0f);
     float u = clamp(float(x[base + ulong(f + col)]), -7.0f, 7.0f);
     float sig = 1.0f / (1.0f + metal::exp(-1.702f * g));
-    out[ulong(row) * ulong(f) + ulong(col)] = T(g * sig * (u + 1.0f));
+    out[ulong(row) * ulong(f) + ulong(col)] = T(g * sig * (u + 1.0f) * out_scale);
 "#;
 
 pub fn fused_swiglu7(x: &Array) -> Result<Array, Exception> {
+    fused_swiglu7_scaled(x, 1.0)
+}
+
+/// Fused clamped SwiGLU7 with register-fused output scalar `out_scale` (eliminates a separate
+/// `[flat_n, 2048]` BF16 multiply pass for `RBA_NVFP4_INV_GAIN` inside NVFP4 MoE!).
+pub fn fused_swiglu7_scaled(x: &Array, out_scale: f32) -> Result<Array, Exception> {
     static K: OnceLock<MetalKernel> = OnceLock::new();
     let k = K.get_or_init(|| {
         MetalKernel::new(
-            "magi2_swiglu7_v1",
+            "magi2_swiglu7_scaled_v2",
             &["x", "params"],
             &["out"],
             SWIGLU7_SRC,
             NO_FMA_HEADER,
         )
-        .expect("create magi2_swiglu7_v1")
+        .expect("create magi2_swiglu7_scaled_v2")
     });
     let x_c = x.contiguous()?;
     let sh = x_c.shape();
@@ -48,7 +55,7 @@ pub fn fused_swiglu7(x: &Array) -> Result<Array, Exception> {
     let f = last / 2;
     let rows: i32 = sh[..ndim - 1].iter().product();
     let dtype = x_c.dtype();
-    let params = Array::from_slice(&[rows as u32, f as u32], &[2]);
+    let params = Array::from_slice(&[rows as u32, f as u32, out_scale.to_bits()], &[3]);
     let mut out_sh = sh.to_vec();
     out_sh[ndim - 1] = f;
     let tg_x = f.min(256).max(1);
@@ -64,6 +71,190 @@ pub fn fused_swiglu7(x: &Array) -> Result<Array, Exception> {
         },
     )?;
     outs.into_iter().next().unwrap().reshape(&out_sh)
+}
+
+// ============================================================================
+// 1b. Zero-copy MoE helpers: O(N) perm invert + fused gather-weighted-sum-transpose
+// ============================================================================
+
+/// Fused MoE gather + `inv_gain` scale: `out[i, d] = bfloat4(float4(x_c[order[i] / top_k, d]) * scale)`.
+/// Eliminates `floor_divide`, intermediate `x_c * inv_gain`, and `take_axis`, while outputting a
+/// contiguous `[flat_n, D]` tensor so MLX `nvfp4_gather_qmm` hits the 12.3x faster `lhs_indices=None` NAX path!
+/// Grid: `[D/4, flat_n, 1]`, TG: `[min(D/4, 128), 1, 1]`.
+const MOE_GATHER_SCALE_SRC: &str = r#"
+    uint d4  = thread_position_in_grid.x;
+    uint row = thread_position_in_grid.y;
+    uint d_vec  = params[0]; // D / 4
+    uint flat_n = params[1];
+    uint top_k  = params[2];
+    float sc    = as_type<float>(params[3]);
+    if (d4 >= d_vec || row >= flat_n) return;
+
+    uint src_row = order[row] / top_k;
+    const device bfloat4* x4 = (const device bfloat4*)x_c;
+    device bfloat4* o4       = (device bfloat4*)out;
+    o4[ulong(row) * ulong(d_vec) + ulong(d4)] = bfloat4(float4(x4[ulong(src_row) * ulong(d_vec) + ulong(d4)]) * sc);
+"#;
+
+/// Fused vectorized `bfloat4` gather + scalar multiply for MoE `W_gate_up` input (`[rows_c, D] -> [flat_n, D]`).
+pub fn fused_moe_gather_scale(
+    x_c: &Array,
+    order: &Array,
+    top_k: i32,
+    scale: f32,
+) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "magi2_moe_gather_scale_v1",
+            &["x_c", "order", "params"],
+            &["out"],
+            MOE_GATHER_SCALE_SRC,
+            "",
+        )
+        .expect("create magi2_moe_gather_scale_v1")
+    });
+    let xc = x_c.contiguous()?;
+    let ord_u32 = if order.dtype() == Dtype::Uint32 {
+        order.contiguous()?
+    } else {
+        order.as_dtype(Dtype::Uint32)?.contiguous()?
+    };
+    let d_head = xc.shape()[1];
+    let d_vec = d_head / 4;
+    let flat_n = ord_u32.shape()[0];
+    let params = Array::from_slice(
+        &[d_vec as u32, flat_n as u32, top_k as u32, scale.to_bits()],
+        &[4],
+    );
+    let outs = k.apply(
+        &[&xc, &ord_u32, &params],
+        &Launch {
+            outputs: &[(&[flat_n, d_head], Dtype::Bfloat16)],
+            grid: [d_vec, flat_n, 1],
+            threadgroup: [d_vec.min(128).max(1), 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
+}
+
+/// O(N) permutation inverter: `inv_order[order[i]] = i`, replacing a full 2nd `argsort(&order)`!
+const INVERT_PERM_U32_SRC: &str = r#"
+    uint i = thread_position_in_grid.x;
+    uint n = params[0];
+    if (i >= n) return;
+    inv_order[order[i]] = i;
+"#;
+
+/// Fused MoE unpermute + FP32 weighted top-k reduction + `[lH, cs, D] -> [cs, lH, D]` transpose!
+/// Vectorized `bfloat4` loads/stores (zero intermediate `[flat_n, D]` gather or FP32 buffers!).
+/// Grid: `[D/4, local_heads, cs]`, TG: `[min(D/4, 128), 1, 1]`.
+const MOE_COMBINE_T_SRC: &str = r#"
+    uint d4 = thread_position_in_grid.x;
+    uint h  = thread_position_in_grid.y;
+    uint s  = thread_position_in_grid.z;
+    uint d_vec = params[0]; // D / 4
+    uint lH    = params[1];
+    uint cs    = params[2];
+    uint top_k = params[3];
+    if (d4 >= d_vec || h >= lH || s >= cs) return;
+
+    ulong row_r = ulong(h) * ulong(cs) + ulong(s);
+    const device bfloat4* dn4 = (const device bfloat4*)dn_sorted;
+    device bfloat4* out4      = (device bfloat4*)out;
+
+    float4 acc = float4(0.0f);
+    ulong pk_base = row_r * ulong(top_k);
+    for (uint k = 0u; k < top_k; ++k) {
+        uint src_row = inv_order[pk_base + ulong(k)];
+        float w      = probs[pk_base + ulong(k)];
+        acc += w * float4(dn4[ulong(src_row) * ulong(d_vec) + ulong(d4)]);
+    }
+    out4[(ulong(s) * ulong(lH) + ulong(h)) * ulong(d_vec) + ulong(d4)] = bfloat4(acc);
+"#;
+
+/// Invert a `[N]` permutation `order` (`u32` or `i32` casted to `u32`) in one O(N) Metal pass.
+pub fn invert_perm_u32(order: &Array) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "magi2_invert_perm_u32_v1",
+            &["order", "params"],
+            &["inv_order"],
+            INVERT_PERM_U32_SRC,
+            "",
+        )
+        .expect("create magi2_invert_perm_u32_v1")
+    });
+    let ord_u32 = if order.dtype() == Dtype::Uint32 {
+        order.contiguous()?
+    } else {
+        order.as_dtype(Dtype::Uint32)?.contiguous()?
+    };
+    let n = ord_u32.shape()[0];
+    let params = Array::from_slice(&[n as u32, 0u32], &[2]);
+    let outs = k.apply(
+        &[&ord_u32, &params],
+        &Launch {
+            outputs: &[(&[n], Dtype::Uint32)],
+            grid: [n, 1, 1],
+            threadgroup: [n.min(256).max(1), 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
+}
+
+/// Fused MoE unpermute + FP32 weighted top-k sum + `[lH, cs, D] -> [cs, lH, D]` transpose in ONE pass!
+/// - `dn_sorted`: `[lH * cs * top_k, D]` BF16 (`D % 4 == 0`)
+/// - `order`: `[lH * cs * top_k]` permutation returned by `argsort(&id_c)`
+/// - `probs`: `[lH * cs, top_k]` FP32 routing probabilities
+/// Returns `[cs, lH, D]` BF16.
+pub fn fused_moe_combine_t(
+    dn_sorted: &Array,
+    order: &Array,
+    probs: &Array,
+    local_heads: i32,
+    cs: i32,
+    top_k: i32,
+    d_head: i32,
+) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "magi2_moe_combine_t_v1",
+            &["dn_sorted", "inv_order", "probs", "params"],
+            &["out"],
+            MOE_COMBINE_T_SRC,
+            "",
+        )
+        .expect("create magi2_moe_combine_t_v1")
+    });
+    let inv_order = invert_perm_u32(order)?;
+    let dn_c = dn_sorted.contiguous()?;
+    let pr_c = probs.as_dtype(Dtype::Float32)?.contiguous()?;
+    let d_vec = d_head / 4;
+    let params = Array::from_slice(
+        &[d_vec as u32, local_heads as u32, cs as u32, top_k as u32],
+        &[4],
+    );
+    let outs = k.apply(
+        &[&dn_c, &inv_order, &pr_c, &params],
+        &Launch {
+            outputs: &[(&[cs, local_heads, d_head], Dtype::Bfloat16)],
+            grid: [d_vec, local_heads, cs],
+            threadgroup: [d_vec.min(128).max(1), 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
 }
 
 // ============================================================================

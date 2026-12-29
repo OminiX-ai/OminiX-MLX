@@ -735,7 +735,7 @@ const SOL_SAGE2_DIRECT_SRC: &str = r#"
         tensor<device int8_t, dextents<int, 2>, tensor_inline> KB((device int8_t*)k_bp, blk_ext);
         op_qk.run(Q_mat, KB, s_i32);
 
-        float k_sc = is_cent ? kcs_ptr[c_bi] : ks_ptr[blk];
+        float k_sc = is_cent ? kc_scale[kcs_base + ulong(c_bi)] : k_scale[ks_base + ulong(blk)];
         int valid_k = s_k_real - blk * BK;
         bool tail = (!is_cent) && (valid_k < BK);
         int cb_off = c_bi * BK;
@@ -2268,6 +2268,543 @@ pub fn sage2_attention_gqa_sinks(
         .unwrap();
 
     Ok(Some(out.reshape(&[b0, h_q, sq, d])?))
+}
+
+// =================================================================================================
+// Unified Direct Block-Sparse NAX GQA SageAttention-2 with Exact Attention Sinks (`Sol-Sage2 GQA`)
+// (Designed for MAGI-2 720p @ 12.5/25fps: S = 30k..262k, 16Q/2KV GQA, video-first + suffix exact)
+// =================================================================================================
+
+/// O(1) threadgroup-bitmask builder for centroid residual bias table `[BH_q, nb_q, nb_c_pad]` in base-2 log.
+/// Supports up to `nb_c_pad <= 2048` (262,144 tokens = 720p 10s @ 25fps!).
+/// Grid: `[128, nb_q, BH_q]`, TG: `[128, 1, 1]`.
+const SOL_BUILD_CBIAS_2K_SRC: &str = r#"
+    uint tid  = thread_position_in_threadgroup.x; // 0..127
+    uint qt   = threadgroup_position_in_grid.y;
+    uint head = threadgroup_position_in_grid.z;
+    uint sk_real  = params[0];
+    uint nb_k     = params[1];
+    uint k_top    = params[2];
+    uint nb_c_pad = params[3];
+    uint nb_q     = params[4];
+
+    threadgroup atomic_uint sel_mask[64];
+    if (tid < 64u) atomic_store_explicit(&sel_mask[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ulong row_hq = ulong(head) * ulong(nb_q) + ulong(qt);
+    const device uint* top_row = top_idx + row_hq * ulong(k_top);
+    for (uint i = tid; i < k_top; i += 128u) {
+        uint blk = top_row[i];
+        if (blk < 2048u) {
+            atomic_fetch_or_explicit(&sel_mask[blk >> 5], 1u << (blk & 31u), memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device half* cb_row = c_bias + row_hq * ulong(nb_c_pad);
+    for (uint b = tid; b < nb_c_pad; b += 128u) {
+        bool selected = (b >= nb_k) || ((atomic_load_explicit(&sel_mask[b >> 5], memory_order_relaxed) & (1u << (b & 31u))) != 0u);
+        if (selected) {
+            cb_row[b] = half(-60000.0f);
+        } else {
+            uint blen = min(128u, sk_real - b * 128u);
+            cb_row[b] = half(log2(float(max(blen, 1u))));
+        }
+    }
+"#;
+
+/// Single-Loop Unified Direct Block-Sparse NAX GQA SageAttention-2 with Exact Attention Sinks.
+/// - MAGI-2 layout: `[0..video_tokens)` = video (block-sparse + centroid residual),
+///   `[video_tokens..S)` = suffix audio/text/refs (100% exact full attention for both queries & keys!).
+/// - Zero-copy GQA KV head indexing (`kv_head = head / gqa_ratio`), Smooth-K sink compensation,
+///   and exact post-loop FP32 sink gate preserving full 7-bit INT8 softmax precision.
+const SOL_SAGE2_DIRECT_GQA_SINKS_SRC: &str = r#"
+    constexpr int BQ = 32;
+    constexpr int BK = 128;
+    constexpr int D  = 128;
+
+    int s_q_real     = int(params[0]);
+    int s_q_pad      = int(params[1]);
+    int s_k_real     = int(params[2]);
+    int s_k_pad      = int(params[3]);
+    int video_tokens = int(params[4]);
+    int bq_tile      = int(params[5]);
+    int nb_q         = int(params[6]);
+    int nb_k         = int(params[7]);
+    int k_top        = int(params[8]);
+    int nb_c_blk     = int(params[9]);
+    uint gqa_ratio   = params[10];
+    int nb_c_pad     = nb_c_blk * BK;
+
+    uint tg_x = threadgroup_position_in_grid.x;
+    uint head = threadgroup_position_in_grid.y;
+    uint kv_head = head / gqa_ratio;
+    int q_row_base = int(tg_x) * BQ;
+    if (q_row_base >= s_q_pad) return;
+
+    const device int8_t* q_ptr  = q_i8  + ulong(head) * (ulong(s_q_pad) * D);
+    const device int8_t* k_ptr  = k_i8  + ulong(kv_head) * (ulong(s_k_pad) * D);
+    const device int8_t* v_ptr  = v_i8  + ulong(kv_head) * (ulong(s_k_pad) * D);
+    const device int8_t* kc_ptr = kc_i8 + ulong(kv_head) * (ulong(nb_c_pad) * D);
+    const device int8_t* vc_ptr = vc_i8 + ulong(kv_head) * (ulong(nb_c_pad) * D);
+    device bfloat* o_ptr        = out   + ulong(head) * (ulong(s_q_real) * D);
+
+    ulong qs_base  = ulong(head) * ulong(s_q_pad);
+    ulong ks_base  = ulong(kv_head) * ulong(nb_k);
+    ulong kcs_base = ulong(kv_head) * ulong(nb_c_blk);
+    ulong vs_base  = ulong(kv_head) * ulong(D);
+
+    threadgroup int8_t q_tg[BQ * D];
+    threadgroup half   s_tg[BQ * BK];
+    threadgroup int8_t p_tg[BQ * BK];
+    threadgroup float  qs_sh[BQ];
+    threadgroup float  snk_sh[BQ];
+    threadgroup float  vs_sh[D];
+    threadgroup float  row_m[BQ];
+    threadgroup float  row_l[BQ];
+    threadgroup float  row_a[BQ];
+
+    uint tid   = thread_position_in_threadgroup.x;
+    uint sg_id = simdgroup_index_in_threadgroup;
+    uint lane  = thread_index_in_simdgroup;
+
+    const device uint4* q_src4 = (const device uint4*)(q_ptr + ulong(q_row_base) * D);
+    threadgroup uint4*  q_dst4 = (threadgroup uint4*)q_tg;
+    for (uint i = tid; i < uint((BQ * D) / 16); i += 128u) q_dst4[i] = q_src4[i];
+    if (tid < uint(BQ)) {
+        qs_sh[tid]  = q_scale[qs_base + ulong(q_row_base + int(tid))];
+        snk_sh[tid] = sink_eff_l2[qs_base + ulong(q_row_base + int(tid))];
+        row_m[tid]  = -1e30f;
+        row_l[tid]  = 0.0f;
+    }
+    if (tid < uint(D)) vs_sh[tid] = v_scale[vs_base + ulong(tid)];
+
+    dextents<int, 2> qtg_ext(D, BQ);
+    dextents<int, 2> p_ext(BK, BQ);
+    dextents<int, 2> blk_ext(D, BK);
+    tensor<threadgroup int8_t, dextents<int, 2>, tensor_inline> Q_mat(q_tg, qtg_ext);
+    tensor<threadgroup int8_t, dextents<int, 2>, tensor_inline> P_mat(p_tg, p_ext);
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> K_dummy((device int8_t*)k_ptr, blk_ext);
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> V_dummy((device int8_t*)v_ptr, blk_ext);
+
+    constexpr auto qk_desc = matmul2d_descriptor(BQ, BK, D, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto pv_desc = matmul2d_descriptor(BQ, D, BK, false, false, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<qk_desc, execution_simdgroups<4>> op_qk;
+    matmul2d<pv_desc, execution_simdgroups<4>> op_pv;
+
+    auto s_i32  = op_qk.template get_destination_cooperative_tensor<decltype(Q_mat), decltype(K_dummy), int32_t>();
+    auto do_i32 = op_pv.template get_destination_cooperative_tensor<decltype(P_mat), decltype(V_dummy), int32_t>();
+    auto o_ct   = op_pv.template get_destination_cooperative_tensor<decltype(P_mat), decltype(V_dummy), float>();
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < o_ct.get_capacity(); ++i) {
+        if (o_ct.is_valid_element(i)) o_ct[i] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr int ROWS_PER_SG = BQ / 4; // 8
+    int r_start = int(sg_id) * ROWS_PER_SG;
+    const threadgroup half4* s4 = (const threadgroup half4*)s_tg;
+    threadgroup char4* p4 = (threadgroup char4*)p_tg;
+
+    // Any tile overlapping suffix (audio/text/refs) gets 100% exact full attention!
+    bool is_exact_tile = (q_row_base + BQ > video_tokens);
+    int qt = is_exact_tile ? 0 : min((q_row_base + (BQ / 2)) / bq_tile, nb_q - 1);
+    int n_exact = is_exact_tile ? nb_k : k_top;
+    int n_total = is_exact_tile ? nb_k : (k_top + nb_c_blk);
+    const device uint* top_row = top_idx + (ulong(head) * ulong(nb_q) + ulong(qt)) * ulong(k_top);
+    const device half* cb_row  = c_bias  + (ulong(head) * ulong(nb_q) + ulong(qt)) * ulong(nb_c_pad);
+
+    for (int bi = 0; bi < n_total; ++bi) {
+        bool is_cent = (bi >= n_exact);
+        int c_bi = bi - n_exact;
+        int blk = is_cent ? c_bi : (is_exact_tile ? bi : int(top_row[bi]));
+        const device int8_t* k_bp = is_cent ? (kc_ptr + ulong(c_bi * BK) * D) : (k_ptr + ulong(blk * BK) * D);
+        tensor<device int8_t, dextents<int, 2>, tensor_inline> KB((device int8_t*)k_bp, blk_ext);
+        op_qk.run(Q_mat, KB, s_i32);
+
+        float k_sc = is_cent ? kc_scale[kcs_base + ulong(c_bi)] : k_scale[ks_base + ulong(blk)];
+        int valid_k = s_k_real - blk * BK;
+        bool tail = (!is_cent) && (valid_k < BK);
+        int cb_off = c_bi * BK;
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < s_i32.get_capacity(); ++i) {
+            if (s_i32.is_valid_element(i)) {
+                auto idx = s_i32.get_multidimensional_index(i);
+                int c = idx[0]; int r = idx[1];
+                float val = float(s_i32[i]) * (qs_sh[r] * k_sc);
+                if (is_cent) {
+                    float bval = float(cb_row[cb_off + c]);
+                    val = (bval < -1e3f) ? -60000.0f : (val + bval);
+                } else if (tail && c >= valid_k) {
+                    val = -60000.0f;
+                }
+                s_tg[r * BK + c] = half(val);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (int dr = 0; dr < ROWS_PER_SG; ++dr) {
+            int r = r_start + dr;
+            float4 sv = float4(s4[r * 32 + int(lane)]);
+            float vmax = max(max(sv.x, sv.y), max(sv.z, sv.w));
+            float m_ij = simd_max(vmax);
+            float m_old = row_m[r];
+            float m_new = max(m_old, m_ij);
+            float alpha = metal::fast::exp2(m_old - m_new);
+            float4 pv = metal::fast::exp2(sv - m_new + 6.9886847f);
+            p4[r * 32 + int(lane)] = char4(int4(pv + 0.5f));
+            float psum = (pv.x + pv.y) + (pv.z + pv.w);
+            float l_ij = simd_sum(psum);
+            if (lane == 0) {
+                row_m[r] = m_new;
+                row_a[r] = alpha;
+                row_l[r] = fma(row_l[r], alpha, l_ij);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const device int8_t* v_bp = is_cent ? (vc_ptr + ulong(c_bi * BK) * D) : (v_ptr + ulong(blk * BK) * D);
+        tensor<device int8_t, dextents<int, 2>, tensor_inline> VB((device int8_t*)v_bp, blk_ext);
+        op_pv.run(P_mat, VB, do_i32);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < o_ct.get_capacity(); ++i) {
+            if (o_ct.is_valid_element(i)) {
+                auto idx = o_ct.get_multidimensional_index(i);
+                o_ct[i] = fma(o_ct[i], row_a[idx[1]], float(do_i32[i]));
+            }
+        }
+    }
+
+    // Exact post-loop FP32 attention sink gate (consistent across both exact & centroid Smooth-K blocks!)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < uint(BQ)) {
+        float l = max(row_l[tid], 1e-12f);
+        float key_lse_l2 = row_m[tid] + metal::log2(l) - 6.9886847f;
+        float diff = clamp(snk_sh[tid] - key_lse_l2, -80.0f, 80.0f);
+        float sink_gate = 1.0f / (1.0f + metal::exp2(diff));
+        row_l[tid] = sink_gate / l;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < o_ct.get_capacity(); ++i) {
+        if (o_ct.is_valid_element(i)) {
+            auto idx = o_ct.get_multidimensional_index(i);
+            int r = idx[1];
+            int gr = q_row_base + r;
+            if (gr < s_q_real) {
+                int c = idx[0];
+                o_ptr[ulong(gr) * ulong(D) + ulong(c)] = bfloat(o_ct[i] * (vs_sh[c] * row_l[r]));
+            }
+        }
+    }
+"#;
+
+fn sol_build_cbias_2k_kernel() -> Result<&'static MetalKernel, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    if let Some(k) = K.get() { return Ok(k); }
+    let built = MetalKernel::new(
+        "sol_sage_build_cbias_2k_v1",
+        &["top_idx", "params"],
+        &["c_bias"],
+        SOL_BUILD_CBIAS_2K_SRC,
+        "",
+    )?;
+    let _ = K.set(built);
+    Ok(K.get().unwrap())
+}
+
+fn sol_sage2_direct_gqa_sinks_kernel() -> Result<&'static MetalKernel, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    if let Some(k) = K.get() { return Ok(k); }
+    let built = MetalKernel::new(
+        "sol_sage2_direct_gqa_sinks_v1",
+        &[
+            "q_i8", "k_i8", "v_i8", "kc_i8", "vc_i8",
+            "q_scale", "sink_eff_l2", "k_scale", "kc_scale", "v_scale",
+            "top_idx", "c_bias", "params",
+        ],
+        &["out"],
+        SOL_SAGE2_DIRECT_GQA_SINKS_SRC,
+        NAX_HEADER,
+    )?;
+    let _ = K.set(built);
+    Ok(K.get().unwrap())
+}
+
+/// Build routing boost `[1, nb_q, nb_k]` for MAGI-2 video-first layout (`[0..v_tokens)` video, `[v_tokens..S)` suffix):
+///   - `+4e4`: ALL suffix key blocks (`blk >= v_tokens / 128`, audio/text/refs always 100% exact!)
+///   - `+3e4`: ENTIRE self video frame (all blocks overlapping `q_frame` — eliminates any intra-frame spatial tearing!)
+///   - `+2e4`: co-located spatial blocks in `+/-1` neighboring video frames (temporal continuity)
+///   - `+1.5e4`: co-located spatial blocks in Frame 0 (global scene anchor)
+fn build_magi2_sol_boost(
+    s: i32,
+    v_tokens: i32,
+    rows_per_frame: i32,
+    nb_q: i32,
+    nb_k: i32,
+    bq: i32,
+    bk: i32,
+) -> Array {
+    let nb_q_u = nb_q as usize;
+    let nb_k_u = nb_k as usize;
+    let v_u = v_tokens as usize;
+    let bq_u = bq as usize;
+    let bk_u = bk as usize;
+    let rpf = rows_per_frame.max(bq).max(1) as usize;
+    let suffix_blk0 = v_u / bk_u;
+    let n_frames = (v_u + rpf - 1) / rpf;
+
+    let mut bm = vec![0.0f32; nb_q_u * nb_k_u];
+    for qi in 0..nb_q_u {
+        let row_off = qi * nb_k_u;
+        let q_lo = qi * bq_u;
+        let q_hi = ((qi + 1) * bq_u).min(v_u);
+        let q_mid = (q_lo + q_hi) / 2;
+        let q_frame = q_mid / rpf;
+        let q_in_f = q_mid % rpf;
+
+        // 1. Pin suffix (audio + text + refs) blocks unconditionally
+        for bi in suffix_blk0..nb_k_u {
+            bm[row_off + bi] = 4e4f32;
+        }
+        // 2. Pin ENTIRE self video frame (every token in q_frame attends 100% exactly to its full 2D frame!)
+        let f_tok_lo = q_frame * rpf;
+        let f_tok_hi = ((q_frame + 1) * rpf).min(v_u);
+        let fb_lo = f_tok_lo / bk_u;
+        let fb_hi = (f_tok_hi.saturating_sub(1) / bk_u).min(nb_k_u - 1);
+        for bi in fb_lo..=fb_hi {
+            bm[row_off + bi] = bm[row_off + bi].max(3e4f32);
+        }
+        // 3. Pin co-located spatial stripe (+/-1 block) in +/-1 temporal neighbor frames and Frame 0
+        let mut anchor_frames = [usize::MAX; 3];
+        anchor_frames[0] = 0;
+        if q_frame > 0 { anchor_frames[1] = q_frame - 1; }
+        if q_frame + 1 < n_frames { anchor_frames[2] = q_frame + 1; }
+        for &af in &anchor_frames {
+            if af == usize::MAX || af == q_frame { continue; }
+            let target_tok = (af * rpf + q_in_f).min(v_u.saturating_sub(1));
+            let tb = target_tok / bk_u;
+            let boost_val = if af == 0 { 1.5e4f32 } else { 2.0e4f32 };
+            for db in 0..=2usize {
+                let b_idx = (tb + db).saturating_sub(1);
+                if b_idx < suffix_blk0 && b_idx < nb_k_u {
+                    bm[row_off + b_idx] = bm[row_off + b_idx].max(boost_val);
+                }
+            }
+        }
+        let _ = s;
+    }
+    Array::from_slice(&bm, &[1, nb_q, nb_k])
+}
+
+/// Direct Unified Block-Sparse Metal 4 NAX GQA SageAttention-2 with Exact Attention Sinks (`Sol-Sage2 GQA`).
+///
+/// Designed for MAGI-2 long sequences (`S = 30k..262k`, e.g., 720p@12.5fps `61k` & 720p@25fps `115k`):
+/// - Keeps ALL suffix (audio, text, R2V reference) queries AND keys 100% exact.
+/// - Applies `keep_frac` (e.g. `0.15–0.20`) top-k exact blocks + compressed centroid residual over video tokens.
+/// - Falls back cleanly to dense `sage2_attention_gqa_sinks` when `keep_frac <= 0`, `S < 4096`, or `nb_k > 2048`.
+#[allow(clippy::too_many_arguments)]
+pub fn sol_sage2_attention_gqa_sinks(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    scale: f32,
+    sinks: &Array,
+    video_tokens: i32,
+    rows_per_frame: i32,
+    keep_frac: f32,
+) -> Result<Option<Array>, Exception> {
+    let qsh = q.shape();
+    let ksh = k.shape();
+    let (b0, h_q, s, d) = (qsh[0], qsh[1], qsh[2], qsh[3]);
+    let (h_kv, sk) = (ksh[1], ksh[2]);
+    if !sage_attn_enabled()
+        || keep_frac <= 0.0
+        || keep_frac >= 0.95
+        || d != 128
+        || s != sk
+        || h_kv <= 0
+        || h_q % h_kv != 0
+        || q.dtype() != Dtype::Bfloat16
+        || k.dtype() != Dtype::Bfloat16
+        || v.dtype() != Dtype::Bfloat16
+        || s < 4096
+        || video_tokens < 2048
+    {
+        return sage2_attention_gqa_sinks(q, k, v, scale, sinks);
+    }
+
+    let bk = 128i32;
+    let sq_pad = ((s + 31) / 32) * 32;
+    let sk_pad = ((s + bk - 1) / bk) * bk;
+    let nb_k = sk_pad / bk;
+    let v_tok = video_tokens.clamp(0, s);
+    let suffix_blocks = nb_k - (v_tok / bk);
+    let self_frame_blocks = (rows_per_frame.max(bk) + bk - 1) / bk + 1;
+    let k_top = (((nb_k as f32) * keep_frac).ceil() as i32)
+        .max(suffix_blocks + self_frame_blocks + 12)
+        .min(nb_k);
+    if nb_k > 2048 || k_top >= nb_k - 2 {
+        return sage2_attention_gqa_sinks(q, k, v, scale, sinks);
+    }
+
+    let gqa_ratio = h_q / h_kv;
+    let bh_q = b0 * h_q;
+    let bh_kv = b0 * h_kv;
+    let bq = 512i32; // Fine-grained spatial-temporal routing tiles (4-7 tiles per frame at 540p/720p)
+    let nb_q = (v_tok + bq - 1) / bq;
+    let nb_c_blk = (nb_k + bk - 1) / bk;
+    let nb_c_pad = nb_c_blk * bk;
+    let scale_l2_bits = (scale * 1.4426950408889634f32).to_bits();
+
+    let q_flat = q.reshape(&[bh_q, s, d])?.contiguous()?;
+    let k_flat = k.reshape(&[bh_kv, s, d])?.contiguous()?;
+    let v_flat = v.reshape(&[bh_kv, s, d])?.contiguous()?;
+    let sinks_f32 = sinks.as_dtype(Dtype::Float32)?.reshape(&[h_q])?.contiguous()?;
+
+    // 1. Smooth-K mean + K INT8 + BF16/smooth centroids (ONLY H_kv heads!)
+    let k_mean = mean_axis(&k_flat, 1, false)?.as_dtype(Dtype::Float32)?.contiguous()?;
+    let kp_arr = Array::from_slice(&[s as u32, sk_pad as u32, nb_k as u32], &[3]);
+    let mut k_outs = sol_quant_k_cent_kernel()?.apply(
+        &[&k_flat, &k_mean, &kp_arr],
+        &Launch {
+            outputs: &[
+                (&[bh_kv, sk_pad, d], Dtype::Int8),
+                (&[bh_kv, nb_k], Dtype::Float32),
+                (&[bh_kv, nb_k, d], Dtype::Bfloat16),
+                (&[bh_kv, nb_k, d], Dtype::Bfloat16),
+            ],
+            grid: [128, nb_k, bh_kv],
+            threadgroup: [128, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let kc_sm = k_outs.pop().unwrap();
+    let kc_bf = k_outs.pop().unwrap();
+    let k_scale = k_outs.pop().unwrap();
+    let k_i8 = k_outs.pop().unwrap();
+
+    // Quantize tiny smooth-shifted K centroids (zero mean since kc_sm already subtracted k_mean!)
+    let zero_mean = zeros::<f32>(&[bh_kv, d])?;
+    let kcp_arr = Array::from_slice(&[nb_k as u32, nb_c_pad as u32], &[2]);
+    let mut kc_outs = quant_k_kernel()?.apply(
+        &[&kc_sm, &zero_mean, &kcp_arr],
+        &Launch {
+            outputs: &[(&[bh_kv, nb_c_pad, d], Dtype::Int8), (&[bh_kv, nb_c_blk], Dtype::Float32)],
+            grid: [128, nb_c_blk, bh_kv],
+            threadgroup: [128, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let kc_scale = kc_outs.pop().unwrap();
+    let kc_i8 = kc_outs.pop().unwrap();
+
+    // 2. Fused per-row Q -> INT8 + exact Smooth-K-compensated sink_eff_l2
+    let qp_arr = Array::from_slice(
+        &[s as u32, sq_pad as u32, scale_l2_bits, gqa_ratio as u32, h_q as u32],
+        &[5],
+    );
+    let mut q_outs = quant_q_gqa_sinks_kernel()?.apply(
+        &[&q_flat, &k_mean, &sinks_f32, &qp_arr],
+        &Launch {
+            outputs: &[
+                (&[bh_q, sq_pad, d], Dtype::Int8),
+                (&[bh_q, sq_pad], Dtype::Float32),
+                (&[bh_q, sq_pad], Dtype::Float32),
+            ],
+            grid: [32, sq_pad, bh_q],
+            threadgroup: [32, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let sink_eff_l2 = q_outs.pop().unwrap();
+    let q_scale = q_outs.pop().unwrap();
+    let q_i8 = q_outs.pop().unwrap();
+
+    // 3. Fused 2-pass V colmax + V + VC -> INT8 (ONLY H_kv heads!)
+    let (v_i8, vc_i8, v_scale) = sol_quant_v_cent_fused(&v_flat, bh_kv, s, sk_pad, nb_k, nb_c_pad)?;
+
+    // 4. Coarse GQA routing (`q_bar @ kc_bf.T` without expanding kc_bf!) + suffix/temporal boost + O(1) c_bias
+    let q_bar = crate::sol_attn::compute_q_means(&q_flat, v_tok, 0, nb_q, bq, bh_q)?;
+    let scores = q_bar
+        .reshape(&[bh_kv, gqa_ratio * nb_q, d])?
+        .matmul(&kc_bf.transpose_axes(&[0, 2, 1])?)?
+        .reshape(&[bh_q, nb_q, nb_k])?
+        .as_dtype(Dtype::Float32)?
+        .multiply(Array::from_f32(scale))?;
+    let boost = build_magi2_sol_boost(s, v_tok, rows_per_frame, nb_q, nb_k, bq, bk);
+    let neg_scores = scores.add(&boost)?.negative()?;
+    let part = argpartition_axis(&neg_scores, k_top - 1, -1)?;
+    let top_idx = part.index((.., .., ..k_top)).as_dtype(Dtype::Uint32)?.contiguous()?;
+
+    let cb_params = Array::from_slice(&[s as u32, nb_k as u32, k_top as u32, nb_c_pad as u32, nb_q as u32], &[5]);
+    let c_bias = sol_build_cbias_2k_kernel()?
+        .apply(
+            &[&top_idx, &cb_params],
+            &Launch {
+                outputs: &[(&[bh_q, nb_q, nb_c_pad], Dtype::Float16)],
+                grid: [128, nb_q, bh_q],
+                threadgroup: [128, 1, 1],
+                ints: &[],
+                dtypes: &[],
+                bools: &[],
+            },
+        )?
+        .into_iter()
+        .next()
+        .unwrap();
+
+    // 5. Single-Loop Unified Direct Sol-Sage2 GQA+Sinks NAX Kernel!
+    let core_params = Array::from_slice(
+        &[
+            s as u32,
+            sq_pad as u32,
+            s as u32,
+            sk_pad as u32,
+            v_tok as u32,
+            bq as u32,
+            nb_q as u32,
+            nb_k as u32,
+            k_top as u32,
+            nb_c_blk as u32,
+            gqa_ratio as u32,
+        ],
+        &[11],
+    );
+    let tg_x = sq_pad / 32;
+    let out = sol_sage2_direct_gqa_sinks_kernel()?
+        .apply(
+            &[
+                &q_i8, &k_i8, &v_i8, &kc_i8, &vc_i8,
+                &q_scale, &sink_eff_l2, &k_scale, &kc_scale, &v_scale,
+                &top_idx, &c_bias, &core_params,
+            ],
+            &Launch {
+                outputs: &[(&[bh_q, s, d], Dtype::Bfloat16)],
+                grid: [tg_x * 128, bh_q, 1],
+                threadgroup: [128, 1, 1],
+                ints: &[],
+                dtypes: &[],
+                bools: &[],
+            },
+        )?
+        .into_iter()
+        .next()
+        .unwrap();
+
+    Ok(Some(out.reshape(&[b0, h_q, s, d])?))
 }
 
 #[cfg(test)]

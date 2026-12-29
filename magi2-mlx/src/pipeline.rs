@@ -257,7 +257,33 @@ pub struct DecodeMetrics {
     pub mux_s: f64,
 }
 
-/// Decode video + stereo 44.1 kHz audio using resident VAEs and mux into H.264 + AAC MP4.
+#[derive(Debug, Clone, Default)]
+pub struct MuxPostOptions {
+    /// Enable Dual-ANE CoreML `SPAN-2x` 2x neural super-resolution (`0%` GPU contention!).
+    pub upscale_ane: bool,
+    /// Temporal optical-flow frame-rate multiplier via hardware `VTFrameProcessor` (`1` = native, `2` = 12.5->25fps).
+    pub interp_fps: usize,
+    /// Optional exact output width/height after ANE 2x SR (e.g. `1280x720` or default full 2x `1792x1024`).
+    pub out_width: Option<usize>,
+    pub out_height: Option<usize>,
+}
+
+/// Find compiled CoreML `SPAN-2x` `.mlmodelc` matching `(width, height)` in `/Users/Shared/models/SR-2x/coreml`.
+pub fn find_ane_sr_model(width: usize, height: usize) -> Option<String> {
+    let dir = Path::new("/Users/Shared/models/SR-2x/coreml");
+    let exact = dir.join(format!("sr2x_span_{width}x{height}.mlmodelc"));
+    if exact.exists() {
+        return Some(exact.to_string_lossy().to_string());
+    }
+    let compact = dir.join(format!("sr2x_compact_{width}x{height}.mlmodelc"));
+    if compact.exists() {
+        return Some(compact.to_string_lossy().to_string());
+    }
+    None
+}
+
+/// Decode video + stereo 44.1 kHz audio using resident VAEs and mux into H.264 + AAC MP4
+/// with optional Dual-ANE 2x super-resolution and hardware optical-flow 2x frame interpolation.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_and_mux(
     turbo: &TurboVAED,
@@ -268,6 +294,32 @@ pub fn decode_and_mux(
     out_mp4: &str,
     out_wav: Option<&str>,
     fps: f64,
+) -> Result<DecodeMetrics, Exception> {
+    decode_and_mux_with_opts(
+        turbo,
+        ear_dec,
+        model_dir,
+        video_latent,
+        audio_latent,
+        out_mp4,
+        out_wav,
+        fps,
+        &MuxPostOptions::default(),
+    )
+}
+
+/// Decode video + stereo 44.1 kHz audio with optional Dual-ANE `SPAN-2x` SR and hardware `VTFrameProcessor` 2x interp.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_and_mux_with_opts(
+    turbo: &TurboVAED,
+    ear_dec: &EarVaeDecoder,
+    model_dir: &Path,
+    video_latent: &Array,
+    audio_latent: &Array,
+    out_mp4: &str,
+    out_wav: Option<&str>,
+    fps: f64,
+    opts: &MuxPostOptions,
 ) -> Result<DecodeMetrics, Exception> {
     if let Some(parent) = Path::new(out_mp4).parent() {
         if !parent.as_os_str().is_empty() {
@@ -297,8 +349,64 @@ pub fn decode_and_mux(
         .map_err(|e| Exception::custom(format!("write wav {wav_path}: {e}")))?;
 
     let t2 = Instant::now();
+    let interp = opts.interp_fps.max(1);
+    let ane_model = if opts.upscale_ane {
+        find_ane_sr_model(width, height)
+    } else {
+        None
+    };
+    let use_ane_bin = ane_model.is_some()
+        || interp > 1
+        || opts.out_width.is_some()
+        || opts.out_height.is_some();
+    let ane_mux_bin = model_dir.join("bin/ane_sr_mux_44k");
     let mux_bin = model_dir.join("bin/mux_mp4_44k");
-    if mux_bin.exists() {
+
+    let mut final_w = if ane_model.is_some() { width * 2 } else { width };
+    let mut final_h = if ane_model.is_some() { height * 2 } else { height };
+    if let Some(ow) = opts.out_width { final_w = ow; }
+    if let Some(oh) = opts.out_height { final_h = oh; }
+    let mut final_frames = n_frames;
+    let mut final_fps = fps;
+
+    if use_ane_bin && ane_mux_bin.exists() {
+        let rgb_path = format!("{out_mp4}.tmp.rgb");
+        std::fs::write(&rgb_path, &rgb_bytes)
+            .map_err(|e| Exception::custom(format!("write {rgb_path}: {e}")))?;
+        let mut cmd = Command::new(&ane_mux_bin);
+        cmd.args([
+            &rgb_path,
+            &wav_path,
+            out_mp4,
+            &width.to_string(),
+            &height.to_string(),
+            &format!("{fps}"),
+            "--ane-model",
+            ane_model.as_deref().unwrap_or("none"),
+            "--interp",
+            &interp.to_string(),
+        ]);
+        if let Some(ow) = opts.out_width {
+            cmd.args(["--out-width", &ow.to_string()]);
+        }
+        if let Some(oh) = opts.out_height {
+            cmd.args(["--out-height", &oh.to_string()]);
+        }
+        let status = cmd
+            .status()
+            .map_err(|e| Exception::custom(format!("spawn {}: {e}", ane_mux_bin.display())))?;
+        let _ = std::fs::remove_file(&rgb_path);
+        if out_wav.is_none() {
+            let _ = std::fs::remove_file(&wav_path);
+        }
+        if !status.success() {
+            return Err(Exception::custom(format!("ane_sr_mux_44k exited with {status}")));
+        }
+        if interp > 1 {
+            final_frames = n_frames * interp;
+            final_fps = fps * (interp as f64);
+        }
+    } else if mux_bin.exists() {
         let rgb_path = format!("{out_mp4}.tmp.rgb");
         std::fs::write(&rgb_path, &rgb_bytes)
             .map_err(|e| Exception::custom(format!("write {rgb_path}: {e}")))?;
@@ -320,6 +428,8 @@ pub fn decode_and_mux(
         if !status.success() {
             return Err(Exception::custom(format!("mux_mp4_44k exited with {status}")));
         }
+        final_w = width;
+        final_h = height;
     } else {
         let ffmpeg = if Path::new("/opt/homebrew/bin/ffmpeg").exists() {
             "/opt/homebrew/bin/ffmpeg"
@@ -357,13 +467,15 @@ pub fn decode_and_mux(
         if !status.success() {
             return Err(Exception::custom(format!("ffmpeg exited with {status}")));
         }
+        final_w = width;
+        final_h = height;
     }
     let mux_s = t2.elapsed().as_secs_f64();
     Ok(DecodeMetrics {
-        frames: n_frames,
-        width,
-        height,
-        clip_s: (n_frames as f64) / fps,
+        frames: final_frames,
+        width: final_w,
+        height: final_h,
+        clip_s: (final_frames as f64) / final_fps,
         vdec_s,
         avae_s,
         mux_s,

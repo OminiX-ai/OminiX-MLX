@@ -187,10 +187,40 @@ pub fn nvfp4_gather_qmm(
     }
 }
 
+/// Resolve Sol-Sage2 block-sparse `keep_frac` from `MAGI2_SOL_KEEP` env var:
+/// - `"0"` / `"off"` / `"dense"` -> `0.0` (exact dense SageAttention-2)
+/// - `"auto"` (default) -> `0.0` for `S < 20480`, `0.20` for `20480..48000` (540p 5s), `0.15` for `S >= 48000` (720p!)
+/// - explicit float (e.g. `"0.15"`, `"0.20"`) -> that exact `keep_frac`.
+pub fn resolve_sol_keep_frac(seq_len: i32) -> f32 {
+    match std::env::var("MAGI2_SOL_KEEP") {
+        Ok(val) => {
+            let s = val.trim().to_ascii_lowercase();
+            if s.is_empty() || s == "auto" {
+                auto_sol_keep(seq_len)
+            } else if s == "0" || s == "off" || s == "false" || s == "dense" {
+                0.0
+            } else {
+                s.parse::<f32>().unwrap_or(0.0)
+            }
+        }
+        Err(_) => auto_sol_keep(seq_len),
+    }
+}
+
+fn auto_sol_keep(seq_len: i32) -> f32 {
+    if seq_len >= 48_000 {
+        0.15
+    } else if seq_len >= 20_480 {
+        0.20
+    } else {
+        0.0
+    }
+}
+
 /// Native MLX `fast::scaled_dot_product_attention` with per-head attention `sinks [H]` (FP32/BF16).
 /// Inputs `q [B, H_q, S, D]`, `k [B, H_kv, S, D]`, `v [B, H_kv, S, D]`.
 /// When `MAGI2_SAGE_ATTN != 0` (default enabled), automatically uses 4-SG Metal 4 NAX INT8 GQA
-/// SageAttention-2 with exact Smooth-K-compensated attention sinks (`ominix_ops::nax_sage`).
+/// SageAttention-2 (dense or Sol-Sage2 block-sparse when `video_tokens > 0 && keep_frac > 0`).
 pub fn sdpa_with_sinks(
     q: &Array,
     k: &Array,
@@ -198,10 +228,42 @@ pub fn sdpa_with_sinks(
     scale: f32,
     sinks: &Array,
 ) -> Result<Array, Exception> {
+    sdpa_with_sinks_sol(q, k, v, scale, sinks, 0, 0, 0.0)
+}
+
+/// MAGI-2 attention dispatch supporting:
+///   1. Unified Direct Block-Sparse `Sol-Sage2 GQA+Sinks` (video-first block-sparse + exact suffix)
+///   2. Dense 4-SG NAX INT8 GQA `SageAttention-2 + Sinks`
+///   3. Exact MLX built-in BF16 SDPA + Sinks fallback (`MAGI2_SAGE_ATTN=0`).
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_with_sinks_sol(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    scale: f32,
+    sinks: &Array,
+    video_tokens: i32,
+    rows_per_frame: i32,
+    keep_frac: f32,
+) -> Result<Array, Exception> {
     let want_sage = std::env::var("MAGI2_SAGE_ATTN")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
     if want_sage {
+        if keep_frac > 0.0 && video_tokens >= 2048 {
+            if let Some(out) = ominix_ops::nax_sage::sol_sage2_attention_gqa_sinks(
+                q,
+                k,
+                v,
+                scale,
+                sinks,
+                video_tokens,
+                rows_per_frame,
+                keep_frac,
+            )? {
+                return Ok(out);
+            }
+        }
         if let Some(out) = ominix_ops::nax_sage::sage2_attention_gqa_sinks(q, k, v, scale, sinks)? {
             return Ok(out);
         }
@@ -468,6 +530,189 @@ mod tests {
             flops / (ms_sage * 1e9),
             ms_mlx / ms_sage
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_sol_sage2_gqa_sinks_parity() -> Result<(), Exception> {
+        use mlx_rs::ops::indexing::IndexOp;
+        mlx_rs::random::seed(2027)?;
+        let (hq, hkv, d) = (16i32, 2i32, 128i32);
+        let v_tokens = 7680i32; // 15 frames * 512 tokens/frame
+        let suffix = 512i32;    // audio + text + ref suffix
+        let s = v_tokens + suffix;
+        let nb = (s + 127) / 128;
+        let scale = (d as f32).powf(-0.5);
+
+        let mk_coherent = |h: i32, shift: f32| -> Result<Array, Exception> {
+            let base = mlx_rs::random::normal::<f32>(&[1, h, nb, 1, d], None, None, None)?
+                .add(Array::from_f32(shift))?;
+            mlx_rs::ops::broadcast_to(&base, &[1, h, nb, 128, d])?
+                .reshape(&[1, h, nb * 128, d])?
+                .index((.., .., ..s, ..))
+                .add(&mlx_rs::random::normal::<f32>(&[1, h, s, d], None, None, None)?.multiply(Array::from_f32(0.15))?)?
+                .as_dtype(Dtype::Bfloat16)
+        };
+        let q = mk_coherent(hq, 0.0)?;
+        let k = mk_coherent(hkv, 1.5)?;
+        let v = mk_coherent(hkv, 0.0)?;
+        let sink_vals: Vec<f32> = (0..hq).map(|h| -2.0 + (h as f32) * 0.6).collect();
+        let sinks = Array::from_slice(&sink_vals, &[hq]);
+        mlx_rs::transforms::eval([&q, &k, &v, &sinks])?;
+
+        let ref_out = sdpa_with_sinks_mlx(&q, &k, &v, scale, &sinks)?.as_dtype(Dtype::Float32)?.contiguous()?;
+        let sol_out = ominix_ops::nax_sage::sol_sage2_attention_gqa_sinks(
+            &q, &k, &v, scale, &sinks, v_tokens, 512, 0.20,
+        )?
+        .expect("sol_sage2_attention_gqa_sinks should engage")
+        .as_dtype(Dtype::Float32)?
+        .contiguous()?;
+        mlx_rs::transforms::eval([&ref_out, &sol_out])?;
+
+        let cos_slice = |a: &[f32], b: &[f32]| -> f64 {
+            let dot: f64 = a.iter().zip(b.iter()).map(|(&u, &v)| (u as f64) * (v as f64)).sum();
+            let na: f64 = a.iter().map(|&u| (u as f64) * (u as f64)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+            dot / (na * nb + 1e-12)
+        };
+        let a = sol_out.as_slice::<f32>();
+        let b = ref_out.as_slice::<f32>();
+        let cos_all = cos_slice(a, b);
+        // Check suffix rows (audio/text) specifically — must be nearly exact!
+        let sol_suf = sol_out.index((.., .., v_tokens.., ..)).contiguous()?;
+        let ref_suf = ref_out.index((.., .., v_tokens.., ..)).contiguous()?;
+        mlx_rs::transforms::eval([&sol_suf, &ref_suf])?;
+        let cos_suf = cos_slice(sol_suf.as_slice::<f32>(), ref_suf.as_slice::<f32>());
+        eprintln!("[Sol-Sage2 GQA+Sinks S={s} keep=0.20] cos_all={cos_all:.6}, cos_suffix(audio/text)={cos_suf:.6}");
+        assert!(cos_all > 0.992, "Sol-Sage2 GQA cos_all too low: {cos_all}");
+        assert!(cos_suf > 0.999, "Sol-Sage2 GQA suffix must stay exact: {cos_suf}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "MAGI-2 540p/720p Sol-Sage2 GQA speed benchmark; run with -- --ignored --nocapture"]
+    fn bench_sol_sage2_gqa_sinks_720p() -> Result<(), Exception> {
+        mlx_rs::random::seed(2028)?;
+        let (hq, hkv, d) = (16i32, 2i32, 128i32);
+        let scale = (d as f32).powf(-0.5);
+        let sink_vals: Vec<f32> = (0..hq).map(|h| -2.0 + (h as f32) * 0.6).collect();
+        let sinks = Array::from_slice(&sink_vals, &[hq]);
+
+        for (label, v_tok, rpf, keep) in [
+            ("540p_5s_12.5fps_S30k",  30464i32, 1792i32, 0.20f32),
+            ("720p_5s_12.5fps_S61k",  61200i32, 3600i32, 0.15f32),
+            ("720p_5s_25fps_S115k",  115200i32, 3600i32, 0.15f32),
+        ] {
+            let s = v_tok + 268;
+            let q = mlx_rs::random::normal::<f32>(&[1, hq, s, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+            let k = mlx_rs::random::normal::<f32>(&[1, hkv, s, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+            let v = mlx_rs::random::normal::<f32>(&[1, hkv, s, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+            mlx_rs::transforms::eval([&q, &k, &v])?;
+
+            // Warmup
+            let o_sol = ominix_ops::nax_sage::sol_sage2_attention_gqa_sinks(&q, &k, &v, scale, &sinks, v_tok, rpf, keep)?.unwrap();
+            o_sol.eval()?;
+            let o_den = ominix_ops::nax_sage::sage2_attention_gqa_sinks(&q, &k, &v, scale, &sinks)?.unwrap();
+            o_den.eval()?;
+
+            let iters = 2;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                let o = ominix_ops::nax_sage::sage2_attention_gqa_sinks(&q, &k, &v, scale, &sinks)?.unwrap();
+                o.eval()?;
+            }
+            let ms_dense = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                let o = ominix_ops::nax_sage::sol_sage2_attention_gqa_sinks(&q, &k, &v, scale, &sinks, v_tok, rpf, keep)?.unwrap();
+                o.eval()?;
+            }
+            let ms_sol = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            eprintln!(
+                "[{label} S={s} keep={keep}] Dense-Sage2={ms_dense:.1}ms vs Sol-Sage2={ms_sol:.1}ms -> {:.2}x speedup!",
+                ms_dense / ms_sol
+            );
+            unsafe { mlx_sys::mlx_clear_cache(); }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_zero_copy_fused_moe_parity() -> Result<(), Exception> {
+        use mlx_rs::ops::{argsort, floor_divide, indexing::IndexOp};
+        mlx_rs::random::seed(777)?;
+        let (lh, cs, top_k, d_head, d_exp, num_exp) = (4i32, 64i32, 2i32, 64i32, 128i32, 16i32);
+        let rows_c = lh * cs;
+        let flat_n = rows_c * top_k;
+        let total_e = lh * num_exp;
+
+        // Quantize synthetic NVFP4 weights via random nibbles + valid E4M3FN scales
+        let mk_nvfp4 = |n: i32, k: i32| -> Result<(Array, Array), Exception> {
+            let g = k / 16;
+            let qw: Vec<u8> = (0..(total_e * n * (k / 2)) as usize).map(|i| ((i * 13 + 7) % 256) as u8).collect();
+            let sc: Vec<u8> = (0..(total_e * n * g) as usize).map(|i| ((((i % 8) + 4) << 3) | ((i * 3) % 8)) as u8).collect();
+            let qw_u32 = view_u8_nibbles_as_u32(&Array::from_slice(&qw, &[total_e, n, k / 2]))?;
+            let sc_u8 = Array::from_slice(&sc, &[total_e, n, g]);
+            Ok((qw_u32, sc_u8))
+        };
+        let (w_gu_u32, w_gu_sc) = mk_nvfp4(2 * d_exp, d_head)?;
+        let (w_dn_u32, w_dn_sc) = mk_nvfp4(d_head, d_exp)?;
+
+        let x_c = mlx_rs::random::normal::<f32>(&[rows_c, d_head], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+        let ids_vec: Vec<u32> = (0..flat_n as usize).map(|i| ((i * 17 + 3) % (total_e as usize)) as u32).collect();
+        let id_c = Array::from_slice(&ids_vec, &[flat_n]);
+        let probs = mlx_rs::random::uniform::<f32, f32>(0.1, 1.0, &[rows_c, top_k], None)?;
+        let inv_gain_bf = Array::from_f32(RBA_NVFP4_INV_GAIN).as_dtype(Dtype::Bfloat16)?;
+        let top_k_arr = Array::from_int(top_k);
+        let order = argsort(&id_c)?;
+        let sorted_rhs = id_c.take_axis(&order, 0)?.reshape(&[flat_n, 1])?;
+        let sorted_row = floor_divide(&order, &top_k_arr)?;
+
+        // Reference path (materialized x_in + 2nd argsort + separate inv_gain + FP32 unpermute/sum)
+        let inv_order_ref = argsort(&order)?;
+        let x_in_ref = x_c.multiply(&inv_gain_bf)?.take_axis(&sorted_row, 0)?.reshape(&[flat_n, 1, 1, d_head])?;
+        let gu_ref = nvfp4_gather_qmm(&x_in_ref, &w_gu_u32, &w_gu_sc, None, Some(&sorted_rhs), true, true)?
+            .reshape(&[flat_n, 2 * d_exp])?;
+        let act_ref = crate::kernels::fused_swiglu7(&gu_ref)?.multiply(&inv_gain_bf)?.reshape(&[flat_n, 1, 1, d_exp])?;
+        let dn_ref = nvfp4_gather_qmm(&act_ref, &w_dn_u32, &w_dn_sc, None, Some(&sorted_rhs), true, true)?
+            .reshape(&[flat_n, d_head])?;
+        let out_ref = dn_ref
+            .take_axis(&inv_order_ref, 0)?
+            .reshape(&[rows_c, top_k, d_head])?
+            .as_dtype(Dtype::Float32)?
+            .multiply(&probs.reshape(&[rows_c, top_k, 1])?)?
+            .sum_axis(1, false)?
+            .as_dtype(Dtype::Bfloat16)?
+            .reshape(&[lh, cs, d_head])?
+            .transpose_axes(&[1, 0, 2])?
+            .as_dtype(Dtype::Float32)?
+            .contiguous()?;
+
+        // New Fused MoE path (`fused_moe_gather_scale` + `lhs_indices=None` NAX GEMM + `fused_swiglu7_scaled` + `fused_moe_combine_t`!)
+        let x_in_new = crate::kernels::fused_moe_gather_scale(&x_c, &order, top_k, RBA_NVFP4_INV_GAIN)?
+            .reshape(&[flat_n, 1, 1, d_head])?;
+        let gu_new = nvfp4_gather_qmm(&x_in_new, &w_gu_u32, &w_gu_sc, None, Some(&sorted_rhs), true, true)?
+            .reshape(&[flat_n, 2 * d_exp])?;
+        let act_new = crate::kernels::fused_swiglu7_scaled(&gu_new, RBA_NVFP4_INV_GAIN)?
+            .reshape(&[flat_n, 1, 1, d_exp])?;
+        let dn_new = nvfp4_gather_qmm(&act_new, &w_dn_u32, &w_dn_sc, None, Some(&sorted_rhs), true, true)?
+            .reshape(&[flat_n, d_head])?;
+        let out_new = crate::kernels::fused_moe_combine_t(&dn_new, &order, &probs, lh, cs, top_k, d_head)?
+            .as_dtype(Dtype::Float32)?
+            .contiguous()?;
+
+        let _ = out_ref.index(0); // keep IndexOp used
+        mlx_rs::transforms::eval([&out_ref, &out_new])?;
+        let a = out_new.as_slice::<f32>();
+        let b = out_ref.as_slice::<f32>();
+        let dot: f64 = a.iter().zip(b.iter()).map(|(&u, &v)| (u as f64) * (v as f64)).sum();
+        let na: f64 = a.iter().map(|&u| (u as f64) * (u as f64)).sum::<f64>().sqrt();
+        let nb: f64 = b.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+        let cos = dot / (na * nb + 1e-12);
+        let max_err = a.iter().zip(b.iter()).map(|(&u, &v)| (u - v).abs()).fold(0.0f32, f32::max);
+        eprintln!("[zero-copy fused NVFP4 MoE] cos={cos:.8} max_err={max_err:.6}");
+        assert!(cos > 0.99999, "zero-copy fused MoE parity mismatch: cos={cos}");
         Ok(())
     }
 

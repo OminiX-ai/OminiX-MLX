@@ -17,6 +17,7 @@ DENSE_BITS="${MAGI2_DENSE_BITS:-16}"
 STREAM_MOE="${MAGI2_STREAM_MOE:-0}"
 CACHE_GB="${MAGI2_MLX_CACHE_LIMIT_GB:-}"
 SAGE_ATTN="${MAGI2_SAGE_ATTN:-1}"
+SOL_KEEP="${MAGI2_SOL_KEEP:-auto}"
 TEACACHE="${MAGI2_TEACACHE:-0.0}"
 
 while [[ $# -gt 0 ]]; do
@@ -33,6 +34,7 @@ while [[ $# -gt 0 ]]; do
     --stream-moe) STREAM_MOE="$2"; shift 2 ;;
     --cache-gb) CACHE_GB="$2"; shift 2 ;;
     --sage-attn) SAGE_ATTN="$2"; shift 2 ;;
+    --sol-keep) SOL_KEEP="$2"; shift 2 ;;
     --teacache) TEACACHE="$2"; shift 2 ;;
     *) break ;;
   esac
@@ -84,7 +86,7 @@ cleanup() {
 trap cleanup INT TERM
 
 HOSTS=(ms001 ms002 ms003 ms004)
-COMMON_ARGS=(--port "$HTTP_PORT" --teacache "$TEACACHE" --sage-attn "$SAGE_ATTN" "$@")
+COMMON_ARGS=(--port "$HTTP_PORT" --teacache "$TEACACHE" --sage-attn "$SAGE_ATTN" --sol-keep "$SOL_KEEP" "$@")
 QUOTED_ARGS=""
 for a in "${COMMON_ARGS[@]}"; do
   QUOTED_ARGS="$QUOTED_ARGS $(printf '%q' "$a")"
@@ -93,7 +95,7 @@ done
 for r in 1 2 3; do
   h="${HOSTS[$r]}"
   ssh -o BatchMode=yes -o ConnectTimeout=8 "$h" \
-    "env DYLD_LIBRARY_PATH=$REMOTE_DIR MLX_RANK=$r $TRANS_ENV MLX_METAL_FAST_SYNCH=1 MAGI2_DENSE_BITS=$DENSE_BITS MAGI2_STREAM_MOE=$STREAM_MOE MAGI2_MLX_CACHE_LIMIT_GB=$CACHE_GB MAGI2_SAGE_ATTN=$SAGE_ATTN MAGI2_MOE_CHUNK=${MAGI2_MOE_CHUNK:-65536} MAGI2_PROFILE=${MAGI2_PROFILE:-0} $REMOTE_DIR/magi2-daemon $QUOTED_ARGS" \
+    "env DYLD_LIBRARY_PATH=$REMOTE_DIR MLX_RANK=$r $TRANS_ENV MLX_METAL_FAST_SYNCH=1 MAGI2_DENSE_BITS=$DENSE_BITS MAGI2_STREAM_MOE=$STREAM_MOE MAGI2_MLX_CACHE_LIMIT_GB=$CACHE_GB MAGI2_SAGE_ATTN=$SAGE_ATTN MAGI2_SOL_KEEP=$SOL_KEEP MAGI2_MOE_CHUNK=${MAGI2_MOE_CHUNK:-32768} MAGI2_PROFILE=${MAGI2_PROFILE:-0} $REMOTE_DIR/magi2-daemon $QUOTED_ARGS" \
     > "$LOG_DIR/magi2_daemon_r${r}.log" 2>&1 &
   PIDS+=($!)
 done
@@ -108,7 +110,8 @@ env DYLD_LIBRARY_PATH="$REMOTE_DIR" \
   MAGI2_STREAM_MOE="$STREAM_MOE" \
   MAGI2_MLX_CACHE_LIMIT_GB="$CACHE_GB" \
   MAGI2_SAGE_ATTN="$SAGE_ATTN" \
-  MAGI2_MOE_CHUNK="${MAGI2_MOE_CHUNK:-65536}" \
+  MAGI2_SOL_KEEP="$SOL_KEEP" \
+  MAGI2_MOE_CHUNK="${MAGI2_MOE_CHUNK:-32768}" \
   MAGI2_PROFILE="${MAGI2_PROFILE:-0}" \
   "$REMOTE_DIR/magi2-daemon" "${COMMON_ARGS[@]}" 2>&1 | tee "$LOG_DIR/magi2_daemon_r0.log"
 RC=${PIPESTATUS[0]}

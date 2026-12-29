@@ -26,6 +26,9 @@ DENSE_BITS="${MAGI2_DENSE_BITS:-16}"
 STREAM_MOE="${MAGI2_STREAM_MOE:-0}"
 TEACACHE="${MAGI2_TEACACHE:-0.0}"
 SAGE_ATTN="${MAGI2_SAGE_ATTN:-1}"
+SOL_KEEP="${MAGI2_SOL_KEEP:-auto}"
+UPSCALE_ANE="0"
+INTERP_FPS="1"
 IMAGE_PATH=""
 REF_GROUPS=""
 TRANSPORT_FLAG="--jaccl"
@@ -46,6 +49,9 @@ while [[ $# -gt 0 ]]; do
     --stream-moe) STREAM_MOE="$2"; shift 2 ;;
     --teacache) TEACACHE="$2"; shift 2 ;;
     --sage-attn) SAGE_ATTN="$2"; shift 2 ;;
+    --sol-keep) SOL_KEEP="$2"; shift 2 ;;
+    --upscale-ane) UPSCALE_ANE="$2"; shift 2 ;;
+    --interp-fps) INTERP_FPS="$2"; shift 2 ;;
     --image) IMAGE_PATH="$2"; shift 2 ;;
     --ref-groups) REF_GROUPS="$2"; shift 2 ;;
     --tcp) TRANSPORT_FLAG="--tcp"; shift ;;
@@ -81,7 +87,7 @@ env -u DYLD_LIBRARY_PATH /Users/Shared/h3-agy/venv/bin/python \
   "${ENCODE_EXTRA[@]}" \
   --out "$COND_PATH"
 
-GEN_EXTRA=(--teacache "$TEACACHE" --sage-attn "$SAGE_ATTN")
+GEN_EXTRA=(--teacache "$TEACACHE" --sage-attn "$SAGE_ATTN" --sol-keep "$SOL_KEEP")
 if [[ -n "$IMAGE_PATH" ]]; then
   GEN_EXTRA+=(--image "$IMAGE_PATH")
 fi
@@ -89,8 +95,8 @@ if [[ -n "$REF_GROUPS" ]]; then
   GEN_EXTRA+=(--ref-groups "$REF_GROUPS")
 fi
 
-echo "=== [2/3] 4-Mac MAGI-2 (482B NVFP4, $TRANSPORT_FLAG, dense_bits=$DENSE_BITS, stream_moe=$STREAM_MOE, teacache=$TEACACHE, sage_attn=$SAGE_ATTN) Denoising ==="
-"$SCRIPT_DIR/launch4_magi2.sh" $SYNC_FLAG "$TRANSPORT_FLAG" --port "$PORT" --dense-bits "$DENSE_BITS" --stream-moe "$STREAM_MOE" --sage-attn "$SAGE_ATTN" \
+echo "=== [2/3] 4-Mac MAGI-2 (482B NVFP4, $TRANSPORT_FLAG, dense_bits=$DENSE_BITS, stream_moe=$STREAM_MOE, teacache=$TEACACHE, sage_attn=$SAGE_ATTN, sol_keep=$SOL_KEEP) Denoising ==="
+"$SCRIPT_DIR/launch4_magi2.sh" $SYNC_FLAG "$TRANSPORT_FLAG" --port "$PORT" --dense-bits "$DENSE_BITS" --stream-moe "$STREAM_MOE" --sage-attn "$SAGE_ATTN" --sol-keep "$SOL_KEEP" \
   --model-dir "$MODEL_DIR" \
   --cond "$COND_PATH" \
   --out "$LATENTS_PATH" \
@@ -102,12 +108,14 @@ echo "=== [2/3] 4-Mac MAGI-2 (482B NVFP4, $TRANSPORT_FLAG, dense_bits=$DENSE_BIT
   --seed "$SEED" \
   "${GEN_EXTRA[@]}"
 
-echo "=== [3/3] Pure Rust MLX TurboVAED + EAR_VAE (44.1 kHz Stereo) Decoding ==="
+echo "=== [3/3] Pure Rust MLX TurboVAED + EAR_VAE (44.1 kHz Stereo) Decoding (upscale_ane=$UPSCALE_ANE, interp_fps=${INTERP_FPS}x) ==="
 env DYLD_LIBRARY_PATH="$MLX_LIB" "$DECODE_BIN" \
   --model-dir "$MODEL_DIR" \
   --latents "$LATENTS_PATH" \
   --out "$OUT_MP4" \
   --wav "$WAV_PATH" \
-  --fps "$FPS"
+  --fps "$FPS" \
+  --upscale-ane "$UPSCALE_ANE" \
+  --interp-fps "$INTERP_FPS"
 
 echo "=== DONE: $OUT_MP4 (audio: $WAV_PATH) ==="
