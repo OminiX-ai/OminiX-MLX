@@ -1,0 +1,23 @@
+[package]
+name = "magi2-mlx"
+version = "0.1.0"
+edition = "2021"
+description = "4-Mac Apple Silicon distributed Sand.ai MAGI-2 (482B/27B-active NVFP4 Multi-Head MoE + 4-stream mHC + TurboVAED + EAR_VAE) in OminiX-MLX"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+jaccl-a2a = { path = "../jaccl-a2a" }
+ominix-ops = { path = "../ominix-ops" }
+mlx-rs = { path = "../mlx-rs", features = ["metal", "accelerate"] }
+mlx-sys = { path = "../mlx-rs/mlx-sys" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+half = "2"
+
+[[bin]]
+name = "magi2-generate"
+path = "src/bin/generate.rs"
+
+[[bin]]
+name = "magi2-decode"
+path = "src/bin/decode.rs"
