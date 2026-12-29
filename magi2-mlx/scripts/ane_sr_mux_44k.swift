@@ -80,16 +80,17 @@ guard numInFrames > 0 else {
 }
 let numOutFrames = (interpFactor > 1) ? (numInFrames * interpFactor) : numInFrames
 
-func makePool(width: Int, height: Int, minCount: Int) -> CVPixelBufferPool {
+func makePool(width: Int, height: Int, pixelFormat: OSType = kCVPixelFormatType_32BGRA, minCount: Int) -> CVPixelBufferPool {
     var poolOpt: CVPixelBufferPool?
     let poolAttrs: [String: Any] = [
         kCVPixelBufferPoolMinimumBufferCountKey as String: minCount,
     ]
     let bufAttrs: [String: Any] = [
-        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
         kCVPixelBufferWidthKey as String: width,
         kCVPixelBufferHeightKey as String: height,
         kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+        kCVPixelBufferMetalCompatibilityKey as String: true,
     ]
     CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttrs as CFDictionary, bufAttrs as CFDictionary, &poolOpt)
     return poolOpt!
@@ -177,6 +178,14 @@ let inPool = makePool(width: lrW, height: lrH, minCount: numWorkers + 4)
 let srPool = useAne ? makePool(width: srW, height: srH, minCount: maxInFlight + 2) : inPool
 let outPool = needScale ? makePool(width: outW, height: outH, minCount: maxInFlight + 4) : srPool
 let interpPool = (interpFactor > 1) ? makePool(width: outW, height: outH, minCount: 6) : outPool
+let halfPool = (interpFactor > 1)
+    ? makePool(width: outW, height: outH, pixelFormat: kCVPixelFormatType_64RGBAHalf, minCount: 6)
+    : outPool
+var vtTransferOpt: VTPixelTransferSession?
+if interpFactor > 1 {
+    VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &vtTransferOpt)
+}
+let vtTransfer = vtTransferOpt
 
 // 2. Single-pass hardware AVAssetWriter (H.264 + 44.1 kHz Stereo AAC)
 let outURL = URL(fileURLWithPath: outPath)
@@ -305,28 +314,60 @@ func appendFrame(_ pb: CVPixelBuffer, outIdx: Int) {
     adaptor.append(pb, withPresentationTime: pts)
 }
 
-func synthesizeMidpoint(prev: CVPixelBuffer, next: CVPixelBuffer, prevOutIdx: Int, nextOutIdx: Int, midOutIdx: Int) -> CVPixelBuffer {
+func toRGBAHalf(_ bgra: CVPixelBuffer) -> CVPixelBuffer? {
+    guard let xfer = vtTransfer else { return nil }
+    var dstOpt: CVPixelBuffer?
+    CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, halfPool, &dstOpt)
+    guard let dst = dstOpt else { return nil }
+    let st = VTPixelTransferSessionTransferImage(xfer, from: bgra, to: dst)
+    return (st == noErr) ? dst : nil
+}
+
+func fromRGBAHalf(_ halfPB: CVPixelBuffer, into dstBGRA: CVPixelBuffer) -> Bool {
+    guard let xfer = vtTransfer else { return false }
+    return VTPixelTransferSessionTransferImage(xfer, from: halfPB, to: dstBGRA) == noErr
+}
+
+func synthesizeMidpoint(prevHalf: CVPixelBuffer?, nextHalf: CVPixelBuffer?, prev: CVPixelBuffer, next: CVPixelBuffer, prevOutIdx: Int, nextOutIdx: Int, midOutIdx: Int) -> CVPixelBuffer {
     var midOpt: CVPixelBuffer?
     CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, interpPool, &midOpt)
     let midPB = midOpt!
 
-    if #available(macOS 15.4, *), let proc = vtProc as? VTFrameProcessor {
-        let t0 = CMTime(value: Int64((Double(prevOutIdx) * Double(timescale) / outFps).rounded()), timescale: timescale)
-        let t1 = CMTime(value: Int64((Double(nextOutIdx) * Double(timescale) / outFps).rounded()), timescale: timescale)
-        let tm = CMTime(value: Int64((Double(midOutIdx) * Double(timescale) / outFps).rounded()), timescale: timescale)
-        if let f0 = VTFrameProcessorFrame(buffer: prev, presentationTimeStamp: t0),
-           let f1 = VTFrameProcessorFrame(buffer: next, presentationTimeStamp: t1),
-           let fm = VTFrameProcessorFrame(buffer: midPB, presentationTimeStamp: tm),
-           let params = VTFrameRateConversionParameters(
-               sourceFrame: f0,
-               nextFrame: f1,
-               opticalFlow: nil,
-               interpolationPhase: [0.5],
-               submissionMode: .sequential,
-               destinationFrames: [fm]
-           ) {
-            _ = proc.process(parameters: params)
-            return midPB
+    if #available(macOS 15.4, *),
+       let proc = vtProc as? VTFrameProcessor,
+       let p0h = prevHalf,
+       let p1h = nextHalf {
+        var midHalfOpt: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, halfPool, &midHalfOpt)
+        if let midHalf = midHalfOpt {
+            let t0 = CMTime(value: Int64((Double(prevOutIdx) * Double(timescale) / outFps).rounded()), timescale: timescale)
+            let t1 = CMTime(value: Int64((Double(nextOutIdx) * Double(timescale) / outFps).rounded()), timescale: timescale)
+            let tm = CMTime(value: Int64((Double(midOutIdx) * Double(timescale) / outFps).rounded()), timescale: timescale)
+            if let f0 = VTFrameProcessorFrame(buffer: p0h, presentationTimeStamp: t0),
+               let f1 = VTFrameProcessorFrame(buffer: p1h, presentationTimeStamp: t1),
+               let fm = VTFrameProcessorFrame(buffer: midHalf, presentationTimeStamp: tm),
+               let params = VTFrameRateConversionParameters(
+                   sourceFrame: f0,
+                   nextFrame: f1,
+                   opticalFlow: nil,
+                   interpolationPhase: [0.5],
+                   submissionMode: .sequential,
+                   destinationFrames: [fm]
+               ) {
+                let sem = DispatchSemaphore(value: 0)
+                var procErr: Error? = nil
+                proc.process(parameters: params) { _, err in
+                    procErr = err
+                    sem.signal()
+                }
+                sem.wait()
+                if procErr == nil && fromRGBAHalf(midHalf, into: midPB) {
+                    return midPB
+                }
+                if let e = procErr {
+                    fputs("warn: VTFrameProcessor frame \(midOutIdx) failed (\(e)); using blend fallback\n", stderr)
+                }
+            }
         }
     }
     // Fallback: fast 50/50 BGRA average if VTFrameProcessor unavailable
@@ -435,6 +476,7 @@ rgbData.withUnsafeBytes { rawBuf in
     }
 
     var prevPB: CVPixelBuffer? = nil
+    var prevHalfPB: CVPixelBuffer? = nil
     var outIdx = 0
     for fIdx in 0..<numInFrames {
         readyCond.lock()
@@ -453,8 +495,11 @@ rgbData.withUnsafeBytes { rawBuf in
         readyCond.unlock()
 
         if interpFactor == 2 {
+            let curHalfPB = toRGBAHalf(curPB)
             if let prev = prevPB {
                 let midPB = synthesizeMidpoint(
+                    prevHalf: prevHalfPB,
+                    nextHalf: curHalfPB,
                     prev: prev,
                     next: curPB,
                     prevOutIdx: outIdx - 1,
@@ -467,6 +512,7 @@ rgbData.withUnsafeBytes { rawBuf in
             appendFrame(curPB, outIdx: outIdx)
             outIdx += 1
             prevPB = curPB
+            prevHalfPB = curHalfPB
         } else {
             appendFrame(curPB, outIdx: outIdx)
             outIdx += 1
