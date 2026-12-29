@@ -623,6 +623,26 @@ impl Dist {
         }
     }
 
+    /// Global element-wise FP32 sum across all ranks (used by synchronized TeaCache).
+    pub fn all_sum_f32(&self, vals: &[f32]) -> Result<Vec<f32>, Exception> {
+        match &self.backend {
+            DistBackend::Single => Ok(vals.to_vec()),
+            DistBackend::Jaccl(g) => {
+                let arr = Array::from_slice(vals, &[vals.len() as i32]);
+                let s = g.all_sum(&arr)?;
+                s.eval()?;
+                Ok(s.as_slice::<f32>().to_vec())
+            }
+            DistBackend::Tcp(m) => {
+                let arr = Array::from_slice(vals, &[1, vals.len() as i32]);
+                let gathered = m.all_gather(&arr)?;
+                let summed = gathered.sum_axis(0, false)?;
+                summed.eval()?;
+                Ok(summed.as_slice::<f32>().to_vec())
+            }
+        }
+    }
+
     pub fn broadcast_from_rank0(
         &self,
         x_opt: Option<&Array>,

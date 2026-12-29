@@ -165,6 +165,7 @@ fn fold_weight_norm(w: &HashMap<String, Array>, prefix: &str) -> Result<Array, E
 struct WnConv1d {
     weight: Array, // [C_out, K, C_in]
     bias: Option<Array>,
+    stride: i32,
     padding: i32,
     dilation: i32,
 }
@@ -173,6 +174,7 @@ impl WnConv1d {
     fn load(
         w: &HashMap<String, Array>,
         prefix: &str,
+        stride: i32,
         padding: i32,
         dilation: i32,
         has_bias: bool,
@@ -190,11 +192,11 @@ impl WnConv1d {
         } else {
             None
         };
-        Ok(Self { weight, bias, padding, dilation })
+        Ok(Self { weight, bias, stride, padding, dilation })
     }
 
     fn forward(&self, x: &Array) -> Result<Array, Exception> {
-        let y = conv1d(x, &self.weight, 1, self.padding, self.dilation, 1)?;
+        let y = conv1d(x, &self.weight, self.stride, self.padding, self.dilation, 1)?;
         match self.bias {
             Some(ref b) => y.add(b),
             None => Ok(y),
@@ -241,9 +243,9 @@ impl ResidualUnit {
         let pad = (dilation * (7 - 1)) / 2;
         Ok(Self {
             act1: SnakeBeta::load(w, &format!("{prefix}.layers.0"))?,
-            conv1: WnConv1d::load(w, &format!("{prefix}.layers.1"), pad, dilation, true)?,
+            conv1: WnConv1d::load(w, &format!("{prefix}.layers.1"), 1, pad, dilation, true)?,
             act2: SnakeBeta::load(w, &format!("{prefix}.layers.2"))?,
-            conv2: WnConv1d::load(w, &format!("{prefix}.layers.3"), 0, 1, true)?,
+            conv2: WnConv1d::load(w, &format!("{prefix}.layers.3"), 1, 0, 1, true)?,
         })
     }
 
@@ -329,14 +331,14 @@ impl EarVaeDecoder {
             transformer_layers.push(EarTransformerBlock::load(&w, &format!("transformers.layers.{i}"))?);
         }
 
-        let conv_in = WnConv1d::load(&w, "decoder.layers.0", 3, 1, true)?;
+        let conv_in = WnConv1d::load(&w, "decoder.layers.0", 1, 3, 1, true)?;
         let strides = [8i32, 4, 4, 4, 2];
         let mut blocks = Vec::with_capacity(strides.len());
         for (idx, &stride) in strides.iter().enumerate() {
             blocks.push(DecoderBlock::load(&w, &format!("decoder.layers.{}", idx + 1), stride)?);
         }
         let act_out = SnakeBeta::load(&w, "decoder.layers.6")?;
-        let conv_out = WnConv1d::load(&w, "decoder.layers.7", 3, 1, false)?;
+        let conv_out = WnConv1d::load(&w, "decoder.layers.7", 1, 3, 1, false)?;
 
         Ok(Self {
             mean,
@@ -413,6 +415,229 @@ pub fn write_wav_stereo_i16<P: AsRef<Path>>(path: P, samples_s2: &[f32], sample_
     Ok(())
 }
 
+struct EncoderBlock {
+    res1: ResidualUnit,
+    res3: ResidualUnit,
+    res9: ResidualUnit,
+    act: SnakeBeta,
+    down: WnConv1d,
+}
+
+impl EncoderBlock {
+    fn load(w: &HashMap<String, Array>, prefix: &str, stride: i32) -> Result<Self, Exception> {
+        let pad = (stride + 1) / 2; // math.ceil(stride / 2)
+        Ok(Self {
+            res1: ResidualUnit::load(w, &format!("{prefix}.layers.0"), 1)?,
+            res3: ResidualUnit::load(w, &format!("{prefix}.layers.1"), 3)?,
+            res9: ResidualUnit::load(w, &format!("{prefix}.layers.2"), 9)?,
+            act: SnakeBeta::load(w, &format!("{prefix}.layers.3"))?,
+            down: WnConv1d::load(w, &format!("{prefix}.layers.4"), stride, pad, 1, true)?,
+        })
+    }
+
+    fn forward(&self, x: &Array) -> Result<Array, Exception> {
+        let h = self.res1.forward(x)?;
+        let h = self.res3.forward(&h)?;
+        let h = self.res9.forward(&h)?;
+        let h = self.act.forward(&h)?;
+        self.down.forward(&h)
+    }
+}
+
+/// Pure Rust OminiX-MLX `εar-VAE` 44.1 kHz stereo audio encoder (`[S, 2]` -> `[S / 1024, 64]`).
+/// Matches `MAGI-2-ref/inference/model/ear_vae.py::AudioVAE.encode` verbatim.
+pub struct EarVaeEncoder {
+    mean: Array, // [1, 1, 64]
+    std: Array,  // [1, 1, 64]
+    conv_in: WnConv1d,
+    blocks: Vec<EncoderBlock>,
+    act_out: SnakeBeta,
+    conv_out: WnConv1d,
+}
+
+impl EarVaeEncoder {
+    pub const SAMPLE_RATE: u32 = 44100;
+    pub const HOP_LENGTH: usize = 1024;
+
+    pub fn load<P1: AsRef<Path>, P2: AsRef<Path>>(
+        weights_safetensors: P1,
+        stats_safetensors: P2,
+    ) -> Result<Self, Exception> {
+        let w = Array::load_safetensors(weights_safetensors.as_ref())
+            .map_err(|e| Exception::custom(format!("load ear_vae weights: {e:?}")))?;
+        let stats = Array::load_safetensors(stats_safetensors.as_ref())
+            .map_err(|e| Exception::custom(format!("load audio_latent_stats: {e:?}")))?;
+
+        let mean = stats
+            .get("mean")
+            .ok_or_else(|| Exception::custom("missing audio mean"))?
+            .as_dtype(Dtype::Float32)?
+            .reshape(&[1, 1, 64])?;
+        let std = stats
+            .get("std")
+            .ok_or_else(|| Exception::custom("missing audio std"))?
+            .as_dtype(Dtype::Float32)?
+            .reshape(&[1, 1, 64])?;
+
+        let conv_in = WnConv1d::load(&w, "encoder.layers.0", 1, 3, 1, true)?;
+        let strides = [2i32, 4, 4, 4, 8];
+        let mut blocks = Vec::with_capacity(strides.len());
+        for (idx, &stride) in strides.iter().enumerate() {
+            blocks.push(EncoderBlock::load(&w, &format!("encoder.layers.{}", idx + 1), stride)?);
+        }
+        let act_out = SnakeBeta::load(&w, "encoder.layers.6")?;
+        let conv_out = WnConv1d::load(&w, "encoder.layers.7", 1, 1, 1, true)?;
+
+        Ok(Self {
+            mean,
+            std,
+            conv_in,
+            blocks,
+            act_out,
+            conv_out,
+        })
+    }
+
+    /// Encode stereo 44.1 kHz waveform `[S, 2]` FP32 (in `[-1, 1]`) -> `[ceil(S/1024), 64]` normalized MAGI-2 latents.
+    pub fn encode(&self, wav_s2: &Array) -> Result<Array, Exception> {
+        let s = wav_s2.shape()[0];
+        let rem = s % (Self::HOP_LENGTH as i32);
+        let x = if rem != 0 {
+            let pad_n = (Self::HOP_LENGTH as i32) - rem;
+            let z = mlx_rs::ops::zeros::<f32>(&[pad_n, 2])?;
+            concatenate_axis(&[&wav_s2.as_dtype(Dtype::Float32)?, &z], 0)?
+        } else {
+            wav_s2.as_dtype(Dtype::Float32)?
+        };
+        let s_pad = x.shape()[0];
+        let mut h = self.conv_in.forward(&x.reshape(&[1, s_pad, 2])?)?;
+        for blk in &self.blocks {
+            h = blk.forward(&h)?;
+        }
+        h = self.act_out.forward(&h)?;
+        let stats_out = self.conv_out.forward(&h)?; // [1, A, 128]
+        let post_mean = stats_out.index((.., .., ..64));
+        let norm = post_mean.subtract(&self.mean)?.divide(&self.std)?;
+        let a = norm.shape()[1];
+        let out = norm.reshape(&[a, 64])?.contiguous()?;
+        out.eval()?;
+        Ok(out)
+    }
+
+    /// Load an audio file (WAV directly or any audio/video container via `ffmpeg`/`afconvert` at 44.1 kHz stereo,
+    /// capped at 30s) and encode into `[A, 64]` normalized MAGI-2 audio latents.
+    pub fn encode_audio_file<P: AsRef<Path>>(&self, path: P) -> Result<Array, Exception> {
+        let wav = load_audio_44k_stereo_f32(path, 30.0)?;
+        self.encode(&wav)
+    }
+}
+
+/// Read an audio file (or audio track of a video) into `[S, 2]` FP32 stereo at 44.1 kHz (capped to `max_seconds`).
+/// Uses fast direct WAV reader when input is already a 44.1 kHz 16-bit PCM WAV, and falls back to `ffmpeg`/`afconvert`.
+pub fn load_audio_44k_stereo_f32<P: AsRef<Path>>(path: P, max_seconds: f64) -> Result<Array, Exception> {
+    let p = path.as_ref();
+    if let Ok(samples) = try_read_wav_44k_pcm16(p, max_seconds) {
+        let frames = (samples.len() / 2) as i32;
+        return Ok(Array::from_slice(&samples, &[frames, 2]));
+    }
+    // Decode/resample via ffmpeg (or macOS afconvert fallback to temp WAV)
+    let p_str = p.to_string_lossy().to_string();
+    let ffmpeg = if Path::new("/opt/homebrew/bin/ffmpeg").exists() {
+        "/opt/homebrew/bin/ffmpeg"
+    } else {
+        "ffmpeg"
+    };
+    if let Ok(out) = std::process::Command::new(ffmpeg)
+        .args([
+            "-hide_banner", "-loglevel", "error",
+            "-t", &format!("{max_seconds}"),
+            "-i", &p_str,
+            "-vn", "-ac", "2", "-ar", "44100",
+            "-f", "f32le", "pipe:1",
+        ])
+        .output()
+    {
+        if out.status.success() && out.stdout.len() >= 8 {
+            let n_floats = out.stdout.len() / 4;
+            let mut vals = Vec::with_capacity(n_floats);
+            for chunk in out.stdout.chunks_exact(4) {
+                vals.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            let frames = (vals.len() / 2) as i32;
+            return Ok(Array::from_slice(&vals[..(frames as usize * 2)], &[frames, 2]));
+        }
+    }
+    // macOS built-in afconvert fallback (works even without ffmpeg installed!)
+    let tmp_wav = format!("/tmp/magi2_aud_{}.wav", std::process::id());
+    let st = std::process::Command::new("/usr/bin/afconvert")
+        .args(["-f", "WAVE", "-d", "LEI16@44100", "-c", "2", &p_str, &tmp_wav])
+        .status()
+        .map_err(|e| Exception::custom(format!("afconvert {p_str}: {e}")))?;
+    if !st.success() {
+        return Err(Exception::custom(format!("failed to decode audio from {p_str}")));
+    }
+    let samples = try_read_wav_44k_pcm16(Path::new(&tmp_wav), max_seconds)
+        .map_err(|e| Exception::custom(format!("read converted wav {tmp_wav}: {e}")))?;
+    let _ = std::fs::remove_file(&tmp_wav);
+    let frames = (samples.len() / 2) as i32;
+    Ok(Array::from_slice(&samples, &[frames, 2]))
+}
+
+fn try_read_wav_44k_pcm16(path: &Path, max_seconds: f64) -> Result<Vec<f32>, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("not a RIFF/WAVE file".into());
+    }
+    let mut off = 12usize;
+    let mut fmt_audio: u16 = 0;
+    let mut channels: u16 = 0;
+    let mut sample_rate: u32 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut data_slice: Option<&[u8]> = None;
+    while off + 8 <= bytes.len() {
+        let id = &bytes[off..off + 4];
+        let sz = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]) as usize;
+        let body_start = off + 8;
+        let body_end = (body_start + sz).min(bytes.len());
+        if id == b"fmt " && sz >= 16 {
+            fmt_audio = u16::from_le_bytes([bytes[body_start], bytes[body_start + 1]]);
+            channels = u16::from_le_bytes([bytes[body_start + 2], bytes[body_start + 3]]);
+            sample_rate = u32::from_le_bytes([
+                bytes[body_start + 4],
+                bytes[body_start + 5],
+                bytes[body_start + 6],
+                bytes[body_start + 7],
+            ]);
+            bits_per_sample = u16::from_le_bytes([bytes[body_start + 14], bytes[body_start + 15]]);
+        } else if id == b"data" {
+            data_slice = Some(&bytes[body_start..body_end]);
+        }
+        off = body_start + sz + (sz & 1);
+    }
+    if fmt_audio != 1 || sample_rate != 44100 || bits_per_sample != 16 || (channels != 1 && channels != 2) {
+        return Err(format!(
+            "unsupported wav format fmt={fmt_audio} sr={sample_rate} bps={bits_per_sample} ch={channels}"
+        ));
+    }
+    let data = data_slice.ok_or_else(|| "missing data chunk".to_string())?;
+    let max_frames = (max_seconds * 44100.0).ceil() as usize;
+    let frame_bytes = (channels as usize) * 2;
+    let n_frames = (data.len() / frame_bytes).min(max_frames);
+    let mut out = Vec::with_capacity(n_frames * 2);
+    for f in 0..n_frames {
+        let base = f * frame_bytes;
+        let l = i16::from_le_bytes([data[base], data[base + 1]]) as f32 / 32768.0;
+        let r = if channels == 2 {
+            i16::from_le_bytes([data[base + 2], data[base + 3]]) as f32 / 32768.0
+        } else {
+            l
+        };
+        out.push(l);
+        out.push(r);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,6 +667,55 @@ mod tests {
         let rms = (vals.iter().map(|v| v * v).sum::<f32>() / vals.len() as f32).sqrt();
         eprintln!("EAR_VAE output rms={rms:.4}");
         assert!(rms > 0.001 && rms < 10.0, "unexpected EAR_VAE rms={rms}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_ear_vae_encoder_decoder_roundtrip() -> Result<(), Exception> {
+        let w_path = "/Users/Shared/models/MAGI-2-NVFP4/ear_vae/ear_vae_44k.safetensors";
+        let s_path = "/Users/Shared/models/MAGI-2-NVFP4/audio_latent_stats.safetensors";
+        let wav_path = "/Users/Shared/models/MAGI-2-NVFP4/out_beach_540p_5s.wav";
+        if !Path::new(w_path).exists() || !Path::new(s_path).exists() {
+            eprintln!("skipping EAR_VAE encoder roundtrip (weights absent)");
+            return Ok(());
+        }
+        let enc = EarVaeEncoder::load(w_path, s_path)?;
+        let dec = EarVaeDecoder::load(w_path, s_path)?;
+        let wav = if Path::new(wav_path).exists() {
+            load_audio_44k_stereo_f32(wav_path, 2.0)?
+        } else {
+            // Stereo 440 Hz + 660 Hz test tone (16384 samples = 16 latents)
+            let n = 16384usize;
+            let mut v = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let t = (i as f32) / 44100.0;
+                v.push(0.3 * (2.0 * std::f32::consts::PI * 440.0 * t).sin());
+                v.push(0.3 * (2.0 * std::f32::consts::PI * 660.0 * t).sin());
+            }
+            Array::from_slice(&v, &[n as i32, 2])
+        };
+
+        let t0 = Instant::now();
+        let lat = enc.encode(&wav)?;
+        let enc_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let rec = dec.decode(&lat)?;
+        rec.eval()?;
+
+        let lat_s = lat.as_slice::<f32>();
+        let lat_rms = (lat_s.iter().map(|v| v * v).sum::<f32>() / (lat_s.len() as f32)).sqrt();
+        assert!(lat_s.iter().all(|v| v.is_finite()), "EAR_VAE encoder non-finite");
+        assert!(lat_rms > 0.1 && lat_rms < 5.0, "unexpected normalized audio latent rms={lat_rms}");
+
+        let a = wav.as_slice::<f32>();
+        let b = rec.as_slice::<f32>();
+        let m = a.len().min(b.len());
+        let rms_in = (a[..m].iter().map(|v| v * v).sum::<f32>() / (m as f32)).sqrt();
+        let rms_out = (b[..m].iter().map(|v| v * v).sum::<f32>() / (m as f32)).sqrt();
+        eprintln!(
+            "[EarVaeEncoder -> EarVaeDecoder] wav={:?} -> lat={:?} (rms={lat_rms:.3}) in {enc_ms:.1}ms, rms_in={rms_in:.4}, rms_out={rms_out:.4}",
+            wav.shape(), lat.shape()
+        );
+        assert!(rms_out > rms_in * 0.4 && rms_out < rms_in * 2.5, "roundtrip energy mismatch");
         Ok(())
     }
 }

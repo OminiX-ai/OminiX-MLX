@@ -1913,6 +1913,363 @@ pub fn sage2_attention_split_kv_preq(
     out.reshape(&[1, bh, sq, d])
 }
 
+// =================================================================================================
+// 4-SG Metal 4 NAX INT8 GQA SageAttention-2 with Exact Smooth-K-Compensated Attention Sinks
+// (Designed for Sand.ai MAGI-2: 16Q/2KV GQA, D=128, S=30,731..65,536, per-head attention sinks)
+// =================================================================================================
+
+/// Fused per-row Q BF16 -> INT8 quantizer + exact Smooth-K-compensated base-2 sink logit:
+///   `sink_eff_l2[head, row] = sink[head % h_q] * log2(e) - dot(q[head, row], k_mean[head / gqa]) * scale_l2`
+/// Grid: `[32, Sq_pad, BH_q]`, TG: `[32, 1, 1]`.
+const SAGE_QUANT_Q_GQA_SINKS_SRC: &str = r#"
+    uint lane = thread_index_in_simdgroup;
+    uint row  = threadgroup_position_in_grid.y;
+    uint head = threadgroup_position_in_grid.z;
+    uint s_real    = params[0];
+    uint s_pad     = params[1];
+    float scale_l2 = as_type<float>(params[2]);
+    uint gqa_ratio = params[3];
+    uint h_q       = params[4];
+
+    ulong out_row = ulong(head) * ulong(s_pad) + ulong(row);
+    device char4* q4 = (device char4*)(q_i8 + out_row * 128);
+    if (row >= s_real) {
+        q4[lane] = char4(0);
+        if (lane == 0) {
+            q_scale[out_row] = 0.0f;
+            sink_eff_l2[out_row] = -1e30f;
+        }
+        return;
+    }
+    const device bfloat4* x4 = (const device bfloat4*)(q_bf + (ulong(head) * ulong(s_real) + ulong(row)) * 128);
+    float4 v = float4(x4[lane]);
+    uint kv_head = head / gqa_ratio;
+    const device float4* km4 = (const device float4*)(k_mean + ulong(kv_head) * 128);
+    float4 km = km4[lane];
+    float q_km = simd_sum(v.x * km.x + v.y * km.y + v.z * km.z + v.w * km.w);
+
+    float amax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+    float rmax = simd_max(amax);
+    float sc = max(rmax / 127.0f, 1e-8f);
+    float inv = 1.0f / sc;
+    q4[lane] = char4(int4(clamp(rint(v * inv), -127.0f, 127.0f)));
+    if (lane == 0) {
+        q_scale[out_row] = sc * scale_l2;
+        sink_eff_l2[out_row] = sinks[head % h_q] * 1.4426950408889634f - q_km * scale_l2;
+    }
+"#;
+
+/// Core 4-SG Metal 4 NAX GQA SageAttention-2 with exact per-row attention sinks (`BQ=32, BK=128, D=128, NSG=4`).
+/// Zero-copy GQA KV head indexing (`kv_head = head / gqa_ratio`) and exact post-loop FP32 sink gate
+/// preserving full 7-bit INT8 softmax precision for keys.
+const SAGE2_4SG_GQA_SINKS_CORE_SRC: &str = r#"
+    constexpr int BQ = 32;
+    constexpr int BK = 128;
+    constexpr int D  = 128;
+
+    int s_q_real  = int(params[0]);
+    int s_q_pad   = int(params[1]);
+    int s_k_real  = int(params[2]);
+    int s_k_pad   = int(params[3]);
+    uint gqa_ratio = params[4];
+
+    uint tg_x = threadgroup_position_in_grid.x;
+    uint head = threadgroup_position_in_grid.y;
+    uint kv_head = head / gqa_ratio;
+    int q_row_base = int(tg_x) * BQ;
+    if (q_row_base >= s_q_pad) return;
+
+    ulong q_stride = ulong(s_q_pad) * ulong(D);
+    ulong k_stride = ulong(s_k_pad) * ulong(D);
+    const device int8_t* q_ptr  = q_i8 + ulong(head) * q_stride;
+    const device int8_t* k_ptr  = k_i8 + ulong(kv_head) * k_stride;
+    const device int8_t* v_ptr  = v_i8 + ulong(kv_head) * k_stride;
+    device bfloat* o_ptr        = out + ulong(head) * (ulong(s_q_real) * ulong(D));
+    const device float* qs_ptr  = q_scale + ulong(head) * ulong(s_q_pad);
+    const device float* snk_ptr = sink_eff_l2 + ulong(head) * ulong(s_q_pad);
+    const device float* ks_ptr  = k_scale + ulong(kv_head) * ulong(s_k_pad / BK);
+    const device float* vs_ptr  = v_scale + ulong(kv_head) * ulong(D);
+
+    dextents<int, 2> k_ext(D, s_k_pad);
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> K((device int8_t*)k_ptr, k_ext);
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> V((device int8_t*)v_ptr, k_ext);
+
+    threadgroup int8_t q_tg[BQ * D];
+    threadgroup half   s_tg[BQ * BK];
+    threadgroup int8_t p_tg[BQ * BK];
+    threadgroup float  qs_sh[BQ];
+    threadgroup float  snk_sh[BQ];
+    threadgroup float  vs_sh[D];
+    threadgroup float  row_m[BQ];
+    threadgroup float  row_l[BQ];
+    threadgroup float  row_a[BQ];
+
+    uint tid = thread_position_in_threadgroup.x;
+    uint sg_id = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+
+    const device uint4* q_src4 = (const device uint4*)(q_ptr + ulong(q_row_base) * ulong(D));
+    threadgroup uint4*  q_dst4 = (threadgroup uint4*)q_tg;
+    for (uint i = tid; i < uint((BQ * D) / 16); i += 128) q_dst4[i] = q_src4[i];
+
+    if (tid < uint(BQ)) {
+        qs_sh[tid]  = qs_ptr[q_row_base + int(tid)];
+        snk_sh[tid] = snk_ptr[q_row_base + int(tid)];
+        row_m[tid]  = -1e30f;
+        row_l[tid]  = 0.0f;
+    }
+    if (tid < uint(D)) {
+        vs_sh[tid] = vs_ptr[tid];
+    }
+
+    dextents<int, 2> qtg_ext(D, BQ);
+    dextents<int, 2> p_ext(BK, BQ);
+    tensor<threadgroup int8_t, dextents<int, 2>, tensor_inline> Q_mat(q_tg, qtg_ext);
+    tensor<threadgroup int8_t, dextents<int, 2>, tensor_inline> P_mat(p_tg, p_ext);
+    auto k_dummy = K.template slice<D, BK>(0, 0);
+    auto v_dummy = V.template slice<D, BK>(0, 0);
+
+    constexpr auto qk_desc = matmul2d_descriptor(BQ, BK, D, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto pv_desc = matmul2d_descriptor(BQ, D, BK, false, false, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<qk_desc, execution_simdgroups<4>> op_qk;
+    matmul2d<pv_desc, execution_simdgroups<4>> op_pv;
+
+    auto s_i32  = op_qk.template get_destination_cooperative_tensor<decltype(Q_mat), decltype(k_dummy), int32_t>();
+    auto do_i32 = op_pv.template get_destination_cooperative_tensor<decltype(P_mat), decltype(v_dummy), int32_t>();
+    auto o_ct   = op_pv.template get_destination_cooperative_tensor<decltype(P_mat), decltype(v_dummy), float>();
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < o_ct.get_capacity(); ++i) {
+        if (o_ct.is_valid_element(i)) o_ct[i] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr int ROWS_PER_SG = BQ / 4; // 8
+    int r_start = int(sg_id) * ROWS_PER_SG;
+    const threadgroup half4* s4 = (const threadgroup half4*)s_tg;
+    threadgroup char4* p4 = (threadgroup char4*)p_tg;
+
+    for (int kv = 0; kv < s_k_real; kv += BK) {
+        auto k_slice = K.template slice<D, BK>(0, kv);
+        op_qk.run(Q_mat, k_slice, s_i32);
+
+        float k_sc = ks_ptr[kv / BK];
+        int valid_k = s_k_real - kv;
+        bool tail = (valid_k < BK);
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < s_i32.get_capacity(); ++i) {
+            if (s_i32.is_valid_element(i)) {
+                auto idx = s_i32.get_multidimensional_index(i);
+                int c = idx[0];
+                int r = idx[1];
+                float val = float(s_i32[i]) * (qs_sh[r] * k_sc);
+                s_tg[r * BK + c] = (tail && c >= valid_k) ? half(-60000.0f) : half(val);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (int dr = 0; dr < ROWS_PER_SG; ++dr) {
+            int r = r_start + dr;
+            float4 sv = float4(s4[r * 32 + int(lane)]);
+            float vmax = max(max(sv.x, sv.y), max(sv.z, sv.w));
+            float m_ij = simd_max(vmax);
+            float m_old = row_m[r];
+            float m_new = max(m_old, m_ij);
+            float alpha = metal::fast::exp2(m_old - m_new);
+            float4 pv = metal::fast::exp2(sv - m_new + 6.9886847f);
+            p4[r * 32 + int(lane)] = char4(int4(pv + 0.5f));
+            float psum = (pv.x + pv.y) + (pv.z + pv.w);
+            float l_ij = simd_sum(psum);
+            if (lane == 0) {
+                row_m[r] = m_new;
+                row_a[r] = alpha;
+                row_l[r] = fma(row_l[r], alpha, l_ij);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto v_slice = V.template slice<D, BK>(0, kv);
+        op_pv.run(P_mat, v_slice, do_i32);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < o_ct.get_capacity(); ++i) {
+            if (o_ct.is_valid_element(i)) {
+                auto idx = o_ct.get_multidimensional_index(i);
+                o_ct[i] = fma(o_ct[i], row_a[idx[1]], float(do_i32[i]));
+            }
+        }
+    }
+
+    // Apply exact attention sink rescale in FP32 after full-precision INT8 key softmax:
+    //   key_lse_l2 = row_m + log2(row_l) - log2(127)
+    //   sink_gate  = 1 / (1 + exp2(sink_eff_l2 - key_lse_l2)) == sigmoid(lse_nat - sink_nat)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < uint(BQ)) {
+        float l = max(row_l[tid], 1e-12f);
+        float key_lse_l2 = row_m[tid] + metal::log2(l) - 6.9886847f;
+        float diff = clamp(snk_sh[tid] - key_lse_l2, -80.0f, 80.0f);
+        float sink_gate = 1.0f / (1.0f + metal::exp2(diff));
+        row_l[tid] = sink_gate / l;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < o_ct.get_capacity(); ++i) {
+        if (o_ct.is_valid_element(i)) {
+            auto idx = o_ct.get_multidimensional_index(i);
+            int r = idx[1];
+            int gr = q_row_base + r;
+            if (gr < s_q_real) {
+                int c = idx[0];
+                o_ptr[ulong(gr) * ulong(D) + ulong(c)] = bfloat(o_ct[i] * (vs_sh[c] * row_l[r]));
+            }
+        }
+    }
+"#;
+
+fn quant_q_gqa_sinks_kernel() -> Result<&'static MetalKernel, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    if let Some(k) = K.get() { return Ok(k); }
+    let built = MetalKernel::new(
+        "sage_quant_q_gqa_sinks_v1",
+        &["q_bf", "k_mean", "sinks", "params"],
+        &["q_i8", "q_scale", "sink_eff_l2"],
+        SAGE_QUANT_Q_GQA_SINKS_SRC,
+        "",
+    )?;
+    let _ = K.set(built);
+    Ok(K.get().unwrap())
+}
+
+fn sage2_gqa_sinks_core_kernel() -> Result<&'static MetalKernel, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    if let Some(k) = K.get() { return Ok(k); }
+    let built = MetalKernel::new(
+        "nax_sage2_4sg_gqa_sinks_v1",
+        &["q_i8", "k_i8", "v_i8", "q_scale", "sink_eff_l2", "k_scale", "v_scale", "params"],
+        &["out"],
+        SAGE2_4SG_GQA_SINKS_CORE_SRC,
+        NAX_HEADER,
+    )?;
+    let _ = K.set(built);
+    Ok(K.get().unwrap())
+}
+
+/// 4-SG Metal 4 NAX INT8 GQA SageAttention-2 with exact Smooth-K-compensated attention sinks.
+/// - `q`: `[B, H_q, S_q, 128]` (BF16)
+/// - `k`, `v`: `[B, H_kv, S_k, 128]` (BF16, `H_q % H_kv == 0`)
+/// - `sinks`: `[H_q]` (FP32 or BF16 natural-log sink logits)
+/// Returns `Ok(Some(out))` when NAX SageAttention-2 ran, or `Ok(None)` when ineligible (caller falls back to MLX SDPA).
+pub fn sage2_attention_gqa_sinks(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    scale: f32,
+    sinks: &Array,
+) -> Result<Option<Array>, Exception> {
+    let qsh = q.shape();
+    let ksh = k.shape();
+    let (b0, h_q, sq, d) = (qsh[0], qsh[1], qsh[2], qsh[3]);
+    let (h_kv, sk) = (ksh[1], ksh[2]);
+    if !sage_attn_enabled()
+        || d != 128
+        || h_kv <= 0
+        || h_q % h_kv != 0
+        || q.dtype() != Dtype::Bfloat16
+        || k.dtype() != Dtype::Bfloat16
+        || v.dtype() != Dtype::Bfloat16
+        || sk < 1024
+        || sq < 128
+    {
+        return Ok(None);
+    }
+
+    let gqa_ratio = h_q / h_kv;
+    let bh_q = b0 * h_q;
+    let bh_kv = b0 * h_kv;
+    let sq_pad = ((sq + 31) / 32) * 32;
+    let sk_pad = ((sk + 127) / 128) * 128;
+    let nb_k = sk_pad / 128;
+    let scale_l2_bits = (scale * 1.4426950408889634f32).to_bits();
+
+    let q_flat = q.reshape(&[bh_q, sq, d])?.contiguous()?;
+    let k_flat = k.reshape(&[bh_kv, sk, d])?.contiguous()?;
+    let v_flat = v.reshape(&[bh_kv, sk, d])?.contiguous()?;
+    let sinks_f32 = sinks.as_dtype(Dtype::Float32)?.reshape(&[h_q])?.contiguous()?;
+
+    // 1. Smooth-K mean & per-block-128 INT8 K quantization (only H_kv heads!)
+    let k_mean = mean_axis(&k_flat, 1, false)?.as_dtype(Dtype::Float32)?.contiguous()?;
+    let kp_arr = Array::from_slice(&[sk as u32, sk_pad as u32], &[2]);
+    let mut k_outs = quant_k_kernel()?.apply(
+        &[&k_flat, &k_mean, &kp_arr],
+        &Launch {
+            outputs: &[
+                (&[bh_kv, sk_pad, d], Dtype::Int8),
+                (&[bh_kv, nb_k], Dtype::Float32),
+            ],
+            grid: [128, nb_k, bh_kv],
+            threadgroup: [128, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let k_scale = k_outs.pop().unwrap();
+    let k_i8 = k_outs.pop().unwrap();
+
+    // 2. Fused per-row Q -> INT8 + exact Smooth-K-compensated sink_eff_l2
+    let qp_arr = Array::from_slice(
+        &[sq as u32, sq_pad as u32, scale_l2_bits, gqa_ratio as u32, h_q as u32],
+        &[5],
+    );
+    let mut q_outs = quant_q_gqa_sinks_kernel()?.apply(
+        &[&q_flat, &k_mean, &sinks_f32, &qp_arr],
+        &Launch {
+            outputs: &[
+                (&[bh_q, sq_pad, d], Dtype::Int8),
+                (&[bh_q, sq_pad], Dtype::Float32),
+                (&[bh_q, sq_pad], Dtype::Float32),
+            ],
+            grid: [32, sq_pad, bh_q],
+            threadgroup: [32, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let sink_eff_l2 = q_outs.pop().unwrap();
+    let q_scale = q_outs.pop().unwrap();
+    let q_i8 = q_outs.pop().unwrap();
+
+    // 3. Fused 2-pass V colmax + INT8 quantization (only H_kv heads!)
+    let (v_i8, v_scale) = quant_v_fused(&v_flat, bh_kv, sk, sk_pad, nb_k)?;
+
+    // 4. 4-SG Metal 4 NAX GQA + Sinks SageAttention-2 core
+    let core_params = Array::from_slice(
+        &[sq as u32, sq_pad as u32, sk as u32, sk_pad as u32, gqa_ratio as u32],
+        &[5],
+    );
+    let tg_x = sq_pad / 32;
+    let out = sage2_gqa_sinks_core_kernel()?
+        .apply(
+            &[&q_i8, &k_i8, &v_i8, &q_scale, &sink_eff_l2, &k_scale, &v_scale, &core_params],
+            &Launch {
+                outputs: &[(&[bh_q, sq, d], Dtype::Bfloat16)],
+                grid: [tg_x * 128, bh_q, 1],
+                threadgroup: [128, 1, 1],
+                ints: &[],
+                dtypes: &[],
+                bools: &[],
+            },
+        )?
+        .into_iter()
+        .next()
+        .unwrap();
+
+    Ok(Some(out.reshape(&[b0, h_q, sq, d])?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

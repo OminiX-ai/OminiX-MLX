@@ -1,59 +1,65 @@
 # `magi2-mlx` — 4-Mac Apple Silicon Engine for Sand.ai MAGI-2 (482B NVFP4)
 
-Native Rust / Metal 4 NAX OminiX-MLX engine for **Sand.ai MAGI-2** (482B total / ~27B active Multi-Head MoE unified video + 44.1 kHz stereo audio diffusion transformer), executing **`DAGroup-PKU/RBA-MAGI-2-NVFP4`** across 4× Mac Studio M5 Ultra (`4 × 256 GiB`).
+Native Rust / Metal 4 NAX OminiX-MLX engine for **Sand.ai MAGI-2** (482B total / ~27B active Multi-Head MoE unified video + 44.1 kHz stereo audio diffusion transformer), executing **`DAGroup-PKU/RBA-MAGI-2-NVFP4`** across 4× Mac Studio M5 Ultra (`4 × 256 GiB`) with T2V, I2V (`--image`), R2V (`--ref-groups`), Metal 4 NAX INT8 GQA SageAttention-2, 4-Mac synchronized TeaCache, and a persistent HTTP resident daemon (`magi2-daemon` on `:8026`).
 
-## Verified End-to-End Benchmarks (4× Apple M5 Ultra, `540p 16:9` `896×512`, `5.0s @ 12.5fps`, `30,732` tokens, 16 steps)
+## Verified End-to-End Benchmarks (4× Apple M5 Ultra, `540p 16:9` `896×512`, `12.5 fps`, 16 steps)
 
-| Stage | Details | Measured Latency |
+| Mode / Stage | Details | Measured Latency |
 |---|---|---|
-| **1. Text Encoder** | Local MLX `Qwen3.5-27B-8bit` (Layer 61 / `hidden_states[-3]`) | `3.08s` load + `1.22s` encode |
-| **2. 482B NVFP4 DiT Load** | 40 layers (`35 GiB` BF16 + `61 GiB` EP=4 NVFP4/Mac) | `13.03s` across 4 Macs |
-| **3. Per-Layer Compute (idle M5 Ultra)** | SDPA `101ms` + 4-head fused NVFP4 MoE `127ms` (microbench `27.3ms`) + QKV/Proj `37ms` + dual-wire RDMA `jaccl_a2a` `2.3ms` (`87.1 GB/s`) | `~265 ms/layer` (`~11–13s/step` unloaded; `~36.5s/step` with `ms002–004` at 100% external renderer load) |
-| **4. Video Decode (`TurboVAED`)** | Pure Rust MLX 3D Conv (`[48, 17, 32, 56]` → `65×512×896`) | `6.93s` |
-| **5. Audio Decode (`EAR_VAE`)** | Pure Rust MLX + fused Metal `SnakeBeta` (`[224, 64]` → `5.20s` 44.1 kHz stereo) | `0.20s` |
-| **6. VideoToolbox H.264 + AAC Mux** | Single-pass NEON + VideoToolbox (`mux_mp4_44k`) | `0.54s` |
-| **Memory Footprint (Resident BF16 + NVFP4)** | `~96 GiB/Mac` weights + `~32 GiB` MLX buffer cache (`~135 GiB` wired on `ms001`, `~117 GiB` headroom) | Verified 0 compressor pressure |
+| **T2V 5.0s Baseline (Exact 16-step BF16 SDPA)** | `30,732` tokens, 40L resident, `ms001–004` under external renderer load | DiT `595.89s` (`~37.2s/step`) |
+| **T2V 5.0s Accelerated (NAX Sage2 + TeaCache `0.15`)** | 4-Mac synced TeaCache skips `8/16` middle steps (`0.68s/skipped step`, visually indistinguishable) | **DiT `291.71s` (2.04× faster!)**, Total **`305.54s`** (`0s` reload via daemon) |
+| **I2V 2.0s (`image_path` via `magi2-daemon :8026`)** | `Wan22VaeEncoder` (`0.46s`) + 16-step DiT (`9/16` skipped) + decode + mux | **Total `112.58s`** (`40.57 dB` Frame-0 lock!) |
+| **1. Text Encoder** | Local MLX `Qwen3.5-27B-8bit` (Layer 61 / `hidden_states[-3]`, T2V & R2V `--ref-groups`) | `3.08s` load + `1.22s` encode |
+| **2. 482B NVFP4 DiT Boot (Once in `magi2-daemon`)** | 40 layers (`35 GiB` BF16 + `61 GiB` EP=4 NVFP4/Mac) + Rank-0 resident VAEs | `14.16s` across 4 Macs (`0s` per request!) |
+| **3. NAX INT8 GQA SageAttention-2 (`16Q/2KV + Sinks`)** | Smooth-K sink compensation + post-loop FP32 sink gate (`cos=0.999574`) | **1.24× faster** than MLX BF16 SDPA at `S=30,731` |
+| **4. Video Encode (`Wan22VaeEncoder`)** | Pure Rust MLX 3D causal encoder (`5×256×256` → `TurboVAED` roundtrip `41.47 dB`) | `0.46s` (`896×512` first frame) |
+| **5. Video Decode (`TurboVAED`)** | Pure Rust MLX 3D Conv (`[48, 17, 32, 56]` → `65×512×896`) | `6.93s` idle (`12.98s` shared) |
+| **6. Audio Encode / Decode (`EAR_VAE` 44.1 kHz)** | Pure Rust MLX + fused Metal `SnakeBeta` (`OobleckEncoder` + `ContinuousTransformer` + `OobleckDecoder`) | `0.29s` enc / `0.20s` dec |
+| **7. VideoToolbox H.264 + AAC Mux** | Single-pass NEON + VideoToolbox (`mux_mp4_44k`) | `0.45s` |
 
 ## Architecture & Exact Parity
 
-1. **40-Layer 482B NVFP4 DiT (`src/dit.rs`, `src/nvfp4.rs`, `src/kernels.rs`)**:
-   - **Native Metal 4 NAX `nvfp4_qmm_t_nax`** (`mode="nvfp4"`, `group_size=16`, `bits=4`): RBA CuTe `32×4×4` scales are pre-unswizzled offline into linear `float8_e4m3fn` and nibbles packed into `uint32`; RBA's exact power-of-two `1/1024 = 2^-10` scale factor is absorbed into BF16 activations with **0-bit mantissa loss** (`cosine = 0.99999864` verified against CPU reference on real Layer 2 weights).
-   - **Ulysses Context Parallelism + EP=4 Multi-Head MoE (`src/dist.rs`)**:
-     - Attention: 64Q / 8KV GQA (`16Q / 2KV` per Mac) with 96-dim partial 4-axis `FourierRope`, attention sinks (`mlx_fast_scaled_dot_product_attention`), and sigmoid output gating.
-     - MoE (layers `2..37`, 36 layers): 16 MoE heads × 256 experts (`4 heads × 256 = 1024` local NVFP4 experts per Mac, top-2 routed) executed via sorted segmented `nvfp4_gather_qmm`.
-     - Dual transport: **JACCL dual-wire Thunderbolt 5 RDMA** (`jaccl_a2a`) when dedicated RDMA QPs are available, plus full-mesh **TCP (`--tcp`)** fallback when co-hosting alongside 3+ live RDMA daemons.
-   - **Fused Metal Kernels (`src/kernels.rs`)**:
-     - `fused_swiglu7`: clamped QuickGELU-gated SwiGLU (`+1`) in FP32
-     - `fused_mhc_sinkhorn_4x4`, `fused_mhc_pre_mix`, `fused_mhc_post_spread`: 4-stream Manifold Hyper-Connection (20-iter Sinkhorn-Knopp in 16 thread registers)
-     - `fused_magi2_partial_rope`: 96-dim partial RoPE (`0-bit-diff` parity)
-     - `fused_snake_beta_f32`: fused `EAR_VAE` `SnakeBeta` activation
-   - **Zero-Spike Memory Controls (`src/safetensors_io.rs`)**:
-     - POSIX `pread` per-tensor safetensors loader prevents `34.81 GiB` load spikes on `model-00001`.
-     - `MAGI2_DENSE_BITS=16|8`: exact BF16 (`34.8 GiB`) or on-the-fly MLX affine Q8 (`~17.9 GiB`).
-     - `MAGI2_STREAM_MOE=0|1`: resident all 36 EP4 layers (`+60.75 GiB/Mac`) or stream 1 layer at a time (`+1.69 GiB/Mac`) to safely co-host alongside live `dsv41-serve` / `h3-daemon` / `qwen-image21-daemon`.
+1. **40-Layer 482B NVFP4 DiT (`src/dit.rs`, `src/nvfp4.rs`, `src/kernels.rs`, `ominix-ops/src/nax_sage.rs`)**:
+   - **Native Metal 4 NAX `nvfp4_qmm_t_nax`** (`mode="nvfp4"`, `group_size=16`, `bits=4`): RBA CuTe `32×4×4` scales are pre-unswizzled offline into linear `float8_e4m3fn` and nibbles packed into `uint32`; RBA's exact power-of-two `1/1024 = 2^-10` scale factor is absorbed into BF16 activations with **0-bit mantissa loss** (`cosine = 0.99999864`).
+   - **Metal 4 NAX INT8 GQA SageAttention-2 with Exact Attention Sinks** (`ominix_ops::nax_sage::sage2_attention_gqa_sinks`, enabled by default, toggle via `--sage-attn 1|0` / `MAGI2_SAGE_ATTN=0`): zero-copy GQA KV head indexing (`16Q/2KV`), Smooth-K sink shift compensation fused into Q quantization, and exact post-loop FP32 sink gate preserving full 7-bit INT8 softmax range (`cos = 0.999574`).
+   - **4-Mac Synchronized Adaptive TeaCache (`TeaCacheState`)**: computes exact PreAdapter + Layer 0 every Euler step, reduces exact global `||h1(t) - h1(t-1)||_1 / ||h1(t-1)||_1` across all 4 Macs (`Dist::all_sum_f32`), broadcasts the authoritative Rank-0 skip decision (zero cross-rank drift), and reuses `prev_residual = h40 - h1` when below `--teacache <thresh>` (recommended `0.15` → **2.04× speedup**, `0.68s/skipped step`).
+   - **Ulysses CP + EP=4 Multi-Head MoE (`src/dist.rs`)**: packed single-shot `[Q|K|V]` JACCL dual-wire TB5 RDMA (`jaccl_a2a`, `87.1 GB/s`) or full-mesh TCP (`--tcp`) + fused single-launch 4-head NVFP4 MoE (`1024` local experts/Mac).
+   - **Zero-Spike Memory Controls (`src/safetensors_io.rs`)**: POSIX `pread` loader, `MAGI2_DENSE_BITS=16|8`, `MAGI2_STREAM_MOE=0|1`, `MAGI2_MLX_CACHE_LIMIT_GB=32`.
 
-2. **Pure Rust MLX Decoders (`src/turbo_vaed.rs`, `src/ear_vae.rs`, `src/bin/decode.rs`)**:
-   - **`TurboVAED`**: 80-tensor 3D Conv video decoder with sliding-window temporal overlap (`first_chunk_size=7, step_size=7`), `ReLU` on upsampled resnets / `SiLU` elsewhere, `WanResample` (`upsample3d` + `upsample2d`), and exact `_turbo_unpatchify`.
-   - **`EAR_VAE`**: 386-tensor 44.1 kHz stereo audio decoder (2-layer rotary `ContinuousTransformer` + weight-norm folded `OobleckDecoder` 1024× upsampling + fused Metal `SnakeBeta`).
-   - **VideoToolbox Hardware Muxer (`scripts/mux_mp4_44k.swift`)**: single-pass NEON RGB→BGRA + H.264 + 44.1 kHz stereo AAC `.mp4` (fractional FPS `12.5` / `25.0`).
+2. **Pure Rust MLX Encoders & Decoders (`src/wan_vae_enc.rs`, `src/turbo_vaed.rs`, `src/ear_vae.rs`, `src/sequence.rs`, `src/pipeline.rs`)**:
+   - **`Wan22VaeEncoder`**: pure Rust 4-frame causal `Wan2.2_VAE` encoder (`scripts/convert_wan22_vae_enc.py` converts `Wan2.2_VAE.pth` → `wan22_vae_enc.safetensors` with zero PyTorch) supporting I2V (`--image`, center-crop + Lanczos3, `40.57 dB` Frame-0 lock) and R2V (`--ref-groups`, 13 `IMAGE_BUCKETS` + 16px-cell padding & 12.5 fps ref video).
+   - **`TurboVAED`**: 80-tensor 3D Conv video decoder with sliding-window temporal overlap and `_turbo_unpatchify`.
+   - **`EarVaeEncoder` + `EarVaeDecoder`**: full 44.1 kHz stereo `εar-VAE` encoder + decoder with fused Metal `SnakeBeta`.
+   - **Full 4-Axis R2V Sequence Builder (`Magi2Sequence::build_with_refs`)**: `[video] [audio] [text] [ref_audios] [ref_images] [ref_videos] [pad]` with paired video/audio slots (`audio_parents`).
 
-3. **Prompt Encoder (`scripts/encode_qwen35_prompt.py`)**:
-   - Local MLX `Qwen3.5-27B-8bit` using `mlx_vlm` `capture_layer_ids=[61]` (`hidden_states[-3]` of the 64 decoder layers before final norm), matching `SandAI-org/MAGI-2`'s exact Chinese `RULES` prompt template and `User Prompt:\n` BPE token split.
+3. **Persistent 4-Mac Resident HTTP Daemon (`src/bin/daemon.rs`, `scripts/launch4_magi2_daemon.sh`)**:
+   - Keeps the 40-layer 482B NVFP4 DiT hot across `ms001–ms004` + `TurboVAED` / `EAR_VAE` / `Wan22VaeEncoder` resident on Rank 0 (`0s` model reload per request).
+   - Exposes `GET /health`, `POST /generate` (T2V, I2V, R2V), and `POST /shutdown` on `:8026`.
 
 ## Quick Start
 
 ```bash
-# 1. Prepare EP=4 pre-unswizzled NVFP4 shards across ms001..ms004 (streaming, low disk)
+# 1. Prepare EP=4 NVFP4 shards + convert Wan2.2 VAE encoder weights (zero PyTorch)
 python -u magi2-mlx/scripts/prepare_rba_magi2_ep4.py
+python -u magi2-mlx/scripts/convert_wan22_vae_enc.py
 
-# 2. Build Rust binaries + VideoToolbox 44.1kHz MP4 muxer
+# 2. Build Rust binaries + VideoToolbox 44.1 kHz MP4 muxer
 cargo build --release --offline -p magi2-mlx --bins -j 8
 swiftc -O magi2-mlx/scripts/mux_mp4_44k.swift -o /Users/Shared/models/MAGI-2-NVFP4/bin/mux_mp4_44k
 
-# 3. Run end-to-end 4-Mac generation (prompt -> 4-Mac DiT -> TurboVAED + EAR_VAE -> MP4)
-magi2-mlx/scripts/run_magi2_e2e.sh \
-  --sync --tcp --dense-bits 8 --stream-moe 1 \
-  --prompt "A golden retriever puppy running along an ocean beach at sunset..." \
-  --seconds 5.0 --resolution 540p --fps 12.5 --steps 16 \
-  --out /Users/Shared/models/MAGI-2-NVFP4/out_beach.mp4
+# 3. Launch persistent 4-Mac resident HTTP daemon on :8026
+magi2-mlx/scripts/launch4_magi2_daemon.sh --sync --jaccl --http-port 8026 --sage-attn 1
+
+# 4. Generate T2V / I2V / R2V via HTTP (0s model reload)
+curl -sS http://127.0.0.1:8026/health
+curl -sS -X POST http://127.0.0.1:8026/generate -H 'Content-Type: application/json' -d '{
+  "prompt": "A golden retriever puppy running along an ocean beach at sunset...",
+  "image_path": "/Users/Shared/models/MAGI-2-NVFP4/test_i2v_frame0.png",
+  "seconds": 5.0, "resolution": "540p", "aspect_ratio": "16:9", "fps": 12.5,
+  "steps": 16, "seed": 42, "teacache": 0.15, "sage_attn": true,
+  "out_mp4": "/Users/Shared/models/MAGI-2-NVFP4/out.mp4"
+}'
+
+# 5. Clean shutdown across all 4 Macs
+curl -sS -X POST http://127.0.0.1:8026/shutdown
 ```

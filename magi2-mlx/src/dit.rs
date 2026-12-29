@@ -10,7 +10,7 @@ use std::time::Instant;
 use mlx_rs::{
     error::Exception,
     ops::{
-        argpartition_axis, argsort, concatenate_axis, floor_divide,
+        abs, argpartition_axis, argsort, concatenate_axis, floor_divide,
         indexing::{take_along_axis, IndexOp},
         maximum, quantize, quantized_matmul, sigmoid, zeros,
     },
@@ -816,6 +816,52 @@ impl LinearF32 {
     }
 }
 
+/// 4-Mac synchronized adaptive TeaCache for MAGI-2 DiT.
+///
+/// Runs PreAdapter + Layer 0 every Euler step (`h1`), reduces the exact global relative L1 delta
+/// `||h1(t) - h1(t-1)||_1 / ||h1(t-1)||_1` across all 4 Macs, broadcasts the rank-0 skip decision
+/// (guaranteeing zero cross-rank divergence), and when the accumulated delta stays below `threshold`
+/// reuses `prev_residual = h_last - h1_last` — skipping all remaining 39 layers (`layers[1..]`).
+pub struct TeaCacheState {
+    pub threshold: f32,
+    pub max_consec_skips: usize,
+    pub min_step: usize,
+    prev_h1: Option<Array>,
+    prev_residual: Option<Array>,
+    accum_rel_l1: f32,
+    consec_skips: usize,
+    pub skipped_steps: usize,
+    pub total_steps_run: usize,
+    pub step_log: Vec<(usize, f32, bool)>,
+}
+
+impl TeaCacheState {
+    pub fn new(threshold: f32) -> Self {
+        Self {
+            threshold,
+            max_consec_skips: 2,
+            min_step: 2,
+            prev_h1: None,
+            prev_residual: None,
+            accum_rel_l1: 0.0,
+            consec_skips: 0,
+            skipped_steps: 0,
+            total_steps_run: 0,
+            step_log: Vec::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.prev_h1 = None;
+        self.prev_residual = None;
+        self.accum_rel_l1 = 0.0;
+        self.consec_skips = 0;
+        self.skipped_steps = 0;
+        self.total_steps_run = 0;
+        self.step_log.clear();
+    }
+}
+
 pub struct Magi2Transformer {
     pub cfg: ArchConfig,
     video_embedder: LinearF32,
@@ -896,14 +942,7 @@ impl Magi2Transformer {
         })
     }
 
-    /// One full 40-layer denoising step across all 4 Macs.
-    /// Inputs (full sequence, identical on all ranks):
-    ///   `x_all`: `[total, 64]` FP32 (video rows use `..48`, audio rows use `..64`)
-    ///   `text_all`: `[n_text_total, 5120]` BF16
-    ///   `coords_all`: `[total * 10]` FP32 (CPU slice)
-    ///   `modality_all`: `[total]` i32 (CPU slice)
-    ///   `time_features_all`: `[total, 64]` FP32
-    /// Returns `[total, 64]` FP32 velocity gathered on every rank.
+    /// One full 40-layer denoising step across all 4 Macs (exact, no TeaCache).
     pub fn forward(
         &self,
         x_all: &Array,
@@ -913,6 +952,42 @@ impl Magi2Transformer {
         time_features_all: &Array,
         valid: usize,
         dist: &Dist,
+    ) -> Result<Array, Exception> {
+        self.forward_step(
+            x_all,
+            text_all,
+            coords_all,
+            modality_all,
+            time_features_all,
+            valid,
+            dist,
+            0,
+            1,
+            None,
+        )
+    }
+
+    /// One denoising step across all 4 Macs with optional 4-Mac synchronized TeaCache.
+    /// Inputs (full sequence, identical on all ranks):
+    ///   `x_all`: `[total, 64]` FP32 (video rows use `..48`, audio rows use `..64`)
+    ///   `text_all`: `[n_text_total, 5120]` BF16
+    ///   `coords_all`: `[total * 10]` FP32 (CPU slice)
+    ///   `modality_all`: `[total]` i32 (CPU slice)
+    ///   `time_features_all`: `[total, 64]` FP32
+    /// Returns `[total, 64]` FP32 velocity gathered on every rank.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step(
+        &self,
+        x_all: &Array,
+        text_all: &Array,
+        coords_all: &[f32],
+        modality_all: &[i32],
+        time_features_all: &Array,
+        valid: usize,
+        dist: &Dist,
+        step_idx: usize,
+        total_steps: usize,
+        mut teacache: Option<&mut TeaCacheState>,
     ) -> Result<Array, Exception> {
         let total = modality_all.len();
         let (start, end) = dist.row_range(total);
@@ -975,12 +1050,86 @@ impl Magi2Transformer {
         let tf_sorted = tf_loc.take_axis(&ctx.perm, 0)?.as_dtype(Dtype::Bfloat16)?;
         let mut hidden = concatenate_axis(&[&tf_sorted, &hidden_sorted.index((.., td..))], 1)?;
 
-        // Run all layers with async_eval per layer to bound peak activation memory
         let prof = profile_enabled() && dist.is_main();
-        for (li, layer) in self.layers.iter().enumerate() {
-            let p_this = prof && (li == 0 || li == 2 || li == 3);
-            hidden = layer.forward(&hidden, &rope, &ctx, dist, p_this)?;
-            mlx_rs::transforms::async_eval([&hidden])?;
+        let use_tc = teacache
+            .as_ref()
+            .map(|tc| tc.threshold > 0.0 && self.layers.len() > 1)
+            .unwrap_or(false);
+
+        if use_tc {
+            let tc = teacache.as_mut().unwrap();
+            // Always run Layer 0 to capture exact time/input modulation state h1
+            let h1 = self.layers[0].forward(&hidden, &rope, &ctx, dist, prof)?;
+            h1.eval()?;
+
+            let mut rel_l1 = f32::INFINITY;
+            if let Some(ref prev) = tc.prev_h1 {
+                let h1_f = h1.as_dtype(Dtype::Float32)?;
+                let prev_f = prev.as_dtype(Dtype::Float32)?;
+                let diff_s = abs(&h1_f.subtract(&prev_f)?)?.sum(None)?;
+                let denom_s = abs(&prev_f)?.sum(None)?;
+                mlx_rs::transforms::eval([&diff_s, &denom_s])?;
+                let sums = dist.all_sum_f32(&[diff_s.item::<f32>(), denom_s.item::<f32>()])?;
+                rel_l1 = sums[0] / sums[1].max(1e-8);
+            }
+
+            // Rank 0 makes the authoritative skip decision and broadcasts it to all ranks.
+            let skip_flag_r0 = if dist.is_main() {
+                let eligible = step_idx >= tc.min_step
+                    && step_idx + 1 < total_steps
+                    && tc.prev_residual.is_some()
+                    && tc.consec_skips < tc.max_consec_skips;
+                let do_skip = eligible && (tc.accum_rel_l1 + rel_l1 < tc.threshold);
+                Some(Array::from_slice(&[if do_skip { 1i32 } else { 0i32 }], &[1]))
+            } else {
+                None
+            };
+            let skip_flag = dist.broadcast_from_rank0(skip_flag_r0.as_ref(), &[1], Dtype::Int32)?;
+            skip_flag.eval()?;
+            let do_skip = skip_flag.as_slice::<i32>()[0] != 0;
+
+            tc.total_steps_run += 1;
+            if do_skip {
+                tc.accum_rel_l1 += rel_l1;
+                tc.consec_skips += 1;
+                tc.skipped_steps += 1;
+                tc.step_log.push((step_idx, rel_l1, true));
+                hidden = h1.add(tc.prev_residual.as_ref().unwrap())?;
+                tc.prev_h1 = Some(h1);
+                if dist.is_main() {
+                    eprintln!(
+                        "[magi2-teacache] step {}/{}: SKIP 39 layers (rel_l1={rel_l1:.4}, accum={:.4} < {:.4}, skipped={})",
+                        step_idx + 1, total_steps, tc.accum_rel_l1, tc.threshold, tc.skipped_steps
+                    );
+                }
+            } else {
+                tc.accum_rel_l1 = 0.0;
+                tc.consec_skips = 0;
+                tc.step_log.push((step_idx, rel_l1, false));
+                hidden = h1.clone();
+                for (li, layer) in self.layers.iter().enumerate().skip(1) {
+                    let p_this = prof && (li == 2 || li == 3);
+                    hidden = layer.forward(&hidden, &rope, &ctx, dist, p_this)?;
+                    mlx_rs::transforms::async_eval([&hidden])?;
+                }
+                let residual = hidden.subtract(&h1)?;
+                residual.eval()?;
+                tc.prev_h1 = Some(h1);
+                tc.prev_residual = Some(residual);
+                if dist.is_main() && rel_l1.is_finite() {
+                    eprintln!(
+                        "[magi2-teacache] step {}/{}: FULL 40 layers (rel_l1={rel_l1:.4}, thresh={:.4})",
+                        step_idx + 1, total_steps, tc.threshold
+                    );
+                }
+            }
+        } else {
+            // Run all layers with async_eval per layer to bound peak activation memory
+            for (li, layer) in self.layers.iter().enumerate() {
+                let p_this = prof && (li == 0 || li == 2 || li == 3);
+                hidden = layer.forward(&hidden, &rope, &ctx, dist, p_this)?;
+                mlx_rs::transforms::async_eval([&hidden])?;
+            }
         }
 
         // PostAdapter in modality-sorted order -> permute back to sequence order -> gather across ranks!
