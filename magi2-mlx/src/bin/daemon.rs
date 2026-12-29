@@ -25,8 +25,8 @@ use magi2_mlx::{
     dit::Magi2Transformer,
     ear_vae::{EarVaeDecoder, EarVaeEncoder},
     pipeline::{
-        broadcast_references, broadcast_utf8_json, decode_and_mux, encode_references,
-        run_denoise_loop, RefGroupSpec,
+        broadcast_references, broadcast_utf8_json, decode_and_mux_with_opts, encode_references,
+        run_denoise_loop, MuxPostOptions, RefGroupSpec,
     },
     sequence::{latent_lengths, resolve_size, Magi2Sequence, References},
     turbo_vaed::TurboVAED,
@@ -65,6 +65,20 @@ struct GenerateRequest {
     teacache: Option<f32>,
     #[serde(default)]
     sage_attn: Option<bool>,
+    /// Sol-Sage2 block-sparse keep fraction (`"auto"`, `"0"` for dense, or e.g. `"0.15"`, `"0.20"`).
+    #[serde(default)]
+    sol_keep: Option<String>,
+    /// Enable Dual-ANE CoreML `SPAN-2x` 2x neural super-resolution (`896x512 -> 1792x1024`, 0% GPU!).
+    #[serde(default)]
+    upscale_ane: bool,
+    /// Hardware optical-flow frame-rate multiplier (`1` = native, `2` = `12.5fps -> 25fps` via `VTFrameProcessor`).
+    #[serde(default)]
+    interp_fps: Option<usize>,
+    /// Optional target output resolution after ANE 2x SR (e.g. `1280` x `720`).
+    #[serde(default)]
+    out_width: Option<usize>,
+    #[serde(default)]
+    out_height: Option<usize>,
 }
 
 fn default_out_mp4() -> String {
@@ -89,6 +103,7 @@ enum ControlMsg {
         seed: u64,
         teacache: f32,
         sage_attn: bool,
+        sol_keep: String,
         text_len: i32,
         has_ff: bool,
         has_vn: bool,
@@ -236,6 +251,10 @@ fn main() -> Result<(), Exception> {
                 i += 1;
                 std::env::set_var("MAGI2_SAGE_ATTN", &args[i]);
             }
+            "--sol-keep" => {
+                i += 1;
+                std::env::set_var("MAGI2_SOL_KEEP", &args[i]);
+            }
             "--vae-dtype" => {
                 i += 1;
                 vae_dtype = match args[i].as_str() {
@@ -270,6 +289,7 @@ fn main() -> Result<(), Exception> {
     let default_sage = std::env::var("MAGI2_SAGE_ATTN")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
+    let default_sol_keep = std::env::var("MAGI2_SOL_KEEP").unwrap_or_else(|_| "auto".to_string());
 
     if dist.is_main() {
         eprintln!(
@@ -356,8 +376,10 @@ fn main() -> Result<(), Exception> {
                             "layers": max_layers.unwrap_or(cfg.arch_config.num_layers),
                             "dense_bits": dense_bits,
                             "sage_attn": default_sage,
+                            "sol_keep": default_sol_keep,
                             "default_teacache": default_teacache,
                             "i2v_r2v_ready": wan_enc.is_some(),
+                            "ane_sr_ready": mdir.join("bin/ane_sr_mux_44k").exists(),
                             "requests_served": req_counter,
                             "ready": true
                         })
@@ -477,10 +499,12 @@ fn main() -> Result<(), Exception> {
                         let steps = req.steps.unwrap_or(ec.num_inference_steps);
                         let teacache = req.teacache.unwrap_or(default_teacache);
                         let sage_attn = req.sage_attn.unwrap_or(default_sage);
+                        let sol_keep = req.sol_keep.clone().unwrap_or_else(|| default_sol_keep.clone());
 
                         eprintln!(
-                            "[magi2-daemon] req#{req_counter} from {peer}: {} {} @ {}fps {}s steps={steps} seed={} tc={teacache} sage={sage_attn} i2v={has_ff} refs=(a:{},i:{},v:{}) (te={te_s:.2}s, ref_enc={ref_enc_s:.2}s)",
+                            "[magi2-daemon] req#{req_counter} from {peer}: {} {} @ {}fps {}s steps={steps} seed={} tc={teacache} sage={sage_attn} sol={sol_keep} ane={} interp={}x i2v={has_ff} refs=(a:{},i:{},v:{}) (te={te_s:.2}s, ref_enc={ref_enc_s:.2}s)",
                             req.resolution, req.aspect_ratio, req.fps, req.seconds, req.seed,
+                            req.upscale_ane, req.interp_fps.unwrap_or(1),
                             refs.audios.len(), refs.images.len(), refs.videos.len()
                         );
 
@@ -493,6 +517,7 @@ fn main() -> Result<(), Exception> {
                             seed: req.seed,
                             teacache,
                             sage_attn,
+                            sol_keep,
                             text_len,
                             has_ff,
                             has_vn,
@@ -533,12 +558,14 @@ fn main() -> Result<(), Exception> {
                 seed,
                 teacache,
                 sage_attn,
+                sol_keep,
                 text_len,
                 has_ff,
                 has_vn,
                 has_an,
             } => {
                 std::env::set_var("MAGI2_SAGE_ATTN", if sage_attn { "1" } else { "0" });
+                std::env::set_var("MAGI2_SOL_KEEP", &sol_keep);
                 let (width, height) = resolve_size(&resolution, &aspect_ratio)?;
                 let (t_lat, a_lat) = latent_lengths(seconds, fps, ec.vae_stride[0]);
                 let h_lat = height / ec.vae_stride[1];
@@ -618,7 +645,13 @@ fn main() -> Result<(), Exception> {
                             eprintln!("[magi2-daemon] warn: failed saving latents {lp}: {e:?}");
                         }
                     }
-                    let dm_res = decode_and_mux(
+                    let post_opts = MuxPostOptions {
+                        upscale_ane: req.upscale_ane,
+                        interp_fps: req.interp_fps.unwrap_or(1),
+                        out_width: req.out_width,
+                        out_height: req.out_height,
+                    };
+                    let dm_res = decode_and_mux_with_opts(
                         turbo_vae.as_ref().unwrap(),
                         ear_dec.as_ref().unwrap(),
                         &mdir,
@@ -627,6 +660,7 @@ fn main() -> Result<(), Exception> {
                         &req.out_mp4,
                         req.out_wav.as_deref(),
                         fps,
+                        &post_opts,
                     );
                     match dm_res {
                         Ok(dm) => {

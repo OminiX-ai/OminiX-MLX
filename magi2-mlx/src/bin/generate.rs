@@ -55,6 +55,10 @@ fn main() -> Result<(), Exception> {
                 i += 1;
                 std::env::set_var("MAGI2_SAGE_ATTN", &args[i]);
             }
+            "--sol-keep" => {
+                i += 1;
+                std::env::set_var("MAGI2_SOL_KEEP", &args[i]);
+            }
             other => panic!("unknown arg: {other}"),
         }
         i += 1;
