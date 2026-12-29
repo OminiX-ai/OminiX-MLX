@@ -189,7 +189,28 @@ pub fn nvfp4_gather_qmm(
 
 /// Native MLX `fast::scaled_dot_product_attention` with per-head attention `sinks [H]` (FP32/BF16).
 /// Inputs `q [B, H_q, S, D]`, `k [B, H_kv, S, D]`, `v [B, H_kv, S, D]`.
+/// When `MAGI2_SAGE_ATTN != 0` (default enabled), automatically uses 4-SG Metal 4 NAX INT8 GQA
+/// SageAttention-2 with exact Smooth-K-compensated attention sinks (`ominix_ops::nax_sage`).
 pub fn sdpa_with_sinks(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    scale: f32,
+    sinks: &Array,
+) -> Result<Array, Exception> {
+    let want_sage = std::env::var("MAGI2_SAGE_ATTN")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    if want_sage {
+        if let Some(out) = ominix_ops::nax_sage::sage2_attention_gqa_sinks(q, k, v, scale, sinks)? {
+            return Ok(out);
+        }
+    }
+    sdpa_with_sinks_mlx(q, k, v, scale, sinks)
+}
+
+/// Exact MLX built-in BF16 SDPA with per-head attention sinks (fallback & reference).
+pub fn sdpa_with_sinks_mlx(
     q: &Array,
     k: &Array,
     v: &Array,
@@ -371,6 +392,82 @@ mod tests {
         let b = ref_out.as_slice::<f32>();
         let max_diff = a.iter().zip(b.iter()).map(|(&u, &v)| (u - v).abs()).fold(0.0f32, f32::max);
         assert!(max_diff < 0.02, "sdpa_with_sinks max_diff={max_diff}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_sage2_gqa_sinks_parity_and_speed() -> Result<(), Exception> {
+        mlx_rs::random::seed(2026)?;
+        let (hq, hkv, s, d) = (16i32, 2i32, 2048i32, 128i32);
+        let scale = (d as f32).powf(-0.5);
+        // Non-zero mean on K specifically exercises Smooth-K sink compensation!
+        let q = mlx_rs::random::normal::<f32>(&[1, hq, s, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+        let k = mlx_rs::random::normal::<f32>(&[1, hkv, s, d], None, None, None)?
+            .add(Array::from_f32(1.5))?
+            .as_dtype(Dtype::Bfloat16)?;
+        let v = mlx_rs::random::normal::<f32>(&[1, hkv, s, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+        // Mix of strong, moderate, and weak attention sinks across the 16 heads
+        let sink_vals: Vec<f32> = (0..hq).map(|h| -2.0 + (h as f32) * 0.6).collect();
+        let sinks = Array::from_slice(&sink_vals, &[hq]);
+        mlx_rs::transforms::eval([&q, &k, &v, &sinks])?;
+
+        let ref_out = sdpa_with_sinks_mlx(&q, &k, &v, scale, &sinks)?.as_dtype(Dtype::Float32)?.contiguous()?;
+        let got_out = ominix_ops::nax_sage::sage2_attention_gqa_sinks(&q, &k, &v, scale, &sinks)?
+            .expect("sage2_attention_gqa_sinks should engage for S=2048")
+            .as_dtype(Dtype::Float32)?
+            .contiguous()?;
+        mlx_rs::transforms::eval([&ref_out, &got_out])?;
+
+        let a = got_out.as_slice::<f32>();
+        let b = ref_out.as_slice::<f32>();
+        let dot: f64 = a.iter().zip(b.iter()).map(|(&u, &v)| (u as f64) * (v as f64)).sum();
+        let na: f64 = a.iter().map(|&u| (u as f64) * (u as f64)).sum::<f64>().sqrt();
+        let nb: f64 = b.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+        let cos = dot / (na * nb + 1e-12);
+        let rel_l2 = a.iter().zip(b.iter()).map(|(&u, &v)| ((u - v) as f64).powi(2)).sum::<f64>().sqrt() / (nb + 1e-12);
+        eprintln!("[sage2_gqa_sinks S=2048 16Q/2KV+SmoothK+Sinks] cos={cos:.6} rel_l2={rel_l2:.5}");
+        assert!(cos > 0.996, "sage2_gqa_sinks cos too low: {cos}");
+        assert!(rel_l2 < 0.09, "sage2_gqa_sinks rel_l2 too high: {rel_l2}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "MAGI-2 S=30731 16Q/2KV+Sinks speed benchmark; run with -- --ignored --nocapture"]
+    fn bench_sage2_gqa_sinks_30k() -> Result<(), Exception> {
+        mlx_rs::random::seed(2026)?;
+        let (hq, hkv, s_big, d) = (16i32, 2i32, 30731i32, 128i32);
+        let scale = (d as f32).powf(-0.5);
+        let sink_vals: Vec<f32> = (0..hq).map(|h| -2.0 + (h as f32) * 0.6).collect();
+        let sinks = Array::from_slice(&sink_vals, &[hq]);
+        let qb = mlx_rs::random::normal::<f32>(&[1, hq, s_big, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+        let kb = mlx_rs::random::normal::<f32>(&[1, hkv, s_big, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+        let vb = mlx_rs::random::normal::<f32>(&[1, hkv, s_big, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+        mlx_rs::transforms::eval([&qb, &kb, &vb, &sinks])?;
+        let o1 = sdpa_with_sinks_mlx(&qb, &kb, &vb, scale, &sinks)?;
+        let o2 = ominix_ops::nax_sage::sage2_attention_gqa_sinks(&qb, &kb, &vb, scale, &sinks)?.unwrap();
+        mlx_rs::transforms::eval([&o1, &o2])?;
+
+        let iters = 3;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let o = sdpa_with_sinks_mlx(&qb, &kb, &vb, scale, &sinks)?;
+            o.eval()?;
+        }
+        let ms_mlx = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            let o = ominix_ops::nax_sage::sage2_attention_gqa_sinks(&qb, &kb, &vb, scale, &sinks)?.unwrap();
+            o.eval()?;
+        }
+        let ms_sage = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+        let flops = 4.0 * (s_big as f64).powi(2) * (hq as f64) * (d as f64);
+        eprintln!(
+            "[MAGI-2 S=30731 16Q/2KV+Sinks] MLX-SDPA={ms_mlx:.1}ms ({:.1} TF/s) vs NAX-Sage2={ms_sage:.1}ms ({:.1} TF/s) -> {:.2}x speedup!",
+            flops / (ms_mlx * 1e9),
+            flops / (ms_sage * 1e9),
+            ms_mlx / ms_sage
+        );
         Ok(())
     }
 

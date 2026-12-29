@@ -7,6 +7,8 @@ pub mod dit;
 pub mod ear_vae;
 pub mod kernels;
 pub mod nvfp4;
+pub mod pipeline;
 pub mod safetensors_io;
 pub mod sequence;
 pub mod turbo_vaed;
+pub mod wan_vae_enc;

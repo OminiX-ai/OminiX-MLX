@@ -1,25 +1,22 @@
-//! 4-Mac distributed MAGI-2 (482B NVFP4) denoising engine (`magi2-generate`).
+//! 4-Mac distributed MAGI-2 (482B NVFP4) denoising CLI (`magi2-generate`).
 //!
-//! Reads pre-encoded Qwen3.5-27B prompt features (`--cond cond.safetensors`, containing `text` [L, 5120]
-//! and optional `first_frame` [48, 1, H, W] and optional deterministic `video_noise` / `audio_noise`),
-//! runs 16-step shifted Euler denoising across 4 Macs on Metal 4 NAX `nvfp4`, and writes denoised
-//! `(video_latent [48, T, H, W], audio_latent [A, 64])` to `--out latents.safetensors`.
+//! Supports T2V, I2V (`--image <path>`), and R2V (`--ref-groups <json>`), with Metal 4 NAX
+//! INT8 GQA SageAttention-2 (`--sage-attn 1|0`) and 4-Mac synchronized TeaCache (`--teacache 0.15`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use mlx_rs::{
-    error::Exception,
-    ops::{concatenate_axis, indexing::IndexOp, zeros},
-    Array, Dtype,
-};
+use mlx_rs::{error::Exception, Array, Dtype};
 
 use magi2_mlx::{
     config::Magi2Config,
     dist::Dist,
     dit::Magi2Transformer,
-    sequence::{latent_lengths, resolve_size, shift_schedule, Magi2Sequence},
+    ear_vae::EarVaeEncoder,
+    pipeline::{broadcast_references, encode_references, parse_ref_groups, run_denoise_loop},
+    sequence::{latent_lengths, resolve_size, Magi2Sequence, References},
+    wan_vae_enc::Wan22VaeEncoder,
 };
 
 fn main() -> Result<(), Exception> {
@@ -27,6 +24,8 @@ fn main() -> Result<(), Exception> {
     let mut model_dir = "/Users/Shared/models/MAGI-2-NVFP4".to_string();
     let mut cond_path = String::new();
     let mut out_path = "/Users/Shared/models/MAGI-2-NVFP4/out_latents.safetensors".to_string();
+    let mut image_path: Option<String> = None;
+    let mut ref_groups_spec = String::new();
     let mut seconds = 5.0f64;
     let mut resolution = "540p".to_string();
     let mut aspect_ratio = "16:9".to_string();
@@ -34,6 +33,7 @@ fn main() -> Result<(), Exception> {
     let mut steps_override: Option<usize> = None;
     let mut max_layers: Option<usize> = None;
     let mut seed = 42u64;
+    let mut teacache_thresh = 0.0f32;
 
     let mut i = 1;
     while i < args.len() {
@@ -41,6 +41,8 @@ fn main() -> Result<(), Exception> {
             "--model-dir" => { i += 1; model_dir = args[i].clone(); }
             "--cond" => { i += 1; cond_path = args[i].clone(); }
             "--out" => { i += 1; out_path = args[i].clone(); }
+            "--image" => { i += 1; image_path = Some(args[i].clone()); }
+            "--ref-groups" => { i += 1; ref_groups_spec = args[i].clone(); }
             "--seconds" => { i += 1; seconds = args[i].parse().unwrap(); }
             "--resolution" => { i += 1; resolution = args[i].clone(); }
             "--aspect-ratio" => { i += 1; aspect_ratio = args[i].clone(); }
@@ -48,6 +50,11 @@ fn main() -> Result<(), Exception> {
             "--steps" => { i += 1; steps_override = Some(args[i].parse().unwrap()); }
             "--max-layers" => { i += 1; max_layers = Some(args[i].parse().unwrap()); }
             "--seed" => { i += 1; seed = args[i].parse().unwrap(); }
+            "--teacache" => { i += 1; teacache_thresh = args[i].parse().unwrap(); }
+            "--sage-attn" => {
+                i += 1;
+                std::env::set_var("MAGI2_SAGE_ATTN", &args[i]);
+            }
             other => panic!("unknown arg: {other}"),
         }
         i += 1;
@@ -56,14 +63,15 @@ fn main() -> Result<(), Exception> {
     let cache_limit_gb: usize = std::env::var("MAGI2_MLX_CACHE_LIMIT_GB")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(4);
+        .unwrap_or(32);
     unsafe {
         let mut prev = 0usize;
         mlx_sys::mlx_set_cache_limit(&mut prev, cache_limit_gb << 30);
     }
 
     let dist = Dist::from_env()?;
-    let cfg = Magi2Config::load(PathBuf::from(&model_dir).join("config.json"))?;
+    let mdir = PathBuf::from(&model_dir);
+    let cfg = Magi2Config::load(mdir.join("config.json"))?;
     let ec = &cfg.evaluation_config;
     let steps = steps_override.unwrap_or(ec.num_inference_steps);
     let (width, height) = resolve_size(&resolution, &aspect_ratio)?;
@@ -73,13 +81,17 @@ fn main() -> Result<(), Exception> {
 
     if dist.is_main() {
         eprintln!(
-            "[magi2-generate] world={}, {}x{} @ {}fps ({}s -> T={}, H={}, W={}, A={}), steps={}, seed={}",
-            dist.world(), width, height, fps, seconds, t_lat, h_lat, w_lat, a_lat, steps, seed
+            "[magi2-generate] world={}, {}x{} @ {}fps ({}s -> T={}, H={}, W={}, A={}), steps={}, seed={}, teacache={}, sage_attn={}, i2v={}, refs={}",
+            dist.world(), width, height, fps, seconds, t_lat, h_lat, w_lat, a_lat, steps, seed,
+            teacache_thresh,
+            std::env::var("MAGI2_SAGE_ATTN").unwrap_or_else(|_| "1".into()),
+            image_path.is_some(),
+            !ref_groups_spec.is_empty()
         );
     }
 
     let t_load = Instant::now();
-    let model = Magi2Transformer::load(&model_dir, cfg.arch_config.clone(), &dist, max_layers)?;
+    let model = Magi2Transformer::load(&mdir, cfg.arch_config.clone(), &dist, max_layers)?;
     dist.barrier()?;
     if dist.is_main() {
         eprintln!(
@@ -89,8 +101,8 @@ fn main() -> Result<(), Exception> {
         );
     }
 
-    // Load conditioning features (broadcast from rank 0)
-    let cond_r0 = if dist.is_main() {
+    // Rank 0 loads conditioning safetensors and encodes optional I2V first_frame + R2V references
+    let mut cond_r0 = if dist.is_main() {
         let m = Array::load_safetensors(&cond_path)
             .map_err(|e| Exception::custom(format!("load cond {cond_path}: {e:?}")))?;
         Some(m)
@@ -98,16 +110,79 @@ fn main() -> Result<(), Exception> {
         None
     };
 
-    let meta_r0 = if dist.is_main() {
-        let m = cond_r0.as_ref().unwrap();
+    let mut refs_r0: Option<References> = None;
+    if dist.is_main() {
+        let groups = parse_ref_groups(&ref_groups_spec)?;
+        let need_wan = image_path.is_some()
+            || groups.iter().any(|g| g.image_path.is_some() || g.video_path.is_some());
+        let need_ear = groups.iter().any(|g| g.audio_path.is_some() || g.video_path.is_some());
+
+        let wan_enc = if need_wan {
+            let p = mdir.join("vae/wan22_vae_enc.safetensors");
+            Some(Wan22VaeEncoder::load(&p, Dtype::Float32)?)
+        } else {
+            None
+        };
+        if let Some(ref img_p) = image_path {
+            let t_enc = Instant::now();
+            let ff = wan_enc.as_ref().unwrap().encode_first_frame(img_p, width, height)?;
+            eprintln!(
+                "[magi2-generate] encoded I2V first frame {img_p} -> {:?} in {:.2}s",
+                ff.shape(),
+                t_enc.elapsed().as_secs_f64()
+            );
+            cond_r0.as_mut().unwrap().insert("first_frame".to_string(), ff);
+        }
+        if !groups.is_empty() {
+            let t_ref = Instant::now();
+            let ear_enc = if need_ear {
+                Some(EarVaeEncoder::load(
+                    mdir.join("ear_vae/ear_vae_44k.safetensors"),
+                    mdir.join("audio_latent_stats.safetensors"),
+                )?)
+            } else {
+                None
+            };
+            let refs = match (wan_enc.as_ref(), ear_enc.as_ref()) {
+                (Some(w), Some(e)) => encode_references(&groups, w, e)?,
+                (Some(w), None) => {
+                    let mut r = References::default();
+                    for g in &groups {
+                        if let Some(ref ip) = g.image_path {
+                            r.images.push(w.encode_reference_image(ip)?);
+                        }
+                    }
+                    r
+                }
+                (None, Some(e)) => {
+                    let mut r = References::default();
+                    for g in &groups {
+                        if let Some(ref ap) = g.audio_path {
+                            r.audios.push(e.encode_audio_file(ap)?);
+                            r.audio_parents.push(-1);
+                        }
+                    }
+                    r
+                }
+                (None, None) => References::default(),
+            };
+            eprintln!(
+                "[magi2-generate] encoded R2V refs (aud={}, img={}, vid={}) in {:.2}s",
+                refs.audios.len(), refs.images.len(), refs.videos.len(),
+                t_ref.elapsed().as_secs_f64()
+            );
+            refs_r0 = Some(refs);
+        }
+        unsafe { mlx_sys::mlx_clear_cache(); }
+    }
+
+    let meta_r0 = cond_r0.as_ref().map(|m| {
         let text_len = m["text"].shape()[0];
         let has_ff = if m.contains_key("first_frame") { 1i32 } else { 0 };
         let has_vn = if m.contains_key("video_noise") { 1i32 } else { 0 };
         let has_an = if m.contains_key("audio_noise") { 1i32 } else { 0 };
-        Some(Array::from_slice(&[text_len, has_ff, has_vn, has_an], &[4]))
-    } else {
-        None
-    };
+        Array::from_slice(&[text_len, has_ff, has_vn, has_an], &[4])
+    });
     let meta = dist.broadcast_from_rank0(meta_r0.as_ref(), &[4], Dtype::Int32)?;
     meta.eval()?;
     let ms = meta.as_slice::<i32>();
@@ -127,9 +202,10 @@ fn main() -> Result<(), Exception> {
     } else {
         None
     };
+    let refs = broadcast_references(&dist, refs_r0.as_ref())?;
 
     mlx_rs::random::seed(seed)?;
-    let mut video = if has_vn {
+    let video_init = if has_vn {
         dist.broadcast_from_rank0(
             cond_r0.as_ref().map(|m| &m["video_noise"]),
             &[ec.z_dim as i32, t_lat as i32, h_lat as i32, w_lat as i32],
@@ -138,7 +214,7 @@ fn main() -> Result<(), Exception> {
     } else {
         mlx_rs::random::normal::<f32>(&[ec.z_dim as i32, t_lat as i32, h_lat as i32, w_lat as i32], None, None, None)?
     };
-    let mut audio = if has_an {
+    let audio_init = if has_an {
         dist.broadcast_from_rank0(
             cond_r0.as_ref().map(|m| &m["audio_noise"]),
             &[a_lat as i32, cfg.arch_config.audio_in_channels as i32],
@@ -148,85 +224,43 @@ fn main() -> Result<(), Exception> {
         mlx_rs::random::normal::<f32>(&[a_lat as i32, cfg.arch_config.audio_in_channels as i32], None, None, None)?
     };
 
-    let seq = Magi2Sequence::build_t2v_i2v(
+    let seq = Magi2Sequence::build_with_refs(
         &ec.data_proxy_config,
         (t_lat, h_lat, w_lat),
         fps,
         ec.vae_stride[0],
         a_lat,
         &text,
+        &refs,
         dist.world(),
     )?;
     if dist.is_main() {
-        eprintln!("[magi2-generate] sequence valid={} total={} tokens", seq.valid, seq.total);
+        eprintln!(
+            "[magi2-generate] sequence valid={} total={} tokens (ref_tokens={})",
+            seq.valid, seq.total, seq.ref_tokens
+        );
     }
-
-    let video_ts = shift_schedule(steps, ec.shift);
-    let audio_ts = shift_schedule(steps, ec.audio_shift);
-    let v_ch = ec.z_dim as i32;
-    let a_ch = cfg.arch_config.audio_in_channels as i32;
-    let out_ch = v_ch.max(a_ch);
-    let rest_zeros = zeros::<f32>(&[(seq.total - seq.v_tokens - seq.a_tokens) as i32, out_ch])?;
-    let vid_pad_zeros = if v_ch < out_ch {
-        Some(zeros::<f32>(&[seq.v_tokens as i32, out_ch - v_ch])?)
-    } else {
-        None
-    };
 
     let t_denoise = Instant::now();
-    for step in 0..steps {
-        let t_step = Instant::now();
-        if let Some(ref ff) = first_frame {
-            video = concatenate_axis(&[ff, &video.index((.., 1.., .., ..))], 1)?;
-        }
-        let mut vt_vec = vec![video_ts[step]; t_lat];
-        if first_frame.is_some() {
-            vt_vec[0] = 0.0;
-        }
-        let tf = seq.build_time_features(&vt_vec, audio_ts[step]);
-
-        // Pack x [total, 64]: [video_tokens | audio_tokens | zeros]
-        let v_tok = video.reshape(&[v_ch, seq.v_tokens as i32])?.t();
-        let v_tok_64 = if let Some(ref zp) = vid_pad_zeros {
-            concatenate_axis(&[&v_tok, zp], 1)?
-        } else {
-            v_tok
-        };
-        let x_all = concatenate_axis(&[&v_tok_64, &audio, &rest_zeros], 0)?;
-
-        let out = model.forward(
-            &x_all,
-            &seq.text_padded,
-            &seq.coords_4axis,
-            &seq.modality,
-            &tf,
-            seq.valid,
-            &dist,
-        )?;
-
-        let v_vel = out
-            .index((..(seq.v_tokens as i32), ..v_ch))
-            .reshape(&[t_lat as i32, h_lat as i32, w_lat as i32, v_ch])?
-            .transpose_axes(&[3, 0, 1, 2])?;
-        let a_vel = out.index((seq.v_tokens as i32)..((seq.v_tokens + seq.a_tokens) as i32));
-
-        let dt_v = video_ts[step] - video_ts[step + 1];
-        let dt_a = audio_ts[step] - audio_ts[step + 1];
-        video = video.subtract(&v_vel.multiply(Array::from_f32(dt_v))?)?;
-        if let Some(ref ff) = first_frame {
-            video = concatenate_axis(&[ff, &video.index((.., 1.., .., ..))], 1)?;
-        }
-        audio = audio.subtract(&a_vel.multiply(Array::from_f32(dt_a))?)?;
-        mlx_rs::transforms::eval([&video, &audio])?;
-
-        if dist.is_main() {
-            eprintln!("[magi2-generate] step {}/{} in {:.2}s", step + 1, steps, t_step.elapsed().as_secs_f64());
-        }
-    }
+    let (video, audio, skipped) = run_denoise_loop(
+        &model,
+        &cfg,
+        &dist,
+        &seq,
+        video_init,
+        audio_init,
+        first_frame.as_ref(),
+        steps,
+        teacache_thresh,
+    )?;
     dist.barrier()?;
 
     if dist.is_main() {
-        eprintln!("[magi2-generate] denoising done in {:.2}s; saving {}", t_denoise.elapsed().as_secs_f64(), out_path);
+        eprintln!(
+            "[magi2-generate] denoising done in {:.2}s (skipped {skipped}/{steps} via TeaCache); saving {}",
+            t_denoise.elapsed().as_secs_f64(),
+            out_path
+        );
         let mut out_map = HashMap::new();
         out_map.insert("video_latent".to_string(), video.contiguous()?);
         out_map.insert("audio_latent".to_string(), audio.contiguous()?);

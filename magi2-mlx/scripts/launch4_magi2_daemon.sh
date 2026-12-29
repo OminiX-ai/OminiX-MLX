@@ -1,0 +1,120 @@
+#!/bin/bash
+# Sync & launch persistent 4-Mac resident `magi2-daemon` (default HTTP :8026 on ms001).
+# Keeps the 40-layer 482B NVFP4 DiT + TurboVAED + EAR_VAE + Wan22VaeEncoder hot in RAM (0s reload!).
+#
+# Usage:
+#   ./launch4_magi2_daemon.sh [--sync] [--jaccl|--tcp] [--http-port 8026] [--coord-port 61492] [--dense-bits 16|8] [--teacache 0.15] [extra args...]
+set -euo pipefail
+
+SYNC=0
+TRANSPORT="jaccl"
+IBV_FILE="/Users/Shared/dsv41-bench/ibv_devices_double.json"
+COORD_PORT=61492
+HTTP_PORT=8026
+COORD_IP="10.145.201.210"
+TCP_PEERS="10.145.201.210:61510,10.145.201.128:61510,10.145.201.106:61510,10.145.201.138:61510"
+DENSE_BITS="${MAGI2_DENSE_BITS:-16}"
+STREAM_MOE="${MAGI2_STREAM_MOE:-0}"
+CACHE_GB="${MAGI2_MLX_CACHE_LIMIT_GB:-}"
+SAGE_ATTN="${MAGI2_SAGE_ATTN:-1}"
+TEACACHE="${MAGI2_TEACACHE:-0.0}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --sync) SYNC=1; shift ;;
+    --tcp) TRANSPORT="tcp"; shift ;;
+    --jaccl) TRANSPORT="jaccl"; shift ;;
+    --single-wire) IBV_FILE="/Users/Shared/dsv41-bench/ibv_devices.json"; shift ;;
+    --double-wire) IBV_FILE="/Users/Shared/dsv41-bench/ibv_devices_double.json"; shift ;;
+    --coord-port) COORD_PORT="$2"; shift 2 ;;
+    --http-port) HTTP_PORT="$2"; shift 2 ;;
+    --tcp-peers) TCP_PEERS="$2"; shift 2 ;;
+    --dense-bits) DENSE_BITS="$2"; shift 2 ;;
+    --stream-moe) STREAM_MOE="$2"; shift 2 ;;
+    --cache-gb) CACHE_GB="$2"; shift 2 ;;
+    --sage-attn) SAGE_ATTN="$2"; shift 2 ;;
+    --teacache) TEACACHE="$2"; shift 2 ;;
+    *) break ;;
+  esac
+done
+
+if [[ -z "$CACHE_GB" ]]; then
+  if [[ "$STREAM_MOE" == "1" ]]; then CACHE_GB=2; else CACHE_GB=32; fi
+fi
+
+SRC_BIN="/Users/Shared/src/OminiX-MLX-monorepo/target/release/magi2-daemon"
+if [[ -f "/Users/Shared/h3-agy/venv/lib/python3.12/site-packages/mlx/lib/libmlx.dylib" ]]; then
+  MLX_LIB="/Users/Shared/h3-agy/venv/lib/python3.12/site-packages/mlx/lib"
+else
+  MLX_LIB="/Users/Shared/src/mlx-prebuilt-0.32.5"
+fi
+REMOTE_DIR="/Users/Shared/models/MAGI-2-NVFP4/bin"
+LOG_DIR="/Users/Shared/models/MAGI-2-NVFP4/logs"
+mkdir -p "$REMOTE_DIR" "$LOG_DIR"
+
+if [[ $SYNC -eq 1 ]] || [[ ! -f "$REMOTE_DIR/magi2-daemon" ]]; then
+  cp -f "$SRC_BIN" "$REMOTE_DIR/magi2-daemon"
+  for lib in libmlx.dylib libjaccl.dylib mlx.metallib; do
+    if [[ -f "$MLX_LIB/$lib" ]] && { [[ ! -f "$REMOTE_DIR/$lib" ]] || ! cmp -s "$MLX_LIB/$lib" "$REMOTE_DIR/$lib"; }; then
+      cp -f "$MLX_LIB/$lib" "$REMOTE_DIR/$lib"
+    fi
+  done
+  for h in ms002 ms003 ms004; do
+    ssh -o BatchMode=yes "$h" "mkdir -p $REMOTE_DIR"
+    rsync -a -e "ssh -o BatchMode=yes -o Compression=no" "$REMOTE_DIR/" "$h:$REMOTE_DIR/" &
+  done
+  wait
+fi
+
+if [[ "$TRANSPORT" == "jaccl" ]]; then
+  for h in ms002 ms003 ms004; do
+    ssh -o BatchMode=yes "$h" "[ -f $IBV_FILE ]" || scp -q "$IBV_FILE" "$h:$IBV_FILE"
+  done
+  TRANS_ENV="MLX_IBV_DEVICES=$IBV_FILE MLX_JACCL_COORDINATOR=$COORD_IP:$COORD_PORT"
+else
+  TRANS_ENV="MAGI2_TCP_PEERS=$TCP_PEERS"
+fi
+
+PIDS=()
+cleanup() {
+  for p in "${PIDS[@]:-}"; do
+    kill "$p" 2>/dev/null || true
+  done
+}
+trap cleanup INT TERM
+
+HOSTS=(ms001 ms002 ms003 ms004)
+COMMON_ARGS=(--port "$HTTP_PORT" --teacache "$TEACACHE" --sage-attn "$SAGE_ATTN" "$@")
+QUOTED_ARGS=""
+for a in "${COMMON_ARGS[@]}"; do
+  QUOTED_ARGS="$QUOTED_ARGS $(printf '%q' "$a")"
+done
+
+for r in 1 2 3; do
+  h="${HOSTS[$r]}"
+  ssh -o BatchMode=yes -o ConnectTimeout=8 "$h" \
+    "env DYLD_LIBRARY_PATH=$REMOTE_DIR MLX_RANK=$r $TRANS_ENV MLX_METAL_FAST_SYNCH=1 MAGI2_DENSE_BITS=$DENSE_BITS MAGI2_STREAM_MOE=$STREAM_MOE MAGI2_MLX_CACHE_LIMIT_GB=$CACHE_GB MAGI2_SAGE_ATTN=$SAGE_ATTN MAGI2_MOE_CHUNK=${MAGI2_MOE_CHUNK:-65536} MAGI2_PROFILE=${MAGI2_PROFILE:-0} $REMOTE_DIR/magi2-daemon $QUOTED_ARGS" \
+    > "$LOG_DIR/magi2_daemon_r${r}.log" 2>&1 &
+  PIDS+=($!)
+done
+
+set +e
+# shellcheck disable=SC2086
+env DYLD_LIBRARY_PATH="$REMOTE_DIR" \
+  MLX_RANK=0 \
+  $TRANS_ENV \
+  MLX_METAL_FAST_SYNCH=1 \
+  MAGI2_DENSE_BITS="$DENSE_BITS" \
+  MAGI2_STREAM_MOE="$STREAM_MOE" \
+  MAGI2_MLX_CACHE_LIMIT_GB="$CACHE_GB" \
+  MAGI2_SAGE_ATTN="$SAGE_ATTN" \
+  MAGI2_MOE_CHUNK="${MAGI2_MOE_CHUNK:-65536}" \
+  MAGI2_PROFILE="${MAGI2_PROFILE:-0}" \
+  "$REMOTE_DIR/magi2-daemon" "${COMMON_ARGS[@]}" 2>&1 | tee "$LOG_DIR/magi2_daemon_r0.log"
+RC=${PIPESTATUS[0]}
+set -e
+
+for p in "${PIDS[@]}"; do
+  wait "$p" || RC=$?
+done
+exit $RC
