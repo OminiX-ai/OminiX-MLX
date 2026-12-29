@@ -2392,3 +2392,309 @@ pub fn fused_cat2_pad_q8(a: &Array, b: &Array, n_pad: i32) -> Result<(Array, Arr
     let q = outs.pop().unwrap();
     Ok((q, s))
 }
+
+// ============================================================================
+// 12. Fused DWD Pixel Affine + Uint8 Quantization & Unpatchify + AudioVAE SnakeBeta
+// ============================================================================
+
+const NO_FMA_HEADER: &str = "#pragma clang fp contract(off)\n";
+
+/// Fused RGBColorEncoder affine + clip + round-to-u8 + channel-last transpose:
+///   input  `raw`: `[rows, 3 * t_sub * 256]` (layout `[row, 3, t_sub, 16, 16]`)
+///   output `out`: `[rows, t_sub * 256 * 3]` (layout `[row, t_sub, 16, 16, 3]`, Uint8)
+const DWD_PATCH_AFFINE_U8_SRC: &str = r#"
+    uint p    = thread_position_in_grid.x;
+    uint ts   = thread_position_in_grid.y;
+    uint row  = thread_position_in_grid.z;
+    uint rows = params[0];
+    uint tsub = params[1];
+    if (p >= 256u || ts >= tsub || row >= rows) return;
+
+    ulong plane = ulong(tsub) * 256ul;
+    ulong base  = ulong(row) * 3ul * plane + ulong(ts) * 256ul + ulong(p);
+    float vr = float(raw[base]);
+    float vg = float(raw[base + plane]);
+    float vb = float(raw[base + 2ul * plane]);
+
+    float fr = clamp(vr * 0.229f + 0.485f, 0.0f, 1.0f);
+    float fg = clamp(vg * 0.224f + 0.456f, 0.0f, 1.0f);
+    float fb = clamp(vb * 0.225f + 0.406f, 0.0f, 1.0f);
+
+    ulong dst = ((ulong(row) * ulong(tsub) + ulong(ts)) * 256ul + ulong(p)) * 3ul;
+    out[dst + 0ul] = uint8_t(metal::rint(fr * 255.0f));
+    out[dst + 1ul] = uint8_t(metal::rint(fg * 255.0f));
+    out[dst + 2ul] = uint8_t(metal::rint(fb * 255.0f));
+"#;
+
+/// Fused DWD unpatchify directly from rank-gathered `[n_first*hw, 768]` + `[n_rest*hw, 3072]` Uint8
+/// into contiguous `[num_frames, h_lat * 16, w_lat * 16, 3]` Uint8 RGB ready for SSD write / ANE SR.
+const DWD_UNPATCH_U8_SRC: &str = r#"
+    uint x = thread_position_in_grid.x;
+    uint y = thread_position_in_grid.y;
+    uint f = thread_position_in_grid.z;
+    uint h_lat = params[0];
+    uint w_lat = params[1];
+    uint nf    = params[2];
+    uint H = h_lat << 4;
+    uint W = w_lat << 4;
+    if (x >= W || y >= H || f >= nf) return;
+
+    uint py = y >> 4;
+    uint oy = y & 15u;
+    uint px = x >> 4;
+    uint ox = x & 15u;
+    uint p  = (oy << 4) | ox;
+    ulong hw = ulong(h_lat) * ulong(w_lat);
+    ulong patch_xy = ulong(py) * ulong(w_lat) + ulong(px);
+
+    uint blk = f / 17u;
+    uint f_in_blk = f - blk * 17u;
+    ulong dst = ((ulong(f) * ulong(H) + ulong(y)) * ulong(W) + ulong(x)) * 3ul;
+    if (f_in_blk == 0u) {
+        ulong row = ulong(blk) * hw + patch_xy;
+        ulong src = (row * 256ul + ulong(p)) * 3ul;
+        out[dst + 0ul] = first_u8[src + 0ul];
+        out[dst + 1ul] = first_u8[src + 1ul];
+        out[dst + 2ul] = first_u8[src + 2ul];
+    } else {
+        uint rem = f_in_blk - 1u;
+        uint r_in_blk = rem >> 2;
+        uint ts = rem & 3u;
+        uint ri = blk * 4u + r_in_blk;
+        ulong row = ulong(ri) * hw + patch_xy;
+        ulong src = ((row * 4ul + ulong(ts)) * 256ul + ulong(p)) * 3ul;
+        out[dst + 0ul] = rest_u8[src + 0ul];
+        out[dst + 1ul] = rest_u8[src + 1ul];
+        out[dst + 2ul] = rest_u8[src + 2ul];
+    }
+"#;
+
+/// Fused AudioVAE Activation1d slice + FP32 SnakeBeta (`y + sin(alpha * y)^2 * inv_beta`).
+/// Replaces 7 separate DRAM roundtrips across 127 BigVGAN activation layers with a single pass.
+const SLICE_SNAKE_BETA_SRC: &str = r#"
+    uint c = thread_position_in_grid.x;
+    uint t = thread_position_in_grid.y;
+    uint b = thread_position_in_grid.z;
+    uint in_len   = params[0];
+    uint out_len  = params[1];
+    uint pad_left = params[2];
+    uint C        = params[3];
+    if (c >= C || t >= out_len) return;
+
+    ulong src = (ulong(b) * ulong(in_len) + ulong(t + pad_left)) * ulong(C) + ulong(c);
+    ulong dst = (ulong(b) * ulong(out_len) + ulong(t)) * ulong(C) + ulong(c);
+    float y = float(x[src]);
+    float s = metal::sin(y * alpha[c]);
+    float r = y + (s * s) * inv_beta[c];
+    out[dst] = T(r);
+"#;
+
+pub fn fused_dwd_patch_affine_u8(raw: &Array, t_sub: i32) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "h3_dwd_patch_affine_u8_v1",
+            &["raw", "params"],
+            &["out"],
+            DWD_PATCH_AFFINE_U8_SRC,
+            NO_FMA_HEADER,
+        )
+        .expect("create h3_dwd_patch_affine_u8_v1")
+    });
+    let raw_c = raw.contiguous()?;
+    let sh = raw_c.shape();
+    let rows = sh[0];
+    let expected_cols = 3 * t_sub * 256;
+    if sh.len() != 2 || sh[1] != expected_cols {
+        return Err(Exception::custom(format!(
+            "fused_dwd_patch_affine_u8 expects [rows, {expected_cols}], got {sh:?}"
+        )));
+    }
+    let dtype = raw_c.dtype();
+    let params = Array::from_slice(&[rows as u32, t_sub as u32], &[2]);
+    let out_sh = [rows, t_sub * 256 * 3];
+    let outs = k.apply(
+        &[&raw_c, &params],
+        &Launch {
+            outputs: &[(&out_sh, Dtype::Uint8)],
+            grid: [256, t_sub, rows],
+            threadgroup: [256, 1, 1],
+            ints: &[],
+            dtypes: &[("T", dtype)],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
+}
+
+pub fn fused_dwd_unpatch_u8(
+    first_u8: &Array,
+    rest_u8: &Array,
+    h_lat: i32,
+    w_lat: i32,
+    num_frames: i32,
+) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "h3_dwd_unpatch_u8_v1",
+            &["first_u8", "rest_u8", "params"],
+            &["out"],
+            DWD_UNPATCH_U8_SRC,
+            "",
+        )
+        .expect("create h3_dwd_unpatch_u8_v1")
+    });
+    let first_c = first_u8.contiguous()?;
+    let rest_c = rest_u8.contiguous()?;
+    let params = Array::from_slice(&[h_lat as u32, w_lat as u32, num_frames as u32], &[3]);
+    let h = h_lat * 16;
+    let w = w_lat * 16;
+    let out_sh = [num_frames, h, w, 3];
+    let outs = k.apply(
+        &[&first_c, &rest_c, &params],
+        &Launch {
+            outputs: &[(&out_sh, Dtype::Uint8)],
+            grid: [w, h, num_frames],
+            threadgroup: [16, 16, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
+}
+
+pub fn fused_slice_snake_beta(
+    x: &Array,
+    alpha: &Array,
+    inv_beta: &Array,
+    pad_left: i32,
+    out_len: i32,
+) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "h3_slice_snake_beta_v1",
+            &["x", "alpha", "inv_beta", "params"],
+            &["out"],
+            SLICE_SNAKE_BETA_SRC,
+            NO_FMA_HEADER,
+        )
+        .expect("create h3_slice_snake_beta_v1")
+    });
+    let x_c = x.contiguous()?;
+    let sh = x_c.shape();
+    let [b, in_len, c] = [sh[0], sh[1], sh[2]];
+    let dtype = x_c.dtype();
+    let params = Array::from_slice(&[in_len as u32, out_len as u32, pad_left as u32, c as u32], &[4]);
+    let out_sh = [b, out_len, c];
+    let tg_x = c.min(64).max(1);
+    let tg_y = (256 / tg_x).min(out_len).max(1);
+    let outs = k.apply(
+        &[&x_c, alpha, inv_beta, &params],
+        &Launch {
+            outputs: &[(&out_sh, dtype)],
+            grid: [c, out_len, b],
+            threadgroup: [tg_x, tg_y, 1],
+            ints: &[],
+            dtypes: &[("T", dtype)],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mlx_rs::ops::{clip, concatenate_axis, indexing::IndexOp, sin, square};
+
+    #[test]
+    fn test_fused_dwd_affine_and_unpatch_u8_bit_exact() -> Result<(), Exception> {
+        // Test 18 frames (t_lat = 6: 2 first-frames ti=0,5 and 4 rest-frames ti=1..4) with 2x3 latent patches.
+        let (t_lat, h_lat, w_lat, num_frames) = (6usize, 2usize, 3usize, 18usize);
+        let hw = h_lat * w_lat;
+        mlx_rs::random::seed(1234)?;
+        let nf = 2i32;
+        let nr = 4i32;
+        let raw_first = mlx_rs::random::normal::<f32>(&[nf * hw as i32, 768], None, None, None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        let raw_rest = mlx_rs::random::normal::<f32>(&[nr * hw as i32, 3072], None, None, None)?
+            .as_dtype(Dtype::Bfloat16)?;
+
+        // Reference path matching original pi_h3.rs + daemon.rs
+        let f_ref = raw_first
+            .reshape(&[nf, h_lat as i32, w_lat as i32, 3, 1, 16, 16])?
+            .transpose_axes(&[0, 4, 1, 5, 2, 6, 3])?
+            .reshape(&[nf, 1, (h_lat * 16) as i32, (w_lat * 16) as i32, 3])?;
+        let r_ref = raw_rest
+            .reshape(&[nr, h_lat as i32, w_lat as i32, 3, 4, 16, 16])?
+            .transpose_axes(&[0, 4, 1, 5, 2, 6, 3])?
+            .reshape(&[nr, 4, (h_lat * 16) as i32, (w_lat * 16) as i32, 3])?;
+        let mut groups = Vec::with_capacity(t_lat);
+        let (mut fi, mut ri) = (0i32, 0i32);
+        for ti in 0..t_lat {
+            if ti % 5 == 0 {
+                groups.push(f_ref.index(fi));
+                fi += 1;
+            } else {
+                groups.push(r_ref.index(ri));
+                ri += 1;
+            }
+        }
+        let grefs: Vec<&Array> = groups.iter().collect();
+        let raw_px = concatenate_axis(&grefs, 0)?
+            .index(..num_frames as i32)
+            .as_dtype(Dtype::Float32)?;
+        let half_std = Array::from_slice(&[0.229f32, 0.224, 0.225], &[1, 1, 1, 3]);
+        let half_bias = Array::from_slice(&[0.485f32, 0.456, 0.406], &[1, 1, 1, 3]);
+        let ref_u8 = clip(raw_px.multiply(&half_std)?.add(&half_bias)?, (0.0f32, 1.0f32))?
+            .multiply(Array::from_f32(255.0))?
+            .round(None)?
+            .as_dtype(Dtype::Uint8)?
+            .contiguous()?;
+
+        // Fused path (also simulating arbitrary cross-frame 4-rank split + concat!)
+        let fu8 = fused_dwd_patch_affine_u8(&raw_first, 1)?;
+        let ru8 = fused_dwd_patch_affine_u8(&raw_rest, 4)?;
+        let got_u8 = fused_dwd_unpatch_u8(&fu8, &ru8, h_lat as i32, w_lat as i32, num_frames as i32)?;
+        mlx_rs::transforms::eval([&ref_u8, &got_u8])?;
+
+        assert_eq!(ref_u8.shape(), got_u8.shape());
+        let a = ref_u8.as_slice::<u8>();
+        let b = got_u8.as_slice::<u8>();
+        let max_diff = a.iter().zip(b.iter()).map(|(&x, &y)| x.abs_diff(y)).max().unwrap_or(0);
+        assert_eq!(max_diff, 0, "expected 0-bit-diff between fused DWD u8 and reference");
+        Ok(())
+    }
+
+    #[test]
+    fn test_fused_slice_snake_beta_parity() -> Result<(), Exception> {
+        mlx_rs::random::seed(5678)?;
+        let (b, in_len, c) = (2i32, 257i32, 32i32);
+        let pad_left = 7i32;
+        let pad_right = 6i32;
+        let out_len = in_len - pad_left - pad_right;
+        let x = mlx_rs::random::normal::<f32>(&[b, in_len, c], None, None, None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        let alpha = mlx_rs::random::uniform::<_, f32>(0.5, 2.5, &[1, 1, c], None)?;
+        let inv_beta = mlx_rs::random::uniform::<_, f32>(0.2, 1.5, &[1, 1, c], None)?;
+
+        let sliced = x.index((.., pad_left..(in_len - pad_right), ..));
+        let y32 = sliced.as_dtype(Dtype::Float32)?;
+        let s = square(&sin(&y32.multiply(&alpha)?)?)?;
+        let ref_y = y32.add(&s.multiply(&inv_beta)?)?.as_dtype(Dtype::Bfloat16)?.as_dtype(Dtype::Float32)?;
+
+        let got_y = fused_slice_snake_beta(&x, &alpha, &inv_beta, pad_left, out_len)?
+            .as_dtype(Dtype::Float32)?;
+        mlx_rs::transforms::eval([&ref_y, &got_y])?;
+
+        assert_eq!(ref_y.shape(), got_y.shape());
+        let a = ref_y.as_slice::<f32>();
+        let d = got_y.as_slice::<f32>();
+        let max_diff = a.iter().zip(d.iter()).map(|(&u, &v)| (u - v).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff <= 1e-5, "max_diff={max_diff} exceeded 1e-5");
+        Ok(())
+    }
+}

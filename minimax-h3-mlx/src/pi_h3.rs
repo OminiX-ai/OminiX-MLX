@@ -24,9 +24,9 @@ use crate::{
     dist::Dist,
     dit::LinearT,
     kernels::{
-        fused_cat2_pad_q8, fused_swiglu_packed, fused_swiglu_packed_q8,
-        fused_vit_qkv_qknorm_rope, fused_vit_rmsnorm_f32, fused_vit_rmsnorm_q8_packed_f32,
-        fused_vit_scale_res, fused_vit_scale_res_rmsnorm_f32,
+        fused_cat2_pad_q8, fused_dwd_patch_affine_u8, fused_dwd_unpatch_u8, fused_swiglu_packed,
+        fused_swiglu_packed_q8, fused_vit_qkv_qknorm_rope, fused_vit_rmsnorm_f32,
+        fused_vit_rmsnorm_q8_packed_f32, fused_vit_scale_res, fused_vit_scale_res_rmsnorm_f32,
         fused_vit_scale_res_rmsnorm_q8_packed_f32,
     },
     lora::LoRAPair,
@@ -502,6 +502,44 @@ pub struct SolH3DWDHead {
     geom_cache: Mutex<HashMap<(usize, usize, usize), Arc<(SolGeometry, SolGeometry)>>>,
 }
 
+enum DwdTrunkOut {
+    /// SP+TP sharded post-block-7 hidden states: each rank holds `xg_local [s_local, 2048]`
+    /// covering global rows `[rank * s_local .. (rank + 1) * s_local)`.
+    Sharded { xg_local: Array, s_local: i32, n: i32 },
+    /// Full post-block-7 video hidden states `[N, 2048]` (single-rank or non-SPTP fallback).
+    Full(Array),
+}
+
+fn partition_rank_patch_rows(lo: i32, hi_x: i32, hw: i32) -> (Vec<i32>, Vec<i32>) {
+    let n_local = (hi_x - lo).max(0);
+    let mut first_idx = Vec::with_capacity((n_local as usize) / SOL_BLOCK + 1);
+    let mut rest_idx = Vec::with_capacity(n_local as usize);
+    for k in 0..n_local {
+        let ti = ((lo + k) / hw) as usize;
+        if ti % SOL_BLOCK == 0 {
+            first_idx.push(k);
+        } else {
+            rest_idx.push(k);
+        }
+    }
+    (first_idx, rest_idx)
+}
+
+fn count_rank_patch_rows(lo: i32, hi_x: i32, hw: i32) -> (i32, i32) {
+    let n_local = (hi_x - lo).max(0);
+    let mut nf = 0i32;
+    let mut nr = 0i32;
+    for k in 0..n_local {
+        let ti = ((lo + k) / hw) as usize;
+        if ti % SOL_BLOCK == 0 {
+            nf += 1;
+        } else {
+            nr += 1;
+        }
+    }
+    (nf, nr)
+}
+
 impl SolH3DWDHead {
     pub fn from_map(
         raw: &HashMap<String, Array>,
@@ -556,9 +594,10 @@ impl SolH3DWDHead {
         })
     }
 
-    /// Decode DiT post-block target video hidden states `x_vid [t*h*w, 5376]` directly into
-    /// `[num_frames, 2*h*16, 2*w*16, 3]` float32 RGB in `[0, 1]` using 8-layer TP=4 SolH3DWDHead!
-    pub fn decode_from_dit_hidden(
+    /// Run Steps 1-3 of `SolH3DWDHead` (sharded `feature_expand` + 8 SolH3Block layers).
+    /// Returns sharded `xg_local` in SP+TP mode so `decode_from_dit_hidden_u8` can consume
+    /// each rank's slice directly without a full BF16 `all_gather`.
+    fn run_dwd_trunk(
         &self,
         x_vid: &Array,
         dwd_scale: &Array, // [5376] bf16 (single video timestep row)
@@ -566,34 +605,23 @@ impl SolH3DWDHead {
         t_lat: usize,
         patch_h: usize, // latent_h / 2
         patch_w: usize, // latent_w / 2
-        num_frames: usize,
         dist: &Dist,
-    ) -> Result<Array, Exception> {
-        // 1. MiniMaxH3DWDAdaLayerNormOut: LayerNorm(no affine, eps=1e-5) * (1 + scale) + shift
-        let normed = layer_norm(&x_vid.as_dtype(Dtype::Float32)?, None, None, SOL_NORM_EPS)?;
-        let one_plus_sc = dwd_scale.as_dtype(Dtype::Float32)?.add(Array::from_f32(1.0))?;
-        let feat = normed
-            .multiply(&one_plus_sc)?
-            .add(&dwd_shift.as_dtype(Dtype::Float32)?)?
-            .as_dtype(self.dtype)?;
-
-        // 2. feature_expand: [t*ph*pw, 5376] -> [t*ph*pw, 8192] -> [T, H, W, 2048]
+    ) -> Result<DwdTrunkOut, Exception> {
         let h_lat = patch_h * 2;
         let w_lat = patch_w * 2;
+        let hw = (h_lat * w_lat) as i32;
+        let phw = (patch_h * patch_w) as i32;
         let n = (t_lat * h_lat * w_lat) as i32;
         let nb = ((t_lat + SOL_BLOCK - 1) / SOL_BLOCK) as i32;
-        let x_exp = self.feature_expand.forward(&feat)?;
-        let mut x = x_exp
-            .reshape(&[t_lat as i32, patch_h as i32, patch_w as i32, 2, 2, SOL_DIM])?
-            .transpose_axes(&[0, 1, 3, 2, 4, 5])?
-            .reshape(&[n, SOL_DIM])?
-            .contiguous()?;
+        let n_glob = nb * (SOL_GLOBAL_S as i32);
+        let one_plus_sc = dwd_scale.as_dtype(Dtype::Float32)?.add(Array::from_f32(1.0))?;
+        let shift_f32 = dwd_shift.as_dtype(Dtype::Float32)?;
 
         // Global tokens: [nb * 5, 2048]
         let zero_cls = zeros::<f32>(&[1, 1, SOL_DIM])?.as_dtype(self.dtype)?;
         let g1 = concatenate_axis(&[&self.register_tokens, &zero_cls], 1)?; // [1, 5, 2048]
         let mut g = broadcast_to(&g1, &[nb, SOL_GLOBAL_S as i32, SOL_DIM])?
-            .reshape(&[nb * (SOL_GLOBAL_S as i32), SOL_DIM])?
+            .reshape(&[n_glob, SOL_DIM])?
             .contiguous()?;
 
         // Reuse cached (even, odd) geometries across clips for zero CPU rebuild overhead!
@@ -626,21 +654,51 @@ impl SolH3DWDHead {
         if use_sptp {
             let world = dist.world() as i32;
             let rank = dist.rank() as i32;
-            let n_glob = nb * (SOL_GLOBAL_S as i32);
             let n_tot = n + n_glob;
             let s_local = (((n_tot + world - 1) / world + 63) / 64) * 64;
             let n_pad = s_local * world;
-            let pad = n_pad - n_tot;
-
-            let xg0 = concatenate_axis(&[&x, &g], 0)?;
-            let xg_pad = if pad > 0 {
-                let z = zeros::<f32>(&[pad, SOL_DIM])?.as_dtype(self.dtype)?;
-                concatenate_axis(&[&xg0, &z], 0)?
-            } else {
-                xg0
-            };
             let lo = rank * s_local;
-            let mut xg_local = xg_pad.index(lo..lo + s_local).contiguous()?;
+            let hi = lo + s_local;
+
+            // Sharded Step 1+2: each rank runs AdaLayerNorm + feature_expand ONLY on the
+            // latent frames overlapping [lo, min(hi, n)) (~3.7x less work & memory per Mac).
+            let mut local_parts: Vec<Array> = Vec::with_capacity(3);
+            if lo < n {
+                let hi_x = hi.min(n);
+                let t_lo = lo / hw;
+                let t_hi = (hi_x - 1) / hw + 1;
+                let t_cnt = t_hi - t_lo;
+                let x_vid_sub = x_vid.index((t_lo * phw)..(t_hi * phw));
+                let normed = layer_norm(&x_vid_sub.as_dtype(Dtype::Float32)?, None, None, SOL_NORM_EPS)?;
+                let feat = normed
+                    .multiply(&one_plus_sc)?
+                    .add(&shift_f32)?
+                    .as_dtype(self.dtype)?;
+                let x_sub = self
+                    .feature_expand
+                    .forward(&feat)?
+                    .reshape(&[t_cnt, patch_h as i32, patch_w as i32, 2, 2, SOL_DIM])?
+                    .transpose_axes(&[0, 1, 3, 2, 4, 5])?
+                    .reshape(&[t_cnt * hw, SOL_DIM])?;
+                local_parts.push(x_sub.index((lo - t_lo * hw)..(hi_x - t_lo * hw)));
+            }
+            if hi > n && lo < n_tot {
+                let g_lo = (lo - n).max(0);
+                let g_hi = (hi - n).min(n_glob);
+                if g_hi > g_lo {
+                    local_parts.push(g.index(g_lo..g_hi));
+                }
+            }
+            if hi > n_tot {
+                let z_cnt = hi - lo.max(n_tot);
+                local_parts.push(zeros::<f32>(&[z_cnt, SOL_DIM])?.as_dtype(self.dtype)?);
+            }
+            let mut xg_local = if local_parts.len() == 1 {
+                local_parts.pop().unwrap().contiguous()?
+            } else {
+                let refs: Vec<&Array> = local_parts.iter().collect();
+                concatenate_axis(&refs, 0)?.contiguous()?
+            };
 
             let q1_0 = fused_vit_rmsnorm_q8_packed_f32(&xg_local, &self.blocks[0].norm1_w, SOL_NORM_EPS)?;
             let mut q1_full = dist.all_gather(&q1_0)?;
@@ -695,7 +753,7 @@ impl SolH3DWDHead {
 
                 let w_len = geom.w_q_rows.shape()[1];
                 let wk_len = geom.w_k_rows.shape()[1];
-                let win_chunk = 16i32;
+                let win_chunk = 64i32;
                 let mut o_wins: Vec<Array> = Vec::with_capacity(((geom.n_win + win_chunk - 1) / win_chunk) as usize);
                 let mut w0 = 0;
                 while w0 < geom.n_win {
@@ -712,30 +770,30 @@ impl SolH3DWDHead {
                     )?
                     .transpose_axes(&[0, 2, 1, 3])?
                     .reshape(&[wc * w_len, lh * SOL_HEAD_DIM])?;
-                    ow.eval()?;
                     o_wins.push(ow);
                     w0 = w1;
                 }
-                let ow_refs: Vec<&Array> = o_wins.iter().collect();
-                let o_win_flat = concatenate_axis(&ow_refs, 0)?;
+                let o_win_flat = if o_wins.len() == 1 {
+                    o_wins.pop().unwrap()
+                } else {
+                    let ow_refs: Vec<&Array> = o_wins.iter().collect();
+                    concatenate_axis(&ow_refs, 0)?
+                };
                 let ox = o_win_flat.take_axis(&geom.w_out_rows, 0)?;
 
                 // Fused cat+pad+INT8 quant -> 193 TOP/s to_out -> HALF-bandwidth sum_scatter -> 1/4-row norm2!
                 let (o_q, o_s) = fused_cat2_pad_q8(&ox, &og, n_pad)?;
                 let o_partial = blk.to_out.forward_prescaled_i8(&o_q, &o_s)?;
                 let attn_local = dist.sum_scatter(&o_partial)?;
-                attn_local.eval()?;
 
                 let (xg_mid_local, q2_local) = fused_vit_scale_res_rmsnorm_q8_packed_f32(
                     &xg_local, &attn_local, &blk.scale1, &blk.norm2_w, SOL_NORM_EPS,
                 )?;
                 let q2_full = dist.all_gather(&q2_local)?;
-                q2_full.eval()?;
                 let fc1_out = blk.w1.forward_prescaled_i8_packed(&q2_full)?;
                 let (swi_q, swi_s) = fused_swiglu_packed_q8(&fc1_out)?;
                 let mlp_partial = blk.w2.forward_prescaled_i8(&swi_q, &swi_s)?;
                 let mlp_local = dist.sum_scatter(&mlp_partial)?;
-                mlp_local.eval()?;
 
                 if i + 1 < n_blks {
                     let (xg_next, q1_next) = fused_vit_scale_res_rmsnorm_q8_packed_f32(
@@ -743,153 +801,372 @@ impl SolH3DWDHead {
                     )?;
                     xg_local = xg_next;
                     q1_full = dist.all_gather(&q1_next)?;
-                    mlx_rs::transforms::eval([&xg_local, &q1_full])?;
+                    mlx_rs::transforms::async_eval([&xg_local, &q1_full])?;
                 } else {
                     xg_local = fused_vit_scale_res(&xg_mid_local, &mlp_local, &blk.scale2)?;
-                    xg_local.eval()?;
                 }
             }
-            let xg_full = dist.all_gather(&xg_local)?;
-            xg_full.eval()?;
-            x = xg_full.index(..n).contiguous()?;
-        } else {
-            for blk in &self.blocks {
-                let geom = if blk.shifted { &geom_odd } else { &geom_even };
-                let xg = concatenate_axis(&[&x, &g], 0)?; // [N + nb*5, 2048]
-                let h1 = fused_vit_rmsnorm_f32(&xg, &blk.norm1_w, SOL_NORM_EPS)?;
-                let qkv = blk.to_qkv.forward(&h1)?; // [N + nb*5, local_heads*3*64]
-                let lh = blk.local_heads;
+            return Ok(DwdTrunkOut::Sharded { xg_local, s_local, n });
+        }
 
-                // Split token rows [0..N] (with RoPE) and global rows [N..] (no RoPE)
-                let qkv_tok = qkv.index(..n).reshape(&[1, n, lh * 3 * SOL_HEAD_DIM])?;
-                let (q_tok, k_tok, v_tok) = fused_vit_qkv_qknorm_rope(
-                    &qkv_tok,
-                    &geom.cos,
-                    &geom.sin,
-                    1,
-                    n,
-                    lh,
-                    SOL_HEAD_DIM,
-                    SOL_ROPE_DIM,
-                    SOL_NORM_EPS,
-                )?; // [1, lh, N, 64]
+        // Single-rank / non-SPTP fallback: full feature_expand + 8 blocks
+        let normed = layer_norm(&x_vid.as_dtype(Dtype::Float32)?, None, None, SOL_NORM_EPS)?;
+        let feat = normed
+            .multiply(&one_plus_sc)?
+            .add(&shift_f32)?
+            .as_dtype(self.dtype)?;
+        let mut x = self
+            .feature_expand
+            .forward(&feat)?
+            .reshape(&[t_lat as i32, patch_h as i32, patch_w as i32, 2, 2, SOL_DIM])?
+            .transpose_axes(&[0, 1, 3, 2, 4, 5])?
+            .reshape(&[n, SOL_DIM])?
+            .contiguous()?;
 
-                let n_glob = nb * (SOL_GLOBAL_S as i32);
-                let qkv_g = qkv.index(n..).reshape(&[1, n_glob, lh * 3 * SOL_HEAD_DIM])?;
-                let dummy_cs = zeros::<f32>(&[1, n_glob, 1])?;
-                let (q_g, k_g, v_g) = fused_vit_qkv_qknorm_rope(
-                    &qkv_g,
-                    &dummy_cs,
-                    &dummy_cs,
-                    1,
-                    n_glob,
-                    lh,
-                    SOL_HEAD_DIM,
-                    0, // rotary_dim = 0: no RoPE on global tokens!
-                    SOL_NORM_EPS,
-                )?; // [1, lh, nb*5, 64]
+        for blk in &self.blocks {
+            let geom = if blk.shifted { &geom_odd } else { &geom_even };
+            let xg = concatenate_axis(&[&x, &g], 0)?; // [N + nb*5, 2048]
+            let h1 = fused_vit_rmsnorm_f32(&xg, &blk.norm1_w, SOL_NORM_EPS)?;
+            let qkv = blk.to_qkv.forward(&h1)?; // [N + nb*5, local_heads*3*64]
+            let lh = blk.local_heads;
 
-                // Combine [N + nb*5, lh, 64] for indexed gather!
-                let q_tok_nhd = q_tok.index(0).transpose_axes(&[1, 0, 2])?; // [N, lh, 64]
-                let k_all_nhd = concatenate_axis(&[&k_tok, &k_g], 2)?
-                    .index(0)
-                    .transpose_axes(&[1, 0, 2])?
-                    .contiguous()?; // [N + nb*5, lh, 64]
-                let v_all_nhd = concatenate_axis(&[&v_tok, &v_g], 2)?
-                    .index(0)
-                    .transpose_axes(&[1, 0, 2])?
-                    .contiguous()?;
+            // Split token rows [0..N] (with RoPE) and global rows [N..] (no RoPE)
+            let qkv_tok = qkv.index(..n).reshape(&[1, n, lh * 3 * SOL_HEAD_DIM])?;
+            let (q_tok, k_tok, v_tok) = fused_vit_qkv_qknorm_rope(
+                &qkv_tok,
+                &geom.cos,
+                &geom.sin,
+                1,
+                n,
+                lh,
+                SOL_HEAD_DIM,
+                SOL_ROPE_DIM,
+                SOL_NORM_EPS,
+            )?; // [1, lh, N, 64]
 
-                // 3a. Global attention: q_g [nb, lh, 5, 64] vs k/v[g_k_rows] [nb, lh, 5*H*W+5, 64]
-                let qg_b = q_g
-                    .index(0)
-                    .reshape(&[lh, nb, SOL_GLOBAL_S as i32, SOL_HEAD_DIM])?
-                    .transpose_axes(&[1, 0, 2, 3])?;
-                let g_stride = geom.g_k_rows.shape()[1];
-                let g_flat_idx = geom.g_k_rows.reshape(&[-1])?;
-                let kg_b = k_all_nhd
-                    .take_axis(&g_flat_idx, 0)?
-                    .reshape(&[nb, g_stride, lh, SOL_HEAD_DIM])?
+            let qkv_g = qkv.index(n..).reshape(&[1, n_glob, lh * 3 * SOL_HEAD_DIM])?;
+            let dummy_cs = zeros::<f32>(&[1, n_glob, 1])?;
+            let (q_g, k_g, v_g) = fused_vit_qkv_qknorm_rope(
+                &qkv_g,
+                &dummy_cs,
+                &dummy_cs,
+                1,
+                n_glob,
+                lh,
+                SOL_HEAD_DIM,
+                0, // rotary_dim = 0: no RoPE on global tokens!
+                SOL_NORM_EPS,
+            )?; // [1, lh, nb*5, 64]
+
+            // Combine [N + nb*5, lh, 64] for indexed gather!
+            let q_tok_nhd = q_tok.index(0).transpose_axes(&[1, 0, 2])?; // [N, lh, 64]
+            let k_all_nhd = concatenate_axis(&[&k_tok, &k_g], 2)?
+                .index(0)
+                .transpose_axes(&[1, 0, 2])?
+                .contiguous()?; // [N + nb*5, lh, 64]
+            let v_all_nhd = concatenate_axis(&[&v_tok, &v_g], 2)?
+                .index(0)
+                .transpose_axes(&[1, 0, 2])?
+                .contiguous()?;
+
+            // 3a. Global attention: q_g [nb, lh, 5, 64] vs k/v[g_k_rows] [nb, lh, 5*H*W+5, 64]
+            let qg_b = q_g
+                .index(0)
+                .reshape(&[lh, nb, SOL_GLOBAL_S as i32, SOL_HEAD_DIM])?
+                .transpose_axes(&[1, 0, 2, 3])?;
+            let g_stride = geom.g_k_rows.shape()[1];
+            let g_flat_idx = geom.g_k_rows.reshape(&[-1])?;
+            let kg_b = k_all_nhd
+                .take_axis(&g_flat_idx, 0)?
+                .reshape(&[nb, g_stride, lh, SOL_HEAD_DIM])?
+                .transpose_axes(&[0, 2, 1, 3])?;
+            let vg_b = v_all_nhd
+                .take_axis(&g_flat_idx, 0)?
+                .reshape(&[nb, g_stride, lh, SOL_HEAD_DIM])?
+                .transpose_axes(&[0, 2, 1, 3])?;
+            let og = scaled_dot_product_attention(
+                &qg_b,
+                &kg_b,
+                &vg_b,
+                attn_scale,
+                ScaledDotProductAttentionMask::Array(&geom.g_k_mask),
+            )?
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[nb * (SOL_GLOBAL_S as i32), lh * SOL_HEAD_DIM])?;
+
+            // 3b. Window attention (chunked by 64 windows)
+            let w_len = geom.w_q_rows.shape()[1];
+            let wk_len = geom.w_k_rows.shape()[1];
+            let win_chunk = 64i32;
+            let mut o_wins: Vec<Array> = Vec::with_capacity(((geom.n_win + win_chunk - 1) / win_chunk) as usize);
+            let mut w0 = 0;
+            while w0 < geom.n_win {
+                let w1 = (w0 + win_chunk).min(geom.n_win);
+                let wc = w1 - w0;
+                let qr = geom.w_q_rows.index(w0..w1).reshape(&[-1])?;
+                let kr = geom.w_k_rows.index(w0..w1).reshape(&[-1])?;
+                let qw = q_tok_nhd
+                    .take_axis(&qr, 0)?
+                    .reshape(&[wc, w_len, lh, SOL_HEAD_DIM])?
                     .transpose_axes(&[0, 2, 1, 3])?;
-                let vg_b = v_all_nhd
-                    .take_axis(&g_flat_idx, 0)?
-                    .reshape(&[nb, g_stride, lh, SOL_HEAD_DIM])?
+                let kw = k_all_nhd
+                    .take_axis(&kr, 0)?
+                    .reshape(&[wc, wk_len, lh, SOL_HEAD_DIM])?
                     .transpose_axes(&[0, 2, 1, 3])?;
-                let og = scaled_dot_product_attention(
-                    &qg_b,
-                    &kg_b,
-                    &vg_b,
+                let vw = v_all_nhd
+                    .take_axis(&kr, 0)?
+                    .reshape(&[wc, wk_len, lh, SOL_HEAD_DIM])?
+                    .transpose_axes(&[0, 2, 1, 3])?;
+                let mw = geom.w_k_mask.index(w0..w1);
+                let ow = scaled_dot_product_attention(
+                    &qw,
+                    &kw,
+                    &vw,
                     attn_scale,
-                    ScaledDotProductAttentionMask::Array(&geom.g_k_mask),
+                    ScaledDotProductAttentionMask::Array(&mw),
                 )?
                 .transpose_axes(&[0, 2, 1, 3])?
-                .reshape(&[nb * (SOL_GLOBAL_S as i32), lh * SOL_HEAD_DIM])?;
+                .reshape(&[wc * w_len, lh * SOL_HEAD_DIM])?;
+                o_wins.push(ow);
+                w0 = w1;
+            }
+            let ow_refs: Vec<&Array> = o_wins.iter().collect();
+            let o_win_flat = concatenate_axis(&ow_refs, 0)?;
+            let ox = o_win_flat.take_axis(&geom.w_out_rows, 0)?; // [N, lh * 64]
 
-                // 3b. Window attention (chunked by 16 windows to keep peak RAM tiny!)
-                let w_len = geom.w_q_rows.shape()[1]; // 1280
-                let wk_len = geom.w_k_rows.shape()[1]; // 1290
-                let win_chunk = 64i32;
-                let mut o_wins: Vec<Array> = Vec::with_capacity(((geom.n_win + win_chunk - 1) / win_chunk) as usize);
-                let mut w0 = 0;
-                while w0 < geom.n_win {
-                    let w1 = (w0 + win_chunk).min(geom.n_win);
-                    let wc = w1 - w0;
-                    let qr = geom.w_q_rows.index(w0..w1).reshape(&[-1])?;
-                    let kr = geom.w_k_rows.index(w0..w1).reshape(&[-1])?;
-                    let qw = q_tok_nhd
-                        .take_axis(&qr, 0)?
-                        .reshape(&[wc, w_len, lh, SOL_HEAD_DIM])?
-                        .transpose_axes(&[0, 2, 1, 3])?;
-                    let kw = k_all_nhd
-                        .take_axis(&kr, 0)?
-                        .reshape(&[wc, wk_len, lh, SOL_HEAD_DIM])?
-                        .transpose_axes(&[0, 2, 1, 3])?;
-                    let vw = v_all_nhd
-                        .take_axis(&kr, 0)?
-                        .reshape(&[wc, wk_len, lh, SOL_HEAD_DIM])?
-                        .transpose_axes(&[0, 2, 1, 3])?;
-                    let mw = geom.w_k_mask.index(w0..w1);
-                    let ow = scaled_dot_product_attention(
-                        &qw,
-                        &kw,
-                        &vw,
-                        attn_scale,
-                        ScaledDotProductAttentionMask::Array(&mw),
+            // 3c. TP=4 out_proj + all_sum + fused scale_res_rmsnorm + TP=4 SwiGLU FFN + all_sum
+            let o_cat = concatenate_axis(&[&ox, &og], 0)?;
+            let mut attn_out = blk.to_out.forward(&o_cat)?;
+            if dist.world() > 1 {
+                attn_out = dist.all_sum(&attn_out)?;
+            }
+            let (xg_mid, h2) = fused_vit_scale_res_rmsnorm_f32(
+                &xg,
+                &attn_out,
+                &blk.scale1,
+                &blk.norm2_w,
+                SOL_NORM_EPS,
+            )?;
+            let fc1_out = blk.w1.forward(&h2)?;
+            let swi = fused_swiglu_packed(&fc1_out)?;
+            let mut mlp_out = blk.w2.forward(&swi)?;
+            if dist.world() > 1 {
+                mlp_out = dist.all_sum(&mlp_out)?;
+            }
+            let xg_next = fused_vit_scale_res(&xg_mid, &mlp_out, &blk.scale2)?;
+            x = xg_next.index(..n).contiguous()?;
+            g = xg_next.index(n..).contiguous()?;
+            mlx_rs::transforms::async_eval([&x, &g])?;
+        }
+
+        Ok(DwdTrunkOut::Full(x))
+    }
+
+    /// Decode DiT post-block target video hidden states directly into `[num_frames, H, W, 3]`
+    /// `Uint8` RGB on rank 0 by consuming each rank's SP+TP slice directly (4-Mac sharded
+    /// `norm_out + proj_out + first_frame_proj_out + fused_dwd_patch_affine_u8`, point-to-point
+    /// `Uint8` gather to rank 0, and fused `fused_dwd_unpatch_u8` — zero full-video FP32 buffers!).
+    pub fn decode_from_dit_hidden_u8(
+        &self,
+        x_vid: &Array,
+        dwd_scale: &Array,
+        dwd_shift: &Array,
+        t_lat: usize,
+        patch_h: usize,
+        patch_w: usize,
+        num_frames: usize,
+        dist: &Dist,
+    ) -> Result<Array, Exception> {
+        let h_lat = patch_h * 2;
+        let w_lat = patch_w * 2;
+        let hw = (h_lat * w_lat) as i32;
+        let dummy_u8 = Array::from_slice(&[0u8, 0u8], &[2]);
+
+        match self.run_dwd_trunk(x_vid, dwd_scale, dwd_shift, t_lat, patch_h, patch_w, dist)? {
+            DwdTrunkOut::Sharded { xg_local, s_local, n } => {
+                let world = dist.world() as i32;
+                let rank = dist.rank() as i32;
+                let lo = rank * s_local;
+                let hi_x = (lo + s_local).min(n);
+                let n_local = (hi_x - lo).max(0);
+
+                let (first_local, rest_local) = if n_local > 0 {
+                    let x_norm = layer_norm(
+                        &xg_local.index(..n_local).as_dtype(Dtype::Float32)?,
+                        Some(&self.norm_out_w),
+                        Some(&self.norm_out_b),
+                        SOL_NORM_EPS,
                     )?
-                    .transpose_axes(&[0, 2, 1, 3])?
-                    .reshape(&[wc * w_len, lh * SOL_HEAD_DIM])?;
-                    o_wins.push(ow);
-                    w0 = w1;
-                }
-                let ow_refs: Vec<&Array> = o_wins.iter().collect();
-                let o_win_flat = concatenate_axis(&ow_refs, 0)?;
-                let ox = o_win_flat.take_axis(&geom.w_out_rows, 0)?; // [N, lh * 64]
+                    .as_dtype(self.dtype)?;
 
-                // 3c. TP=4 out_proj + all_sum + fused scale_res_rmsnorm + TP=4 SwiGLU FFN + all_sum
-                let o_cat = concatenate_axis(&[&ox, &og], 0)?;
-                let mut attn_out = blk.to_out.forward(&o_cat)?;
-                if dist.world() > 1 {
-                    attn_out = dist.all_sum(&attn_out)?;
+                    let (first_idx, rest_idx) = partition_rank_patch_rows(lo, hi_x, hw);
+                    let f_opt = if !first_idx.is_empty() {
+                        let nf = first_idx.len() as i32;
+                        let idx_a = Array::from_slice(&first_idx, &[nf]);
+                        let raw = self.first_frame_proj_out.forward(&x_norm.take_axis(&idx_a, 0)?)?;
+                        Some(fused_dwd_patch_affine_u8(&raw, 1)?)
+                    } else {
+                        None
+                    };
+                    let r_opt = if !rest_idx.is_empty() {
+                        let nr = rest_idx.len() as i32;
+                        let idx_a = Array::from_slice(&rest_idx, &[nr]);
+                        let raw = self.proj_out.forward(&x_norm.take_axis(&idx_a, 0)?)?;
+                        Some(fused_dwd_patch_affine_u8(&raw, 4)?)
+                    } else {
+                        None
+                    };
+                    (f_opt, r_opt)
+                } else {
+                    (None, None)
+                };
+
+                if rank != 0 {
+                    let mut to_eval: Vec<&Array> = Vec::with_capacity(2);
+                    if let Some(ref f) = first_local { to_eval.push(f); }
+                    if let Some(ref r) = rest_local { to_eval.push(r); }
+                    if !to_eval.is_empty() {
+                        mlx_rs::transforms::eval(to_eval)?;
+                    }
+                    if let Some(ref f) = first_local {
+                        let tok = dist.send(f, 0)?;
+                        tok.eval()?;
+                    }
+                    if let Some(ref r) = rest_local {
+                        let tok = dist.send(r, 0)?;
+                        tok.eval()?;
+                    }
+                    return Ok(zeros::<u8>(&[1])?);
                 }
-                let (xg_mid, h2) = fused_vit_scale_res_rmsnorm_f32(
-                    &xg,
-                    &attn_out,
-                    &blk.scale1,
-                    &blk.norm2_w,
-                    SOL_NORM_EPS,
+
+                // Rank 0 overlaps its own local Step-4 GPU execution with RDMA receives from ranks 1..world!
+                let mut r0_eval: Vec<&Array> = Vec::with_capacity(2);
+                if let Some(ref f) = first_local { r0_eval.push(f); }
+                if let Some(ref r) = rest_local { r0_eval.push(r); }
+                if !r0_eval.is_empty() {
+                    mlx_rs::transforms::async_eval(r0_eval)?;
+                }
+
+                let mut all_first: Vec<Array> = Vec::with_capacity(world as usize);
+                let mut all_rest: Vec<Array> = Vec::with_capacity(world as usize);
+                if let Some(f) = first_local { all_first.push(f); }
+                if let Some(r) = rest_local { all_rest.push(r); }
+
+                for src in 1..world {
+                    let src_lo = src * s_local;
+                    let src_hi_x = (src_lo + s_local).min(n);
+                    let (nf_src, nr_src) = count_rank_patch_rows(src_lo, src_hi_x, hw);
+                    if nf_src > 0 {
+                        let rx = dist.recv(&[nf_src, 768], Dtype::Uint8, src)?;
+                        rx.eval()?;
+                        all_first.push(rx);
+                    }
+                    if nr_src > 0 {
+                        let rx = dist.recv(&[nr_src, 3072], Dtype::Uint8, src)?;
+                        rx.eval()?;
+                        all_rest.push(rx);
+                    }
+                }
+
+                let first_cat = if all_first.is_empty() {
+                    dummy_u8.clone()
+                } else if all_first.len() == 1 {
+                    all_first.pop().unwrap()
+                } else {
+                    let refs: Vec<&Array> = all_first.iter().collect();
+                    concatenate_axis(&refs, 0)?
+                };
+                let rest_cat = if all_rest.is_empty() {
+                    dummy_u8
+                } else if all_rest.len() == 1 {
+                    all_rest.pop().unwrap()
+                } else {
+                    let refs: Vec<&Array> = all_rest.iter().collect();
+                    concatenate_axis(&refs, 0)?
+                };
+
+                let rgb_u8 = fused_dwd_unpatch_u8(
+                    &first_cat,
+                    &rest_cat,
+                    h_lat as i32,
+                    w_lat as i32,
+                    num_frames as i32,
                 )?;
-                let fc1_out = blk.w1.forward(&h2)?;
-                let swi = fused_swiglu_packed(&fc1_out)?;
-                let mut mlp_out = blk.w2.forward(&swi)?;
-                if dist.world() > 1 {
-                    mlp_out = dist.all_sum(&mlp_out)?;
+                rgb_u8.eval()?;
+                Ok(rgb_u8)
+            }
+            DwdTrunkOut::Full(x) => {
+                if dist.rank() != 0 {
+                    return Ok(zeros::<u8>(&[1])?);
                 }
-                let xg_next = fused_vit_scale_res(&xg_mid, &mlp_out, &blk.scale2)?;
-                x = xg_next.index(..n).contiguous()?;
-                g = xg_next.index(n..).contiguous()?;
-                mlx_rs::transforms::async_eval([&x, &g])?;
+                let x_norm = layer_norm(
+                    &x.as_dtype(Dtype::Float32)?,
+                    Some(&self.norm_out_w),
+                    Some(&self.norm_out_b),
+                    SOL_NORM_EPS,
+                )?
+                .as_dtype(self.dtype)?
+                .reshape(&[t_lat as i32, hw, SOL_DIM])?;
+
+                let mut first_idx: Vec<i32> = Vec::new();
+                let mut rest_idx: Vec<i32> = Vec::new();
+                for ti in 0..t_lat {
+                    if ti % SOL_BLOCK == 0 { first_idx.push(ti as i32); } else { rest_idx.push(ti as i32); }
+                }
+                let first_u8 = if !first_idx.is_empty() {
+                    let nf = first_idx.len() as i32;
+                    let idx_a = Array::from_slice(&first_idx, &[nf]);
+                    let xf = x_norm.take_axis(&idx_a, 0)?.reshape(&[nf * hw, SOL_DIM])?;
+                    let raw = self.first_frame_proj_out.forward(&xf)?;
+                    fused_dwd_patch_affine_u8(&raw, 1)?
+                } else {
+                    dummy_u8.clone()
+                };
+                let rest_u8 = if !rest_idx.is_empty() {
+                    let nr = rest_idx.len() as i32;
+                    let idx_a = Array::from_slice(&rest_idx, &[nr]);
+                    let xr = x_norm.take_axis(&idx_a, 0)?.reshape(&[nr * hw, SOL_DIM])?;
+                    let raw = self.proj_out.forward(&xr)?;
+                    fused_dwd_patch_affine_u8(&raw, 4)?
+                } else {
+                    dummy_u8
+                };
+                let rgb_u8 = fused_dwd_unpatch_u8(
+                    &first_u8,
+                    &rest_u8,
+                    h_lat as i32,
+                    w_lat as i32,
+                    num_frames as i32,
+                )?;
+                rgb_u8.eval()?;
+                Ok(rgb_u8)
             }
         }
+    }
+
+    /// Decode DiT post-block target video hidden states `x_vid [t*h*w, 5376]` directly into
+    /// `[num_frames, 2*h*16, 2*w*16, 3]` float32 RGB in `[0, 1]` using 8-layer TP=4 SolH3DWDHead!
+    pub fn decode_from_dit_hidden(
+        &self,
+        x_vid: &Array,
+        dwd_scale: &Array, // [5376] bf16 (single video timestep row)
+        dwd_shift: &Array, // [5376] bf16
+        t_lat: usize,
+        patch_h: usize, // latent_h / 2
+        patch_w: usize, // latent_w / 2
+        num_frames: usize,
+        dist: &Dist,
+    ) -> Result<Array, Exception> {
+        let h_lat = patch_h * 2;
+        let w_lat = patch_w * 2;
+        let x = match self.run_dwd_trunk(x_vid, dwd_scale, dwd_shift, t_lat, patch_h, patch_w, dist)? {
+            DwdTrunkOut::Sharded { xg_local, n, .. } => {
+                let xg_full = dist.all_gather(&xg_local)?;
+                xg_full.eval()?;
+                xg_full.index(..n).contiguous()?
+            }
+            DwdTrunkOut::Full(x) => x,
+        };
 
         // 4. Final LayerNorm + BATCHED first-frame / rest-frame pixel projections (2 giant 194 TOP/s NAX matmuls instead of 31!)
         if dist.rank() != 0 {
