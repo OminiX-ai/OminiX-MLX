@@ -323,13 +323,20 @@ impl MlxUnifiedKvBackend {
     /// Stages a real MLX unified-memory slot (e.g. extracted from a live [`Session`]) directly
     /// into `slot_id` without copying tensor payloads.
     pub fn stage_slot(&self, slot_id: usize, slot: MlxUnifiedSlot) -> KdnResult<()> {
+        self.replace_slot(slot_id, slot).map(drop)
+    }
+
+    fn replace_slot(
+        &self,
+        slot_id: usize,
+        slot: MlxUnifiedSlot,
+    ) -> KdnResult<Option<MlxUnifiedSlot>> {
         if slot.token_count == 0 {
             return Err(KdnError::InvalidArgument(
                 "MlxUnifiedSlot token_count must be > 0".into(),
             ));
         }
-        self.slots.lock().unwrap().insert(slot_id, slot);
-        Ok(())
+        Ok(self.slots.lock().unwrap().insert(slot_id, slot))
     }
 
     /// Cheap reference-counted clone of the MLX unified-memory `Array`s in `slot_id` (zero copy).
@@ -803,6 +810,15 @@ impl MlxKdnBridge {
     ) -> Result<Vec<ChunkId>, String> {
         let pos = session.position.max(0) as usize;
         let usable = pos.min(cache_key_tokens.len());
+        // Reject before changing the cache. Otherwise a long export can evict
+        // its own prefix and still publish a context naming every block.
+        let required = usable / DSV41_DEFAULT_BLOCK_TOKENS;
+        let capacity = self.bridge.stats().block_manager.total_blocks;
+        if required > capacity {
+            return Err(format!(
+                "KDN prefix needs {required} blocks, capacity is {capacity} (DSV41_KDN_MAX_BLOCKS)"
+            ));
+        }
         let hasher = self.prefix_hasher();
         let cids = hasher.hash_all_full_blocks(&cache_key_tokens[..usable]);
         if cids.is_empty() {
@@ -812,21 +828,35 @@ impl MlxKdnBridge {
         }
 
         let now_ms = now_unix_ms();
+        let mut placed = HashMap::with_capacity(cids.len());
+        let mut moves_left = cids.len();
         for (idx, &cid) in cids.iter().enumerate() {
             let token_start = idx * DSV41_DEFAULT_BLOCK_TOKENS;
             let token_count = DSV41_DEFAULT_BLOCK_TOKENS;
             let is_last = idx + 1 == cids.len();
-            let slot_id = self
-                .bridge
-                .allocate_and_seal_slot(cid)
-                .map_err(|e| format!("allocate MLX KDN slot {}: {e}", cid.short_hex()))?;
-            let unified_slot = session
+            let mut unified_slot = session
                 .extract_kdn_slot(cid, token_start, token_count, include_swa_on_last && is_last)
                 .map_err(|e| format!("extract MLX session chunk {}: {e}", cid.short_hex()))?;
             let raw_bytes = unified_slot.raw_bf16_bytes() as u64;
-            self.backend
-                .stage_slot(slot_id, unified_slot)
-                .map_err(|e| format!("stage MLX unified slot {}: {e}", cid.short_hex()))?;
+            // A shared-prefix hit does not move its slot to the back of the
+            // eviction queue. If a later miss displaces such a hit, reinsert
+            // the evaluated arrays without re-reading or copying the KV.
+            loop {
+                let id = unified_slot.chunk_id;
+                let slot_id = self.bridge.allocate_and_seal_slot(id)
+                    .map_err(|e| format!("allocate MLX KDN slot {}: {e}", id.short_hex()))?;
+                let replaced = self.backend.replace_slot(slot_id, unified_slot)
+                    .map_err(|e| format!("stage MLX unified slot {}: {e}", id.short_hex()))?;
+                let Some(previous) = placed.insert(slot_id, id) else { break };
+                if previous == id {
+                    break;
+                }
+                // Bound recovery if another writer changes the arena concurrently.
+                moves_left = moves_left.checked_sub(1)
+                    .ok_or_else(|| "KDN prefix evicted during staging".to_string())?;
+                unified_slot = replaced.filter(|s| s.chunk_id == previous)
+                    .ok_or_else(|| "KDN slot changed during staging".to_string())?;
+            }
 
             self.registry.write().unwrap().chunks.insert(
                 cid,
@@ -841,6 +871,9 @@ impl MlxKdnBridge {
             );
         }
 
+        if !self.has_all_chunks(&cids) {
+            return Err("KDN prefix no longer resident after staging".into());
+        }
         if let Some(cid_str) = ctx_id {
             let prefix_tokens = cids.len() * DSV41_DEFAULT_BLOCK_TOKENS;
             self.registry.write().unwrap().ctxs.insert(
@@ -1812,5 +1845,108 @@ mod tests {
                 "IndexerKey block {idx} must be 0-bit exact"
             );
         }
+    }
+
+    #[test]
+    fn fp4_staged_slots_retain_only_their_rows() {
+        // The MLX counters and the cached FP4 switch are process-wide. Run this
+        // test alone so it also works in a parallel test suite with FP4 off.
+        const CHILD: &str = "DSV41_TEST_STAGED_SLOT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("OMINIX_ACTIVE_FP4_KV", "1")
+                .env("OMINIX_ACTIVE_HOT_TAIL_ROWS", "512")
+                .env("OMINIX_ACTIVE_BLOCK_ROWS", "64")
+                .env_remove("DSV41_ACTIVE_NVME_KV_DIR")
+                .env_remove("OMINIX_ACTIVE_NVME_KV_DIR")
+                .env_remove("GLM53_ACTIVE_NVME_KV_DIR")
+                .env_remove("GLM54_ACTIVE_NVME_KV_DIR")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let active = || {
+            let mut bytes = 0;
+            unsafe {
+                assert_eq!(mlx_sys::mlx_synchronize(mlx_rs::Stream::gpu().as_ptr()), 0);
+                assert_eq!(mlx_sys::mlx_get_active_memory(&mut bytes), 0);
+            }
+            bytes
+        };
+        let model = "DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp";
+        let bridge = MlxKdnBridge::new("local", "test", model, 1, 32, 0, 4).unwrap();
+        let tokens: Vec<i32> = (0..4096).map(|n| n + 1000).collect();
+        let ids = bridge.prefix_hasher().hash_all_full_blocks(&tokens);
+        let chunks: Vec<_> = ids.iter().enumerate().map(|(i, &cid)| {
+            make_exact_grid_host_chunk(cid, model, i * 256, 256, i + 1)
+        }).collect();
+        let slots: Vec<_> = chunks.iter()
+            .map(|chunk| MlxUnifiedSlot::from_host_chunk(chunk, true).unwrap()).collect();
+        let session = Session::from_kdn_slots(&slots, 40, 2, [-1, -1, -1]).unwrap();
+        mlx_rs::transforms::eval(session.pending()).unwrap();
+        drop(slots);
+        let before = active();
+        for _ in 0..2 {
+            assert_eq!(bridge.stage_session(&session, &tokens, None, false).unwrap(), ids);
+        }
+        let added = active().saturating_sub(before);
+        drop(session);
+
+        let mut payload = 0;
+        for chunk in chunks {
+            let sid = bridge.slice_bridge().slot_of(&chunk.chunk_id).unwrap();
+            let slot = bridge.backend().clone_slot(sid).unwrap();
+            payload += slot.raw_bf16_bytes();
+            assert!(slot.to_host_chunk(model).unwrap() == chunk);
+        }
+        // Include the uncompressed tail, packed prefix, and paired index keys.
+        // A slice of a full materialization retains ~160 MiB for a 12.5 MiB payload.
+        assert_eq!(payload, 16 * 819_200);
+        assert!(
+            added <= payload + (1 << 20),
+            "added {added} bytes for {payload} payload bytes"
+        );
+    }
+
+    #[test]
+    fn full_bridge_keeps_shared_prefix_and_rejects_oversize_without_eviction() {
+        const BLOCK: usize = DSV41_DEFAULT_BLOCK_TOKENS;
+        let model = "DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp";
+        let bridge = MlxKdnBridge::new("local", "test", model, 1, 16, 0, 4).unwrap();
+        let mut tokens: Vec<i32> = (0..(17 * BLOCK) as i32).collect();
+        let ids = bridge.prefix_hasher().hash_all_full_blocks(&tokens);
+        let chunks: Vec<_> = ids.iter().enumerate().map(|(i, &cid)| {
+            make_exact_grid_host_chunk(cid, model, i * BLOCK, BLOCK, i + 1)
+        }).collect();
+        let slots: Vec<_> = chunks.iter()
+            .map(|chunk| MlxUnifiedSlot::from_host_chunk(chunk, true).unwrap()).collect();
+        let session = Session::from_kdn_slots(&slots, 40, 2, [-1, -1, -1]).unwrap();
+        let first = bridge.stage_session(&session, &tokens[..16 * BLOCK], None, false).unwrap();
+        assert!(bridge.has_all_chunks(&first));
+
+        // A new last block can recycle the first shared slot when the arena is full.
+        tokens[16 * BLOCK - 1] += 1;
+        let branch = bridge.stage_session(&session, &tokens[..16 * BLOCK], Some("b"), false).unwrap();
+        assert_eq!(&branch[..15], &first[..15]);
+        assert_ne!(branch[15], first[15]);
+        assert!(bridge.has_all_chunks(&branch));
+        assert!(bridge.slice_bridge().slot_of(&first[15]).is_none());
+        for (i, &cid) in branch.iter().enumerate() {
+            let sid = bridge.slice_bridge().slot_of(&cid).unwrap();
+            let got = bridge.backend().get_slot_host_chunk(sid).unwrap().unwrap();
+            assert_eq!(got.chunk_id, cid);
+            assert_eq!(got.token_start, i * BLOCK);
+            assert!(got.long_kv == chunks[i].long_kv && got.indexer_keys == chunks[i].indexer_keys);
+        }
+
+        let err = bridge.stage_session(&session, &tokens, Some("oversize"), false).unwrap_err();
+        assert!(err.contains("17") && err.contains("16"));
+        assert!(bridge.get_context("oversize").is_none());
+        assert!(bridge.has_all_chunks(&branch));
+        assert_eq!(bridge.get_context("b").unwrap().chunk_ids, branch);
     }
 }
