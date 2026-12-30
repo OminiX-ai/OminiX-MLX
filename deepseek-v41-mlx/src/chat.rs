@@ -714,29 +714,113 @@ pub struct ParsedToolCall {
     pub arguments: Value,
 }
 
+/// Incremental DSML tool-call splitter for streaming completions.
+///
+/// Buffers only potential `<｜DSML｜calls>` / `</｜DSML｜calls>` tag prefixes and trailing
+/// whitespace so DSML markup and pre-tag spacing never leak into SSE content deltas, while
+/// returning the exact same clean text and parsed tool calls as [`parse_dsml_tool_calls`].
+#[derive(Default)]
+pub struct DsmlStream {
+    text: String,
+    tag: String,
+    calls: Vec<ParsedToolCall>,
+    block: Option<String>,
+    committed: usize,
+    trim_end: bool,
+}
+
+impl DsmlStream {
+    /// Feed the next decoded text delta and return the newly committed non-DSML slice
+    /// safe to stream immediately to the client.
+    pub fn push(&mut self, piece: &str) -> &str {
+        let start = self.committed;
+        for part in piece.split_inclusive(|c| c == '<' || c == '>') {
+            if part.ends_with('<') {
+                if !self.tag.is_empty() {
+                    self.resolve_tag();
+                }
+                self.literal(&part[..part.len() - 1]);
+                self.tag.push('<');
+            } else if !self.tag.is_empty() {
+                self.tag.push_str(part);
+                let prefix = if self.block.is_some() { "</｜DSML｜" } else { "<｜DSML｜" };
+                let could_be = if self.tag.len() <= prefix.len() {
+                    prefix.starts_with(&self.tag)
+                } else {
+                    self.tag.starts_with(prefix)
+                };
+                if !could_be || part.ends_with('>') {
+                    self.resolve_tag();
+                }
+            } else {
+                self.literal(part);
+            }
+        }
+        &self.text[start..self.committed]
+    }
+
+    /// Finalize the stream at EOS, returning `(unemitted_tail, full_clean_text, parsed_tool_calls)`.
+    pub fn finish(mut self) -> (String, String, Vec<ParsedToolCall>) {
+        let start = self.committed;
+        self.resolve_tag();
+        if let Some(block) = self.block.take() {
+            parse_dsml_invokes(&block, &mut self.calls);
+        }
+        if self.trim_end {
+            self.text.truncate(self.committed);
+        }
+        let tail = self.text[start..].to_string();
+        (tail, self.text, self.calls)
+    }
+
+    fn resolve_tag(&mut self) {
+        let mut tag = std::mem::take(&mut self.tag);
+        if self.block.is_some() {
+            if find_dsml_close_tag(&tag, "calls").is_some() {
+                if let Some(block) = self.block.take() {
+                    parse_dsml_invokes(&block, &mut self.calls);
+                }
+            } else {
+                self.literal(&tag);
+            }
+        } else if find_dsml_tag(&tag, "calls").is_some() {
+            self.block = Some(String::new());
+            self.trim_end = true;
+            if self.committed == 0 {
+                self.text.clear();
+            }
+        } else {
+            self.literal(&tag);
+        }
+        tag.clear();
+        self.tag = tag;
+    }
+
+    fn literal(&mut self, s: &str) {
+        if let Some(block) = &mut self.block {
+            block.push_str(s);
+            return;
+        }
+        let s = if self.trim_end && self.committed == 0 {
+            s.trim_start()
+        } else {
+            s
+        };
+        let trimmed_len = s.trim_end().len();
+        if trimmed_len > 0 {
+            self.committed = self.text.len() + trimmed_len;
+        }
+        self.text.push_str(s);
+    }
+}
+
 /// Extract `<｜DSML｜calls>...</｜DSML｜calls>` blocks from model output, returning
 /// `(remaining_text, parsed_tool_calls)`. Tolerates optional space after `｜DSML｜`.
 pub fn parse_dsml_tool_calls(content: &str) -> (String, Vec<ParsedToolCall>) {
-    const DSML: &str = "｜DSML｜";
-    if !content.contains(DSML) {
-        return (content.to_string(), Vec::new());
-    }
-    let mut text = String::new();
-    let mut calls = Vec::new();
-    let mut rest = content;
-
-    while let Some(open_pos) = find_dsml_tag(rest, "calls") {
-        text.push_str(&rest[..open_pos.0]);
-        let after_open = &rest[open_pos.1..];
-        let (block, next_rest) = match find_dsml_close_tag(after_open, "calls") {
-            Some((end_s, end_e)) => (&after_open[..end_s], &after_open[end_e..]),
-            None => (after_open, ""),
-        };
-        parse_dsml_invokes(block, &mut calls);
-        rest = next_rest;
-    }
-    text.push_str(rest);
-    (text.trim().to_string(), calls)
+    let mut stream = DsmlStream::default();
+    stream.push(content);
+    let (_tail, text, calls) = stream.finish();
+    (text, calls)
 }
 
 fn find_dsml_tag(s: &str, name: &str) -> Option<(usize, usize)> {
@@ -1005,6 +1089,81 @@ mod tests {
         c += &b;
         assert_eq!(r, "We need to think.");
         assert_eq!(c, "The answer is 4.");
+    }
+
+    #[test]
+    fn dsml_stream_matches_whole_parse_across_arbitrary_token_splits() {
+        let cases = [
+            // 1. Text + whitespace + spaced DSML calls
+            (
+                "Checking file.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">src/main.rs</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"limit\" string=\"false\">42</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+                "Checking file.",
+                1usize,
+            ),
+            // 2. Leading whitespace + tool call only (no visible text)
+            (
+                "\n\n  <｜DSML｜calls><｜DSML｜invoke name=\"ls\"><｜DSML｜parameter name=\"dir\" string=\"true\">.</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜calls>\n",
+                "",
+                1usize,
+            ),
+            // 3. False-alarm angle brackets + double `<` before real DSML block
+            (
+                "if a < b && c > d and <<｜DSML｜calls><｜DSML｜invoke name=\"ping\"></｜DSML｜invoke></｜DSML｜calls>",
+                "if a < b && c > d and <",
+                1usize,
+            ),
+            // 4. Unclosed DSML calls block at EOS
+            (
+                "Working...\n<｜DSML｜ calls><｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"x\" string=\"false\">true</｜DSML｜ parameter></｜DSML｜ invoke>",
+                "Working...",
+                1usize,
+            ),
+            // 5. Plain text with `<` and trailing spaces (no DSML -> untouched)
+            (
+                "  value < 10 and <｜not_dsml｜> ok  ",
+                "  value < 10 and <｜not_dsml｜> ok  ",
+                0usize,
+            ),
+            // 6. Incomplete tag prefix at EOS flushed cleanly as literal
+            (
+                "prefix <｜DS",
+                "prefix <｜DS",
+                0usize,
+            ),
+            // 7. Tool call followed by trailing text after close tag
+            (
+                "\n<｜DSML｜calls><｜DSML｜invoke name=\"f\"></｜DSML｜invoke></｜DSML｜calls>\n\nAfter.",
+                "After.",
+                1usize,
+            ),
+        ];
+
+        for (input, want_text, want_calls) in cases {
+            let (whole_text, whole_calls) = parse_dsml_tool_calls(input);
+            assert_eq!(whole_text, want_text, "whole parse mismatch on {input:?}");
+            assert_eq!(whole_calls.len(), want_calls);
+
+            // Stream 1 char at a time AND 3 chars at a time to stress every UTF-8 / tag boundary.
+            for step in [1usize, 3, 7] {
+                let chars: Vec<char> = input.chars().collect();
+                let mut stream = DsmlStream::default();
+                let mut emitted = String::new();
+                for chunk in chars.chunks(step) {
+                    let s: String = chunk.iter().collect();
+                    let delta = stream.push(&s);
+                    assert!(
+                        !delta.contains("｜DSML｜"),
+                        "DSML leaked into SSE delta {delta:?} (step={step}, input={input:?})"
+                    );
+                    emitted.push_str(delta);
+                }
+                let (tail, full, calls) = stream.finish();
+                emitted.push_str(&tail);
+                assert_eq!(emitted, want_text, "streamed text mismatch (step={step}) on {input:?}");
+                assert_eq!(full, whole_text, "full text mismatch (step={step}) on {input:?}");
+                assert_eq!(calls, whole_calls, "calls mismatch (step={step}) on {input:?}");
+            }
+        }
     }
 
     #[test]
