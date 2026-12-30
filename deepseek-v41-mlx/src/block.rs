@@ -576,7 +576,7 @@ impl SparseBlock {
         crate::attn::host_add(0, t0);
         rowcheck("sparse q", &p.q)?;
         rowcheck("sparse kv", &p.kv_new)?;
-        let a = self.attn.attend_batch(fa, &p, pos, states, shared)?;
+        let a = self.attn.attend_batch(fa, &p, pos, states, shared, group)?;
         rowcheck("sparse attn", &a)?;
         let y = attn_sum(a, &self.attn.base, group)?;
         let t5 = std::time::Instant::now();
@@ -606,7 +606,7 @@ impl SparseBlock {
         let (pj, fa) = (f.proj.as_ref().ok_or_else(|| Exception::custom("a batch needs the fused input launches"))?, f.attn.as_ref().ok_or_else(|| Exception::custom("a batch needs the attention launch"))?);
         let t_half = std::time::Instant::now();
         let (p, mixes) = pj.run_at(h, pre, pos)?;
-        let y = attn_sum(self.attn.attend_stacked_rows(fa, &p, sess, stack, states, shared)?, &self.attn.base, group)?;
+        let y = attn_sum(self.attn.attend_stacked_rows(fa, &p, sess, stack, states, shared, group)?, &self.attn.base, group)?;
         if crate::model::layer_sync_level() >= 2 {
             mlx_rs::transforms::eval([&y])?;
             crate::model::ATTN_HALF_NS.fetch_add(t_half.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -624,7 +624,7 @@ impl SparseBlock {
     pub fn forward_stacked(&self, f: &FusedBlock, h: &Array, pre: &Array, pos: &[i32], slot: &[i32], stack: &mut crate::attn::LayerStack, states: &mut [&mut crate::attn::SparseState], shared: &mut [crate::attn::Shared], group: Option<&Group>) -> Result<(Array, Array), Exception> {
         let (pj, fa) = (f.proj.as_ref().ok_or_else(|| Exception::custom("a batch needs the fused input launches"))?, f.attn.as_ref().ok_or_else(|| Exception::custom("a batch needs the attention launch"))?);
         let (p, mixes) = pj.run_at(h, pre, pos)?;
-        let y = attn_sum(self.attn.attend_stacked(fa, &p, pos, slot, stack, states, shared)?, &self.attn.base, group)?;
+        let y = attn_sum(self.attn.attend_stacked(fa, &p, pos, slot, stack, states, shared, group)?, &self.attn.base, group)?;
         ffn_after_attn(&self.ffn, f, &y, h, &mixes, group)
     }
 
@@ -723,7 +723,7 @@ impl SparseBlock {
             let (p, mixes) = pj.run(h, pre, start)?;
             // Timing ablations (`DSV41_ABLATE`, values are then wrong), as on the path below.
             let ablate = std::env::var("DSV41_ABLATE").unwrap_or_default();
-            let y = if ablate == "attn" || ablate == "both" { p.h.clone() } else { attn_sum(self.attn.forward_fused_from(fa, &p, start, state, shared)?, &self.attn.base, group)? };
+            let y = if ablate == "attn" || ablate == "both" { p.h.clone() } else { attn_sum(self.attn.forward_fused_from(fa, &p, start, state, shared, group)?, &self.attn.base, group)? };
             if ablate == "ffn" || ablate == "both" {
                 return Ok((post_fast(&y, h, &mixes.post, &mixes.comb)?, mixes.pre));
             }

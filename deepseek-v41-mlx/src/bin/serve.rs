@@ -342,6 +342,18 @@ fn run(eng: &mut Engine, workers: &mut Workers, op: &Op, group: Option<&Group>) 
     eng.apply(op, group)
 }
 
+/// Like `run`, passing an optional Rank-0 hybrid DSpark -> Copy suffix extender into `apply_with_extender`.
+fn run_with_extender(
+    eng: &mut Engine,
+    workers: &mut Workers,
+    op: &Op,
+    group: Option<&Group>,
+    copy_extender: Option<deepseek_v41_mlx::model::CopyExtendFn<'_>>,
+) -> Result<Vec<(i32, Vec<i32>)>, Exception> {
+    workers.send(op).map_err(|e| Exception::custom(format!("the control channel: {e}")))?;
+    eng.apply_with_extender(op, group, copy_extender)
+}
+
 fn worker_loop(eng: &mut Engine, addr: &str, rank: i32, group: Option<&Group>) -> Result<(), Exception> {
     let t = Instant::now();
     let c = loop {
@@ -604,6 +616,50 @@ impl CopyHistory {
         };
         let len = cap.min(avail);
         (len >= 4).then(|| (&self.tokens[start..start + len], matched))
+    }
+
+    /// Virtual-tail lookup against this session's `CopyHistory` (used by Hybrid DSpark -> Copy Suffix Extension):
+    /// checks 16-token exact index first, then falls back to 8-token index requiring `>= min_match` (typically 12)
+    /// consecutive matching tokens ending at the end of `tail`.
+    fn draft_v2_for_tail_min(&mut self, tail: &[i32], limit: usize, min_match: usize) -> Option<(&[i32], usize)> {
+        if self.draft_v2_for_tail(tail, limit).is_some() {
+            return self.draft_v2_for_tail(tail, limit);
+        }
+        const MAX_BACK: usize = 64;
+        if min_match >= COPY_MATCH || tail.len() < COPY_SHORT || limit < 2 {
+            return None;
+        }
+        self.ensure_short_index();
+        let key8: [i32; COPY_SHORT] = tail[tail.len() - COPY_SHORT..].try_into().ok()?;
+        let starts = self.following8.get(&key8)?;
+        let n = self.tokens.len();
+        let mut best: Option<(usize, usize, usize)> = None;
+        for start in starts.iter_rev() {
+            let max_avail = limit.min(n - start);
+            let avail = self.tokens[start..start + max_avail]
+                .iter()
+                .position(|&t| t < 0)
+                .unwrap_or(max_avail);
+            if avail < 2 {
+                continue;
+            }
+            let mut m = COPY_SHORT;
+            while m < MAX_BACK
+                && start > m
+                && tail.len() > m
+                && self.tokens[start - 1 - m] >= 0
+                && self.tokens[start - 1 - m] == tail[tail.len() - 1 - m]
+            {
+                m += 1;
+            }
+            if m >= min_match && best.is_none_or(|(bm, _, _)| m > bm) {
+                best = Some((m, start, avail));
+            }
+        }
+        let (matched, start, avail) = best?;
+        let cap = limit.min(6);
+        let len = cap.min(avail);
+        (len >= 2).then(|| (&self.tokens[start..start + len], matched))
     }
 
     /// `copy_v2` suffix lookup: scans up to 8 recent occurrences per match key and selects the occurrence with the
@@ -3082,7 +3138,50 @@ fn scheduler(
                 op = Op::GroupCopyStep { slots, copies, probs };
             }
         }
-        let out = run(eng, workers, &op, group)?;
+        let out = if n_live == 1
+            && matches!(op, Op::Step { .. })
+            && copy_width > 0
+            && copy_v2
+            && deepseek_v41_mlx::model::dspark_copy_extend()
+        {
+            let r = &mut live[0];
+            let max_rem = r.job.max_tokens.saturating_sub(r.generated + 1);
+            let ema = r.copy_ema;
+            let ema_n = r.copy_verified_ema_n;
+            let streak = r.copy_streak;
+            let history = r.copy_history.get_or_insert_with(|| CopyHistory::from_tokens(&r.job.prompt, r.unindexed.drain(..)));
+            let mut ext_fn = |dspark_drafts: &[i32], max_ext: usize| -> Option<(Vec<i32>, f32)> {
+                let cap = max_ext.min(max_rem.saturating_sub(dspark_drafts.len()));
+                if cap < 2 || dspark_drafts.is_empty() {
+                    return None;
+                }
+                let mut vtail = [0i32; 64];
+                let keep_h = 64usize.saturating_sub(dspark_drafts.len());
+                let htail = history.tail(keep_h);
+                let n_h = htail.len();
+                let n_d = dspark_drafts.len().min(64 - n_h);
+                vtail[..n_h].copy_from_slice(htail);
+                vtail[n_h..n_h + n_d].copy_from_slice(&dspark_drafts[..n_d]);
+                let vt = &vtail[..n_h + n_d];
+                let own = history.draft_v2_for_tail_min(vt, cap, 12).map(|(d, m)| (d.to_vec(), m));
+                let best = if shared_copy && own.as_ref().map_or(true, |(_, m)| *m < 24) {
+                    match (own, shared_copy_pool.draft_v2(vt, cap)) {
+                        (Some((_, om)), Some((sd, sm))) if sm > om => Some((sd.to_vec(), sm)),
+                        (Some(o), _) => Some(o),
+                        (None, Some((sd, sm))) => Some((sd.to_vec(), sm)),
+                        (None, None) => None,
+                    }
+                } else {
+                    own
+                };
+                let (ext_toks, mlen) = best?;
+                let p_ext = copy_v2_prob(mlen, ema, ema_n, streak);
+                Some((ext_toks, p_ext))
+            };
+            run_with_extender(eng, workers, &op, group, Some(&mut ext_fn))?
+        } else {
+            run(eng, workers, &op, group)?
+        };
         if matches!(op, Op::CopyStep { .. }) {
             let acc = out.first().map_or(0, |(_, t)| t.len().saturating_sub(1));
             let proposed = match &op { Op::CopyStep { drafts, .. } => drafts.len(), _ => 0 };
@@ -6086,6 +6185,32 @@ mod tests {
     #[test]
     fn shared_copy_pool_matches_across_sessions_isolates_segments_and_rotates() {
         let mut pool = super::SharedCopyPool::new(80);
+        // Also verify virtual-tail hybrid extension matching when DSpark's 5-token draft completes a 12+ token match.
+        let mut h = super::CopyHistory::default();
+        let prompt: Vec<i32> = (100..160).collect();
+        for &t in &prompt {
+            h.push(t);
+        }
+        // Append only 9 tokens of a repeat (below COPY_MATCH=16, so normal CopyStep would miss!)
+        for &t in &prompt[10..19] {
+            h.push(t);
+        }
+        assert!(h.draft_v2(14, super::COPY_MATCH).is_none(), "normal CopyStep should miss on 9-token prefix");
+        // DSpark drafts the next 5 tokens [prompt[19..24]]: virtual tail now matches 14 tokens (>= 12)!
+        let dspark = &prompt[19..24];
+        let mut vtail = Vec::new();
+        vtail.extend_from_slice(h.tail(59));
+        vtail.extend_from_slice(dspark);
+        let (ext, matched) = h.draft_v2_for_tail_min(&vtail, 10, 12).expect("hybrid virtual tail must hit");
+        assert!(matched >= 14, "expected >=14 matched tokens, got {matched}");
+        assert_eq!(ext, &prompt[24..24 + ext.len()]);
+        assert!(ext.len() >= 4);
+        // Verify economic optimizer strictly extends past 5 drafts when DSpark chain + copy match are confident.
+        let p_comb = [0.95f32, 0.94, 0.93, 0.92, 0.92, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95];
+        let (picks, _) = deepseek_v41_mlx::policy::choose_group_rows(&[&p_comb], |rows| {
+            2.4 + 10.6 + 1.65 * (rows - 1) as f32
+        });
+        assert!(picks[0] > 5, "expected hybrid extension past 5 drafts, got {}", picks[0]);
         // Session 1 ingests a 48-token code span.
         let seg1: Vec<i32> = (1000..1048).collect();
         pool.ingest_slice(&seg1);

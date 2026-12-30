@@ -406,6 +406,89 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn bench_lm_head_bf16_vs_sk_vs_fp8() {
+        // Exact DS4F-1214 TP=4 per-rank lm_head: [32320, 5120] (331 MB bf16 vs 171 MB MXFP8)
+        let (vocab, dim) = (32_320i32, 5120i32);
+        let w = mlx_rs::random::uniform::<_, f32>(-0.1, 0.1, &[vocab, dim], None)
+            .unwrap()
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let norm_w = Array::ones::<f32>(&[dim]).unwrap().as_dtype(Dtype::Bfloat16).unwrap();
+        mlx_rs::transforms::eval([&w, &norm_w]).unwrap();
+
+        let k_rows = crate::fastk::MetalKernel::new("dsv41_head_rows", &["x", "w"], &["logits"], include_str!("kernels/head_rows.metal"), "").unwrap();
+        let k_gate = crate::fastk::MetalKernel::new("dsv41_head", &["x", "w"], &["logits"], include_str!("kernels/gate.metal"), "").unwrap();
+        let ends = Ends {
+            embed: Array::zeros::<f32>(&[1, dim]).unwrap(),
+            norm_weight: norm_w.clone(),
+            head_f32: Array::zeros::<f32>(&[1, dim]).unwrap(),
+            head16: Some((k_gate, w.clone())),
+            head_rows: Some(k_rows),
+            head_nax: Some(head_nax_kernel().unwrap()),
+            head_nax_sk: Some(head_nax_sk_kernel().unwrap()),
+            head_fp8: std::sync::OnceLock::new(),
+            vocab_lo: 0,
+            vocab_shards: 4,
+            norm_eps: 1e-6,
+            copies: 4,
+        };
+
+        // Pipelined GPU measurement (no per-call host sync overhead).
+        let measure_ms = |iters: usize, f: &dyn Fn() -> Array| -> f64 {
+            for _ in 0..5 {
+                f().eval().unwrap();
+            }
+            let t0 = std::time::Instant::now();
+            let mut outs = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                outs.push(f());
+            }
+            mlx_rs::transforms::eval(outs.iter()).unwrap();
+            t0.elapsed().as_secs_f64() * 1e3 / iters as f64
+        };
+
+        eprintln!("=== M5 Ultra TP=4 lm_head [32320, 5120] Bench (BF16 NAX vs Split-K NAX vs MXFP8 Draft) ===");
+        for &rows in &[4i32, 5, 6, 10, 12] {
+            let x = mlx_rs::random::uniform::<_, f32>(-1.0, 1.0, &[rows, dim], None)
+                .unwrap()
+                .as_dtype(Dtype::Bfloat16)
+                .unwrap();
+            x.eval().unwrap();
+
+            HEAD_NAX.store(2, std::sync::atomic::Ordering::Relaxed);
+            HEAD_SK.store(0, std::sync::atomic::Ordering::Relaxed);
+            DRAFT_HEAD_FP8.store(0, std::sync::atomic::Ordering::Relaxed);
+            let bf16_nax = measure_ms(40, &|| ends.logits_from_collapsed(&x, &norm_w).unwrap());
+
+            HEAD_SK.store(1, std::sync::atomic::Ordering::Relaxed);
+            let bf16_sk = measure_ms(40, &|| ends.logits_from_collapsed(&x, &norm_w).unwrap());
+
+            HEAD_SK.store(0, std::sync::atomic::Ordering::Relaxed);
+            DRAFT_HEAD_FP8.store(1, std::sync::atomic::Ordering::Relaxed);
+            // Warm lazy FP8 quantization once before timing
+            ends.logits_from_collapsed_draft(&x, &norm_w).unwrap().eval().unwrap();
+            let fp8_draft = measure_ms(40, &|| ends.logits_from_collapsed_draft(&x, &norm_w).unwrap());
+
+            // Check top-1 agreement between BF16 and MXFP8 logits
+            let l_bf16 = ends.logits_from_collapsed(&x, &norm_w).unwrap();
+            let l_fp8 = ends.logits_from_collapsed_draft(&x, &norm_w).unwrap();
+            let t_bf = mlx_rs::ops::indexing::argmax_axis(&l_bf16, -1, false).unwrap();
+            let t_fp = mlx_rs::ops::indexing::argmax_axis(&l_fp8, -1, false).unwrap();
+            mlx_rs::transforms::eval([&t_bf, &t_fp]).unwrap();
+            let match_top1 = t_bf.as_slice::<u32>().iter().zip(t_fp.as_slice::<u32>()).filter(|(a, b)| a == b).count();
+
+            eprintln!(
+                "rows={rows:>2}: bf16_nax={bf16_nax:.3}ms | bf16_sk={bf16_sk:.3}ms | fp8_draft={fp8_draft:.3}ms (delta {:+.3}ms, {:.2}x, top1={match_top1}/{rows})",
+                bf16_nax - fp8_draft,
+                bf16_nax / fp8_draft
+            );
+        }
+        DRAFT_HEAD_FP8.store(0, std::sync::atomic::Ordering::Relaxed);
+        HEAD_SK.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
     fn begin_with_vision_injects_exact_rows_at_image_token_ids() {
         let (vocab, dim) = (16i32, 8i32);
         // Distinct embed row per token id (row r has values r*10 + c)

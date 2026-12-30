@@ -808,8 +808,36 @@ pub struct RoundPolicy {
     pub tree_branched: u64,
     pub tree_hits: u64,
     pub tree_rescued: u64,
+    /// Hybrid DSpark -> Copy suffix extension telemetry: extended rounds, extra tokens proposed, extra tokens accepted.
+    pub copy_ext_rounds: u64,
+    pub copy_ext_proposed: u64,
+    pub copy_ext_accepted: u64,
     /// `DSV41_DSPARK_FIXED=1`: verify every draft (the first form), no policy.
     pub fixed: bool,
+}
+
+/// Rank-0 callback used by Hybrid DSpark -> Copy Suffix Extension (`dspark_copy_extend`): given DSpark's
+/// freshly drafted tokens `[d0..d4]` and maximum extra tokens `max_ext`, returns `Some((ext_tokens, p_ext))`
+/// when the virtual tail `[...history, d0..d4]` matches the session's prompt/output or `SharedCopyPool`.
+pub type CopyExtendFn<'a> = &'a mut dyn FnMut(&[i32], usize) -> Option<(Vec<i32>, f32)>;
+
+/// Hybrid DSpark -> Copy Suffix Extension (`dspark_copy_extend` switch, `DSV41_DSPARK_COPY_EXTEND=0|1`,
+/// default on for greedy lone rounds): appends zero-GPU-cost copy continuation tokens after DSpark's 5-token
+/// draft whenever `P(all 5 accepted) >= 0.35` and `policy::choose_group_rows` beats linear DSpark alone,
+/// piggybacking on the existing post-draft `rank0_says_all` sync (0 extra draft ms, 0 extra RDMA round-trips).
+pub static DSPARK_COPY_EXTEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn dspark_copy_extend() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match DSPARK_COPY_EXTEND.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("DSV41_DSPARK_COPY_EXTEND").map(|v| v != "0").unwrap_or(true);
+            DSPARK_COPY_EXTEND.store(on as u8, Relaxed);
+            on
+        }
+    }
 }
 
 /// Whether a round's ring rows are made after its verdict (`DSV41_COMMIT_LATE=1`, or the server's `commit_late`
@@ -3193,13 +3221,19 @@ impl RankModel {
     }
 
     pub fn dspark_round_with(&self, batch: &mut Batch, slot: i32, s: &mut Session, t1: i32, pol: &mut RoundPolicy, sampling: &Sampling, group: Option<&Group>) -> Result<(Vec<i32>, usize), Exception> {
-        self.lone_round(batch, slot, None, s, t1, pol, sampling, group, None)
+        self.lone_round(batch, slot, None, s, t1, pol, sampling, group, None, None)
     }
 
     /// Lone DSpark round with an optional guaranteed-empty `scratch_slot` for zero-extra-stage 2-branch tree verification.
     #[allow(clippy::too_many_arguments)]
     pub fn dspark_round_with_scratch(&self, batch: &mut Batch, slot: i32, scratch_slot: Option<i32>, s: &mut Session, t1: i32, pol: &mut RoundPolicy, sampling: &Sampling, group: Option<&Group>) -> Result<(Vec<i32>, usize), Exception> {
-        self.lone_round(batch, slot, scratch_slot, s, t1, pol, sampling, group, None)
+        self.lone_round(batch, slot, scratch_slot, s, t1, pol, sampling, group, None, None)
+    }
+
+    /// Lone DSpark round with optional `scratch_slot` and Rank-0 hybrid copy-suffix extender.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dspark_round_with_extend(&self, batch: &mut Batch, slot: i32, scratch_slot: Option<i32>, s: &mut Session, t1: i32, pol: &mut RoundPolicy, sampling: &Sampling, group: Option<&Group>, copy_extender: Option<CopyExtendFn<'_>>) -> Result<(Vec<i32>, usize), Exception> {
+        self.lone_round(batch, slot, scratch_slot, s, t1, pol, sampling, group, None, copy_extender)
     }
 
     /// Copy proposals use the same target sampler, rollback and DSpark ring commits as a normal round.
@@ -3207,11 +3241,11 @@ impl RankModel {
         if drafts.is_empty() || drafts.len() >= crate::policy::MAX_GROUP_ROWS {
             return Err(Exception::custom("copy round: invalid draft count"));
         }
-        self.lone_round(batch, slot, None, s, t1, pol, sampling, group, Some(drafts))
+        self.lone_round(batch, slot, None, s, t1, pol, sampling, group, Some(drafts), None)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn lone_round(&self, batch: &mut Batch, slot: i32, scratch_slot: Option<i32>, s: &mut Session, t1: i32, pol: &mut RoundPolicy, sampling: &Sampling, group: Option<&Group>, copy: Option<&[i32]>) -> Result<(Vec<i32>, usize), Exception> {
+    fn lone_round(&self, batch: &mut Batch, slot: i32, scratch_slot: Option<i32>, s: &mut Session, t1: i32, pol: &mut RoundPolicy, sampling: &Sampling, group: Option<&Group>, copy: Option<&[i32]>, copy_extender: Option<CopyExtendFn<'_>>) -> Result<(Vec<i32>, usize), Exception> {
         use mlx_rs::ops::indexing::IndexOp;
         let ds = self.dspark.as_ref().ok_or_else(|| Exception::custom("DSpark is not loaded (DSV41_DSPARK=1)"))?;
         let t0 = std::time::Instant::now();
@@ -3258,13 +3292,16 @@ impl RankModel {
         // the drafts worth their verify rows: each accepted (given the ones before were) at the sigmoid of its
         // calibrated confidence logit, priced by the measured verify cost
         let p: Vec<f32> = conf.iter().map(|c| 1.0 / (1.0 + (-c).exp())).collect();
-        let drafts = copy.unwrap_or(&stage_drafts);
+        let mut p_eff: Vec<f32> = p.clone();
+        let mut extended_drafts: Option<Vec<i32>> = None;
+        let mut ext_proposed = 0usize;
+        let drafts_base = copy.unwrap_or(&stage_drafts);
         let (take, take_b) = if copy.is_some() {
-            (drafts.len(), 0usize)
+            (drafts_base.len(), 0usize)
         } else if !draft {
             (0usize, 0usize)
         } else if pol.fixed {
-            (drafts.len(), 0usize)
+            (drafts_base.len(), 0usize)
         } else if let (Some(alt), Some(_)) = (tree_alt.as_ref(), scratch_slot) {
             let p_a0 = p.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
             let p_b0 = (1.0 - p_a0) * (alt.q_b0 / (1.0 - alt.q_a0 + 1e-6)).clamp(0.0, 0.85);
@@ -3283,6 +3320,60 @@ impl RankModel {
             let agreed = rank0_says_all(group, &[ta as i32, tb as i32])?;
             lone_tick(2, tr);
             (agreed[0].max(0) as usize, agreed[1].max(0) as usize)
+        } else if dspark_copy_extend() && sampling.temperature == 0.0 && !want_ratio {
+            // Hybrid DSpark -> Copy Suffix Extension: on greedy lone rounds, rank 0 checks whether the virtual tail
+            // `[...history, stage_drafts]` matches the session's prompt/output or SharedCopyPool when DSpark's 5-token
+            // survival probability is >= 0.35. The combined probability vector `[p0..p4, p_ext..]` is priced by
+            // `choose_group_rows`, and `[take, ext_0..ext_9]` piggybacks on the single existing `rank0_says_all` sync.
+            const MAX_EXT: usize = 10;
+            let v2 = crate::policy::policy_v2();
+            let is_rank0 = group.map_or(true, |g| g.rank() == 0);
+            let mut msg = [0i32; 1 + MAX_EXT];
+            if is_rank0 {
+                let base_len = stage_drafts.len();
+                let room = crate::policy::row_cap().saturating_sub(1 + base_len).min(MAX_EXT);
+                let p_chain: f32 = p.iter().copied().product();
+                let ext = if room > 0 && base_len == ds.block as usize && p_chain >= 0.35 {
+                    copy_extender.and_then(|f| f(&stage_drafts, room))
+                } else {
+                    None
+                };
+                if let Some((ext_toks, p_ext)) = ext.filter(|(v, _)| !v.is_empty()) {
+                    let k_ext = ext_toks.len().min(room);
+                    p_eff.reserve(k_ext);
+                    for _ in 0..k_ext {
+                        p_eff.push(p_ext.clamp(0.25, 0.99));
+                    }
+                    let (picks, _) = crate::policy::choose_group_rows(&[&p_eff], |rows| {
+                        pol.draft_ms + if v2 { pol.cost.ms_v2(1, rows) } else { pol.cost.ms(1, rows) }
+                    });
+                    let chosen = picks[0] as usize;
+                    msg[0] = chosen as i32;
+                    if chosen > base_len {
+                        let used = (chosen - base_len).min(k_ext);
+                        msg[1..1 + used].copy_from_slice(&ext_toks[..used]);
+                    }
+                } else {
+                    let (picks, _) = crate::policy::choose_group_rows(&[&p], |rows| {
+                        pol.draft_ms + if v2 { pol.cost.ms_v2(1, rows) } else { pol.cost.ms(1, rows) }
+                    });
+                    msg[0] = picks[0] as i32;
+                }
+            }
+            let tr = std::time::Instant::now();
+            let agreed = rank0_says_all(group, &msg)?;
+            lone_tick(2, tr);
+            let base_len = stage_drafts.len();
+            let chosen = (agreed[0].max(0) as usize).min(base_len + MAX_EXT);
+            if chosen > base_len {
+                let extra = chosen - base_len;
+                let mut combined = Vec::with_capacity(chosen);
+                combined.extend_from_slice(&stage_drafts);
+                combined.extend_from_slice(&agreed[1..1 + extra]);
+                extended_drafts = Some(combined);
+                ext_proposed = extra;
+            }
+            (chosen, 0usize)
         } else {
             // a round's time is its draft and its verify: pricing the verify alone made one draft look best, and the
             // drafting check then found drafting did not pay (window 24). Under policy_v2, price verify rows from
@@ -3296,9 +3387,12 @@ impl RankModel {
             lone_tick(2, tr);
             (v, 0usize)
         };
-        let drafts = &drafts[..take];
+        let drafts = match extended_drafts.as_deref() {
+            Some(ext) => &ext[..take],
+            None => &drafts_base[..take],
+        };
         let mut chain = 1.0f64;
-        for &pk in p.iter().take(take) {
+        for &pk in p_eff.iter().take(take) {
             chain *= pk as f64;
             pol.predicted += chain;
         }
@@ -3511,6 +3605,11 @@ impl RankModel {
         if copy.is_none() {
             pol.verified += take as u64;
             pol.accepted += a as u64;
+            if ext_proposed > 0 {
+                pol.copy_ext_rounds += 1;
+                pol.copy_ext_proposed += ext_proposed as u64;
+                pol.copy_ext_accepted += a.saturating_sub(stage_drafts.len()) as u64;
+            }
         }
         if keep < block.len() {
             batch.rollback(self, slot, s, &snap, &block, keep)?;

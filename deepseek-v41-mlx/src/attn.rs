@@ -2171,7 +2171,7 @@ pub struct LayerStack {
 impl SparseAttention {
     /// A batch of decode rows, one a session: each session's compressor step, index pick (the fused scores, the
     /// candidate blocks, the top-k) and window ring, then `attend_rows`. `shared[s]` is session s's hand-down.
-    pub fn attend_batch(&self, f: &crate::attn_fused::FusedAttn, p: &Projected, pos: &[i32], states: &mut [&mut SparseState], shared: &mut [Shared]) -> Result<Array, Exception> {
+    pub fn attend_batch(&self, f: &crate::attn_fused::FusedAttn, p: &Projected, pos: &[i32], states: &mut [&mut SparseState], shared: &mut [Shared], group: Option<&crate::dist::Group>) -> Result<Array, Exception> {
         let n = pos.len();
         let (r, d) = (self.ratio, self.base.head_dim);
         let dt = p.h.dtype();
@@ -2219,7 +2219,7 @@ impl SparseAttention {
             let t_p = std::time::Instant::now();
             let nrows = sh.kv_nrows();
             if self.indexer.is_some() {
-                self.pick_row(f, p, s, at, nrows, sh)?;
+                self.pick_row(f, p, s, at, nrows, sh, group)?;
                 sh.gathered = None;
                 if let Some(ref tr) = sh.tiered_kv {
                     if nrows > 0 {
@@ -2259,7 +2259,8 @@ impl SparseAttention {
 
     /// Session `s`'s pick for its decode row at `at` against its `nrows` compressed rows (the fused index scores, the
     /// candidate blocks, the top-k; every row while they fit), into `sh.picks` as a [1, index_topk] table.
-    fn pick_row(&self, f: &crate::attn_fused::FusedAttn, p: &Projected, s: usize, at: i32, nrows: i32, sh: &mut Shared) -> Result<(), Exception> {
+    #[allow(clippy::too_many_arguments)]
+    fn pick_row(&self, f: &crate::attn_fused::FusedAttn, p: &Projected, s: usize, at: i32, nrows: i32, sh: &mut Shared, group: Option<&crate::dist::Group>) -> Result<(), Exception> {
         let indexer = self.indexer.as_ref().expect("an index-source layer");
         let r = self.ratio;
         let row = |a: &Array| a.index((s as i32..s as i32 + 1, ..));
@@ -2271,7 +2272,7 @@ impl SparseAttention {
                     let (iw, q) = (p.iw.as_ref().expect("weights_proj rows"), p.q_idx.as_ref().expect("index queries"));
                     let (iw, q) = (row(iw), q.index((s as i32..s as i32 + 1, .., ..)));
                     let keys = keys.clone();
-                    if let Some(picked) = self.pick_k4(f, &q, &iw, &keys, at, nrows, sh)? {
+                    if let Some(picked) = self.pick_k4(f, &q, &iw, &keys, at, nrows, sh, group)? {
                         sh.picks = Some((picked, width));
                         return Ok(());
                     }
@@ -2307,7 +2308,7 @@ impl SparseAttention {
     /// `pick_row` for a session's consecutive rows `r0..r0 + n` from position `start`: a [n, index_topk] table, row i the
     /// pick of the row at `start + i`.
     #[allow(clippy::too_many_arguments)]
-    fn pick_rows(&self, f: &crate::attn_fused::FusedAttn, p: &Projected, r0: usize, n: usize, start: i32, nrows: i32, sh: &mut Shared) -> Result<(), Exception> {
+    fn pick_rows(&self, f: &crate::attn_fused::FusedAttn, p: &Projected, r0: usize, n: usize, start: i32, nrows: i32, sh: &mut Shared, group: Option<&crate::dist::Group>) -> Result<(), Exception> {
         let indexer = self.indexer.as_ref().expect("an index-source layer");
         let r = self.ratio;
         let width = self.index_topk;
@@ -2318,7 +2319,7 @@ impl SparseAttention {
             let (iw, q) = (p.iw.as_ref().expect("weights_proj rows"), p.q_idx.as_ref().expect("index queries"));
             let (iw, q) = (iw.index((a..b, ..)), q.index((a..b, .., ..)));
             let keys = keys.clone();
-            if let Some(picked) = self.pick_k4(f, &q, &iw, &keys, start, nrows, sh)? {
+            if let Some(picked) = self.pick_k4(f, &q, &iw, &keys, start, nrows, sh, group)? {
                 sh.picks = Some((picked, width));
                 return Ok(());
             }
@@ -2354,13 +2355,13 @@ impl SparseAttention {
     /// into the ring; a pooling layer cuts each session's carried rows and new rows into the groups they complete
     /// (pooled together across sessions) and keeps the open group's rows in the session's carry slots; picks a row each.
     #[allow(clippy::too_many_arguments)]
-    pub fn attend_stacked_rows(&self, f: &crate::attn_fused::FusedAttn, p: &Projected, sess: &[SessionRows], stack: &mut LayerStack, states: &mut [&mut SparseState], shared: &mut [Shared]) -> Result<Array, Exception> {
+    pub fn attend_stacked_rows(&self, f: &crate::attn_fused::FusedAttn, p: &Projected, sess: &[SessionRows], stack: &mut LayerStack, states: &mut [&mut SparseState], shared: &mut [Shared], group: Option<&crate::dist::Group>) -> Result<Array, Exception> {
         if sess.iter().all(|s| s.n == 1) && std::env::var("DSV41_ROWS_GENERIC").is_err() {
             // one row a session (a plain step, or a verify of no drafts): the decode path's own launches; nothing of
             // it rolls back
             let pos: Vec<i32> = sess.iter().map(|s| s.pos).collect();
             let slot: Vec<i32> = sess.iter().map(|s| s.slot).collect();
-            return self.attend_stacked(f, p, &pos, &slot, stack, states, shared);
+            return self.attend_stacked(f, p, &pos, &slot, stack, states, shared, group);
         }
         let (r, d) = (self.ratio, self.base.head_dim);
         let dt = p.h.dtype();
@@ -2473,7 +2474,7 @@ impl SparseAttention {
             let sh = &mut shared[k];
             let nrows = sh.kv_nrows();
             if self.indexer.is_some() {
-                self.pick_rows(f, p, s.r0, s.n, s.pos, nrows, sh)?;
+                self.pick_rows(f, p, s.r0, s.n, s.pos, nrows, sh, group)?;
                 sh.gathered = None;
                 if let Some(ref tr) = sh.tiered_kv {
                     if nrows > 0 {
@@ -2507,7 +2508,7 @@ impl SparseAttention {
     /// `slot[s]`): one scatter writes every session's new window row and one its compressor row, and the groups that
     /// complete this step are pooled together (their index keys and rotated rows too).
     #[allow(clippy::too_many_arguments)]
-    pub fn attend_stacked(&self, f: &crate::attn_fused::FusedAttn, p: &Projected, pos: &[i32], slot: &[i32], stack: &mut LayerStack, states: &mut [&mut SparseState], shared: &mut [Shared]) -> Result<Array, Exception> {
+    pub fn attend_stacked(&self, f: &crate::attn_fused::FusedAttn, p: &Projected, pos: &[i32], slot: &[i32], stack: &mut LayerStack, states: &mut [&mut SparseState], shared: &mut [Shared], group: Option<&crate::dist::Group>) -> Result<Array, Exception> {
         let n = pos.len();
         let (r, d) = (self.ratio, self.base.head_dim);
         let dt = p.h.dtype();
@@ -2587,7 +2588,7 @@ impl SparseAttention {
             let sh = &mut shared[s];
             let nrows = sh.kv_nrows();
             if self.indexer.is_some() {
-                self.pick_row(f, p, s, pos[s], nrows, sh)?;
+                self.pick_row(f, p, s, pos[s], nrows, sh, group)?;
                 sh.gathered = None;
                 if let Some(ref tr) = sh.tiered_kv {
                     if nrows > 0 {
@@ -2627,7 +2628,7 @@ impl SparseAttention {
     /// (`IdxScore::scores_gather`). Picks [n, index_topk] int32 as the chain makes them (ids ascending, -1 past a row's
     /// reach). None: declined, and the chain runs (`DSV41_K4=0`: always; `=2`: the chain's picks too, compared).
     #[allow(clippy::too_many_arguments)]
-    fn pick_k4(&self, f: &crate::attn_fused::FusedAttn, q: &Array, iw: &Array, keys: &Array, p0: i32, nrows: i32, sh: &mut Shared) -> Result<Option<Array>, Exception> {
+    fn pick_k4(&self, f: &crate::attn_fused::FusedAttn, q: &Array, iw: &Array, keys: &Array, p0: i32, nrows: i32, sh: &mut Shared, group: Option<&crate::dist::Group>) -> Result<Option<Array>, Exception> {
         static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let mode = *MODE.get_or_init(|| std::env::var("DSV41_K4").ok().and_then(|v| v.parse().ok()).unwrap_or(1));
         let rows = q.shape().first().copied().unwrap_or(0);
@@ -2643,13 +2644,57 @@ impl SparseAttention {
             return Ok(None);
         }
         let cand = if after { sh.cand_ids.clone() } else { None };
-        let scores = match &cand {
-            Some(c) => f.idx_score.scores_gather(q, iw, keys, p0, self.ratio, c)?,
-            None => f.idx_score.scores(q, iw, keys, p0, self.ratio)?,
-        };
-        let picked = match scores {
-            Some(sc) => f.dec_topk.select(g, &sc, cand.as_ref(), p0, self.ratio, made)?,
-            None => None,
+        // MCF Query-Centric 4-Mac Sharded Sparse Indexer: on full-context layers (cand == None, L2/8/14/20) with
+        // TP>1 and nrows >= mcf_min_rows, each rank scores only its stationary 1/world block-aligned key shard,
+        // runs local top-k, packs (dec_key, global_id), executes one tiny TB5 RDMA all_gather, and merges
+        // 100% bit-exact global picks (and Layer-20 candidate block IDs).
+        let mut mcf_picked: Option<(Array, Option<Array>)> = None;
+        if cand.is_none() && crate::dec_topk::mcf_indexer() && nrows >= crate::dec_topk::mcf_min_rows() {
+            if let Some(grp) = group.filter(|grp| grp.size() > 1) {
+                let world = grp.size();
+                let (row_start, row_end, blk_start, blk_end) =
+                    crate::dec_topk::mcf_shard_range(nrows, bs, grp.rank(), world);
+                let shard_len = row_end - row_start;
+                let local_nblk = blk_end - blk_start;
+                if shard_len > 0 && local_nblk > 0 {
+                    let p0_local = p0 - row_start * self.ratio;
+                    let local_keys = keys.index((row_start..row_end, ..));
+                    let pack_cand = made && (nrows + bs - 1) / bs > kb;
+                    if let Some(local_scores) = f.idx_score.scores(q, iw, &local_keys, p0_local, self.ratio)? {
+                        if let Some((local_picks, local_cand)) =
+                            f.dec_topk.select(g, &local_scores, None, p0_local, self.ratio, pack_cand)?
+                        {
+                            let packed = f.dec_topk.mcf_pack_local(
+                                g,
+                                &local_scores,
+                                &local_picks,
+                                local_cand.as_ref(),
+                                p0_local,
+                                self.ratio,
+                                row_start,
+                                blk_start,
+                                local_nblk,
+                                pack_cand,
+                            )?;
+                            let gathered = grp.all_gather(&packed)?;
+                            mcf_picked = f.dec_topk.mcf_merge_global(g, &gathered, world, pack_cand)?;
+                        }
+                    }
+                }
+            }
+        }
+        let picked = match mcf_picked {
+            Some(pair) => Some(pair),
+            None => {
+                let scores = match &cand {
+                    Some(c) => f.idx_score.scores_gather(q, iw, keys, p0, self.ratio, c)?,
+                    None => f.idx_score.scores(q, iw, keys, p0, self.ratio)?,
+                };
+                match scores {
+                    Some(sc) => f.dec_topk.select(g, &sc, cand.as_ref(), p0, self.ratio, made)?,
+                    None => None,
+                }
+            }
         };
         let Some((picks, blocks)) = picked else {
             if cand.is_some() {
@@ -2708,6 +2753,36 @@ impl SparseAttention {
         Ok(Some(picks))
     }
 
+    fn candidate_source_ids(&self, scores: &Array, rows: i32, q0: i32, topk: &crate::topk::TopK) -> Result<Option<Array>, Exception> {
+        let Some(c) = self.candidate.filter(|c| c.source) else { return Ok(None) };
+        let (bs, n) = (c.block, scores.shape()[0]);
+        let nblk = (rows + bs - 1) / bs;
+        if nblk <= c.topk_blocks {
+            return Ok(None);
+        }
+        let padded = if nblk * bs > rows {
+            concatenate_axis(&[scores.clone(), mlx_rs::ops::full::<f32>(&[n, nblk * bs - rows], f32s(f32::NEG_INFINITY))?], 1)?
+        } else {
+            scores.clone()
+        };
+        let blocks = padded.reshape(&[n, nblk, bs])?.max_axis(-1, false)?; // [n, nblk]
+        let last: Vec<i32> = (0..n).map(|q| (((q0 + q + 1) / self.ratio).min(rows) - 1).max(0) / bs).collect();
+        let bidx = Array::from_slice(&(0..nblk).collect::<Vec<i32>>(), &[1, nblk]);
+        let blocks = r#where(bidx.eq(Array::from_slice(&last, &[n, 1]))?, f32s(f32::INFINITY), &blocks)?;
+        let picked = topk.rows(&blocks, c.topk_blocks)?; // [n, kb]
+        let reach = blocks.take_along_axis(&picked, -1)?.gt(f32s(f32::NEG_INFINITY))?;
+        Ok(Some(r#where(&reach, &picked, Array::from_slice(&[-1i32], &[1, 1]))?))
+    }
+
+    /// Reconstructs `[t, nblk]` boolean candidate mask from gathered `[t, kb]` block IDs (`-1` padded), using
+    /// a dummy `nblk` column so `-1` entries can never clobber block 0.
+    fn cand_mask_from_ids(all_cids: &Array, nblk: i32) -> Result<Array, Exception> {
+        let t = all_cids.shape()[0];
+        let valid = all_cids.ge(Array::from_slice(&[0i32], &[1]))?;
+        let safe = r#where(&valid, all_cids, Array::from_slice(&[nblk], &[1]))?;
+        Array::zeros::<bool>(&[t, nblk + 1])?.put_along_axis(&safe, &valid, -1)?.index((.., ..nblk)).contiguous()
+    }
+
     fn candidates(&self, scores: Array, rows: i32, q0: i32, topk: &crate::topk::TopK, cand: &mut Vec<Array>, chosen: Option<&Array>) -> Result<Array, Exception> {
         let Some(c) = self.candidate else { return Ok(scores) };
         let (bs, n) = (c.block, scores.shape()[0]);
@@ -2742,13 +2817,13 @@ impl SparseAttention {
     }
 
     pub fn forward(&self, x: &Array, start: i32, state: &mut SparseState, shared: &mut Shared) -> Result<Array, Exception> {
-        self.forward_with(None, x, start, state, shared, None)
+        self.forward_with(None, x, start, state, shared, None, None)
     }
 
     /// `forward` for decode-width calls (1 to 16 rows) with the weighted sum over the window and the picked rows on
     /// the fused launch pair; the compressor, the index keys and the choice of rows are `forward`'s.
     pub fn forward_fused(&self, fused: &crate::attn_fused::FusedAttn, x: &Array, start: i32, state: &mut SparseState, shared: &mut Shared) -> Result<Array, Exception> {
-        self.forward_with(Some(fused), x, start, state, shared, None)
+        self.forward_with(Some(fused), x, start, state, shared, None, None)
     }
 
     /// The compressed rows (and index keys) of positions `start..start + rows` from the attention input `x`, with no
@@ -2773,11 +2848,11 @@ impl SparseAttention {
     }
 
     /// `forward_fused` from the projections the fused input launches made (`proj`), in the server's bf16 flavour.
-    pub fn forward_fused_from(&self, fused: &crate::attn_fused::FusedAttn, proj: &Projected, start: i32, state: &mut SparseState, shared: &mut Shared) -> Result<Array, Exception> {
-        self.forward_with(Some(fused), &proj.h, start, state, shared, Some(proj))
+    pub fn forward_fused_from(&self, fused: &crate::attn_fused::FusedAttn, proj: &Projected, start: i32, state: &mut SparseState, shared: &mut Shared, group: Option<&crate::dist::Group>) -> Result<Array, Exception> {
+        self.forward_with(Some(fused), &proj.h, start, state, shared, Some(proj), group)
     }
 
-    fn forward_with(&self, fused: Option<&crate::attn_fused::FusedAttn>, x: &Array, start: i32, state: &mut SparseState, shared: &mut Shared, proj: Option<&Projected>) -> Result<Array, Exception> {
+    fn forward_with(&self, fused: Option<&crate::attn_fused::FusedAttn>, x: &Array, start: i32, state: &mut SparseState, shared: &mut Shared, proj: Option<&Projected>, group: Option<&crate::dist::Group>) -> Result<Array, Exception> {
         let t = x.shape()[0];
         let mut prof = if fused.is_none() { attn_prof_start(t, &[x])? } else { None };
         let (w, r, d) = (self.base.window, self.ratio, self.base.head_dim);
@@ -2850,12 +2925,15 @@ impl SparseAttention {
                 // chunks of rows, so the scores of a long prompt stay [1024, rows] at a time
                 let chunk = 1024;
                 let mut cand: Vec<Array> = Vec::new();
-                // The row split (mlx-serve's `MLX_SERVE_DSV41_IDX_ROW_SPLIT`, production's u49 on): at an index source
-                // that neither makes nor reads candidate blocks (layers 2, 8 and 14), a span of 256 rows or more on a
-                // tensor group is scored and picked a share of its rows a rank, and the picks gathered. Both launches
-                // take a threadgroup a row, so the picks are the unsplit chain's; the scores of a chunk at 57K grew
-                // ~105 ms a layer from the first chunk's (window 71).
-                let split = split_group().filter(|_| self.candidate.is_none() && shared.cand.is_none() && t >= 256);
+                // The row split (`DSV41_IDX_ROW_SPLIT`, extended to all 8 index layers + short long-context turns
+                // under `mcf_indexer=1`): each rank scores and picks its `r_lo..r_hi` rows and gathers via TB5 RDMA.
+                // On Layer 20 (`candidate.source == true`), compact `[per, kb]` block IDs are packed alongside
+                // `[per, count]` picks in ONE `all_gather` and expanded back into the exact `[t, nblk]` bool mask.
+                let min_split_t = if crate::dec_topk::mcf_indexer() && rows >= crate::dec_topk::mcf_min_rows() { 64 } else { 256 };
+                let split_cand_all = crate::dec_topk::mcf_indexer() && t >= min_split_t;
+                let split = split_group().filter(|_| (self.candidate.is_none() && shared.cand.is_none() && t >= 256) || split_cand_all);
+                let split_cand_src = split.is_some()
+                    && self.candidate.is_some_and(|c| c.source && (rows + c.block - 1) / c.block > c.topk_blocks);
                 let (r_lo, r_hi, per) = match split {
                     Some(g) => {
                         let n = g.size();
@@ -2865,7 +2943,7 @@ impl SparseAttention {
                     None => (0, t, t),
                 };
                 // the index picks of rows [lo0, hi0), a chunk of rows at a time
-                let run = |lo0: i32, hi0: i32, cand: &mut Vec<Array>| -> Result<Vec<Array>, Exception> {
+                let run = |lo0: i32, hi0: i32, cand: &mut Vec<Array>, cand_ids: &mut Vec<Array>| -> Result<Vec<Array>, Exception> {
                     let mut out = Vec::new();
                     let mut lo = lo0;
                     while lo < hi0 {
@@ -2890,24 +2968,32 @@ impl SparseAttention {
                             }
                             None => indexer.scores_f32(&iwc, &qic, keys, start + lo, r)?,
                         };
-                        let chosen = shared.cand.as_ref().map(|c| c.index((lo..hi, ..)));
-                        let scores = with_wide(|_, tk| self.candidates(scores, rows, start + lo, tk, &mut *cand, chosen.as_ref()))?;
+                        let scores = if split_cand_src {
+                            if let Some(cids) = with_wide(|_, tk| self.candidate_source_ids(&scores, rows, start + lo, tk))? {
+                                cand_ids.push(cids);
+                            }
+                            scores
+                        } else {
+                            let chosen = shared.cand.as_ref().map(|c| c.index((lo..hi, ..)));
+                            with_wide(|_, tk| self.candidates(scores, rows, start + lo, tk, &mut *cand, chosen.as_ref()))?
+                        };
                         let idx = with_wide(|_, tk| tk.rows(&scores, count))?;
                         let lens: Vec<i32> = (lo..hi).map(|query| ((start + query + 1) / r).min(rows)).collect();
                         out.push(r#where(idx.lt(Array::from_slice(&lens, &[hi - lo, 1]))?, &idx, Array::from_slice(&[-1i32], &[1, 1]))?);
                         lo = hi;
-                }
+                    }
                     Ok(out)
                 };
-                let mut parts = run(r_lo, r_hi, &mut cand)?;
+                let mut cand_ids: Vec<Array> = Vec::new();
+                let mut parts = run(r_lo, r_hi, &mut cand, &mut cand_ids)?;
                 // `DSV41_IDX_ROW_SPLIT=2`: the unsplit picks too, compared with the gathered ones
                 let check = if split.is_some() && std::env::var("DSV41_IDX_ROW_SPLIT").map(|v| v == "2").unwrap_or(false) {
-                    let whole = run(0, t, &mut Vec::new())?;
+                    let whole = run(0, t, &mut Vec::new(), &mut Vec::new())?;
                     Some(if whole.len() == 1 { whole.into_iter().next().expect("one") } else { concatenate_axis(&whole, 0)? })
                 } else {
                     None
                 };
-                if self.candidate.is_some_and(|c| c.source) {
+                if !split_cand_src && self.candidate.is_some_and(|c| c.source) {
                     shared.cand = if cand.is_empty() { None } else { Some(if cand.len() == 1 { cand.pop().expect("one") } else { concatenate_axis(&cand, 0)? }) };
                 }
                 let picked = match parts.len() {
@@ -2916,6 +3002,33 @@ impl SparseAttention {
                     _ => concatenate_axis(&parts, 0)?,
                 };
                 let picked = match split {
+                    Some(g) if split_cand_src => {
+                        let c = self.candidate.expect("candidate source");
+                        let kb = c.topk_blocks;
+                        let nblk = (rows + c.block - 1) / c.block;
+                        let local_cids = match cand_ids.len() {
+                            0 => Array::from_slice(&vec![-1i32; 0], &[0, kb]),
+                            1 => cand_ids.pop().expect("one cand_ids chunk"),
+                            _ => concatenate_axis(&cand_ids, 0)?,
+                        };
+                        let joined = concatenate_axis(&[picked, local_cids], 1)?;
+                        let short = per - (r_hi - r_lo);
+                        let mine = if short > 0 {
+                            concatenate_axis(&[joined, Array::from_slice(&vec![-1i32; (short * (count + kb)) as usize], &[short, count + kb])], 0)?
+                        } else {
+                            joined
+                        };
+                        let got = g.all_gather(&mine)?.index((0..t, ..));
+                        let got_picks = got.index((.., ..count));
+                        let got_cids = got.index((.., count..));
+                        shared.cand = Some(Self::cand_mask_from_ids(&got_cids, nblk)?);
+                        if let Some(w) = &check {
+                            let same = got_picks.eq(w)?.as_dtype(Dtype::Float32)?.mean(None)?;
+                            same.eval()?;
+                            eprintln!("[idx-split-l20] {t} rows at {start} on rank {} of {}, {rows} keys: {:.4}% of pick slots equal the unsplit picks", g.rank(), g.size(), same.item::<f32>() * 100.0);
+                        }
+                        got_picks
+                    }
                     Some(g) => {
                         // every rank's share padded to `per` rows (-1: no pick), gathered in rank order, cut to the span
                         let short = per - (r_hi - r_lo);
@@ -2936,7 +3049,7 @@ impl SparseAttention {
                 // k4 first (`pick_k4`); the chain below where it declines
                 (Some(f), Some((iw, q))) if std::env::var("DSV41_IDX_SCORE_OPS").is_err() => {
                     let keys = shared.index_keys.clone().expect("a key-source layer shares its index keys");
-                    self.pick_k4(f, q, iw, &keys, start, rows, shared)?
+                    self.pick_k4(f, q, iw, &keys, start, rows, shared, group)?
                 }
                 _ => None,
             } {
@@ -3259,5 +3372,87 @@ mod rope_quant_tests {
             &|| quantize_activation_launch(&rope.apply_launch(&x_pref_kv, &c_pref, &s_pref, false).unwrap()).unwrap(),
             &|| rope.apply_quant_fp8_launch(&x_pref_kv, &c_pref, &s_pref, false).unwrap(),
         );
+    }
+
+    #[test]
+    fn cand_mask_from_ids_preserves_block_zero_with_padding() {
+        // Row 0 has block 0 valid followed by -1 padding; row 1 has only -1; row 2 has boundary block nblk-1.
+        let cids = Array::from_slice(&[0i32, 3, -1, -1, -1, -1, -1, -1, 7, 0, 2, -1], &[3, 4]);
+        let mask = SparseAttention::cand_mask_from_ids(&cids, 8).unwrap();
+        mask.eval().unwrap();
+        assert_eq!(mask.shape(), &[3, 8]);
+        let got = mask.as_slice::<bool>();
+        let want = [
+            true, false, false, true, false, false, false, false,
+            false, false, false, false, false, false, false, false,
+            true, false, true, false, false, false, false, true,
+        ];
+        assert_eq!(got, &want);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_prefill_8layer_row_split_m5_ultra() {
+        // Measure prefill `scores_tiled` (`idx_nax`) + `TopK` for a 1024-row chunk (unsplit 1024 rows vs
+        // 4-Mac split 256 rows/rank) across 5 previously unsplit layers (L20 + L24/28/32/36).
+        let idx = Indexer {
+            wq_b: Packed {
+                weight: Array::zeros::<u32>(&[1, 1]).unwrap(),
+                scales: Array::zeros::<u8>(&[1, 1]).unwrap(),
+                group_size: 32,
+                bits: 4,
+                mode: "mxfp4",
+            },
+            weights_proj_t: Array::zeros::<f32>(&[1, 32]).unwrap(),
+            wk_t: None,
+            k_norm: None,
+            heads: 32,
+            dim: 128,
+        };
+        let tk = crate::topk::TopK::new().unwrap();
+        let q1024 = mlx_rs::random::uniform::<_, f32>(-1.0, 1.0, &[1024, 32, 128], None).unwrap();
+        let iw1024 = mlx_rs::random::uniform::<_, f32>(0.0, 1.0, &[1024, 32], None)
+            .unwrap()
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let q256 = q1024.index((0..256, .., ..)).contiguous().unwrap();
+        let iw256 = iw1024.index((0..256, ..)).contiguous().unwrap();
+        let keys_max = mlx_rs::random::uniform::<_, f32>(-1.0, 1.0, &[262_144, 128], None)
+            .unwrap()
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        mlx_rs::transforms::eval([&q1024, &iw1024, &q256, &iw256, &keys_max]).unwrap();
+
+        eprintln!("=== M5 Ultra Prefill 1024-Row Chunk Indexer Bench (L20 + L24/28/32/36: Unsplit vs 4-Mac Split) ===");
+        eprintln!("{:>6} {:>7} | {:>10} {:>10} | {:>10} {:>10} | {:>8}", "ctx", "nb", "1L_unsplit", "1L_split", "5L_unsplit", "5L_split*", "speedup");
+        for &(ctx_k, nb) in &[(64, 32_768i32), (128, 65_536), (256, 131_072), (512, 262_144)] {
+            let keys = keys_max.index((0..nb, ..));
+            let start = nb * 2 - 1024;
+            let measure = |q: &Array, iw: &Array| -> f64 {
+                for _ in 0..2 {
+                    let sc = idx.scores_tiled(iw, q, &keys, start, 2).unwrap().unwrap();
+                    let p = tk.rows(&sc, 512).unwrap();
+                    p.eval().unwrap();
+                }
+                let iters = 4usize;
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let sc = idx.scores_tiled(iw, q, &keys, start, 2).unwrap().unwrap();
+                    let p = tk.rows(&sc, 512).unwrap();
+                    p.eval().unwrap();
+                }
+                t0.elapsed().as_secs_f64() * 1e3 / iters as f64
+            };
+            let t_full = measure(&q1024, &iw1024);
+            let t_split = measure(&q256, &iw256);
+            // 5 layers (L20 gathers 2560 i32/row = 10 MB -> ~1.3 ms TB5; L24-36 gather 512 i32/row = 2 MB -> ~0.3 ms x 4)
+            let rdma_5l = 1.3 + 4.0 * 0.3;
+            let five_full = 5.0 * t_full;
+            let five_split = 5.0 * t_split + rdma_5l;
+            eprintln!(
+                "{:>5}K {:>7} | {:>8.2}ms {:>8.2}ms | {:>8.2}ms {:>8.2}ms | {:>7.2}x",
+                ctx_k, nb, t_full, t_split, five_full, five_split, five_full / five_split
+            );
+        }
     }
 }
