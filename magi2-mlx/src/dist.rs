@@ -97,20 +97,22 @@ mod mac_sock {
                 &one as *const c_int as *const c_void,
                 std::mem::size_of::<c_int>() as u32,
             );
-            let _ = setsockopt(
-                fd,
-                SOL_SOCKET,
-                SO_SNDBUF,
-                &buf_bytes as *const c_int as *const c_void,
-                std::mem::size_of::<c_int>() as u32,
-            );
-            let _ = setsockopt(
-                fd,
-                SOL_SOCKET,
-                SO_RCVBUF,
-                &buf_bytes as *const c_int as *const c_void,
-                std::mem::size_of::<c_int>() as u32,
-            );
+            if buf_bytes > 0 {
+                let _ = setsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    SO_SNDBUF,
+                    &buf_bytes as *const c_int as *const c_void,
+                    std::mem::size_of::<c_int>() as u32,
+                );
+                let _ = setsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    SO_RCVBUF,
+                    &buf_bytes as *const c_int as *const c_void,
+                    std::mem::size_of::<c_int>() as u32,
+                );
+            }
             if let Some(ifname) = iface {
                 let c_if = CString::new(ifname).map_err(|e| format!("bad iface {ifname}: {e}"))?;
                 let idx = if_nametoindex(c_if.as_ptr());
@@ -164,6 +166,7 @@ mod mac_sock {
     }
 
     pub fn connect_bound(
+        local_ip: Option<Ipv4Addr>,
         remote_ip: Ipv4Addr,
         port: u16,
         iface: Option<&str>,
@@ -178,6 +181,14 @@ mod mac_sock {
                 close(fd);
                 return Err(e);
             }
+            if let Some(lip) = local_ip {
+                let lsa = make_sockaddr(SocketAddrV4::new(lip, 0));
+                if bind(fd, &lsa, std::mem::size_of::<SockAddrIn>() as u32) != 0 {
+                    let err = std::io::Error::last_os_error();
+                    close(fd);
+                    return Err(format!("connect bind({lip}:0 if={iface:?}) failed: {err}"));
+                }
+            }
             let sa = make_sockaddr(SocketAddrV4::new(remote_ip, port));
             if connect(fd, &sa, std::mem::size_of::<SockAddrIn>() as u32) != 0 {
                 let err = std::io::Error::last_os_error();
@@ -191,7 +202,21 @@ mod mac_sock {
     }
 }
 
-const TCP_SOCK_BUF_BYTES: c_int = 4 * 1024 * 1024;
+fn tcp_sock_buf_bytes() -> c_int {
+    std::env::var("MAGI2_TCP_BUF_KB")
+        .ok()
+        .and_then(|v| v.parse::<c_int>().ok())
+        .map(|kb| kb * 1024)
+        .unwrap_or(0) // 0 = let macOS XNU TCP autotuning manage buffers (up to 4MB)
+}
+
+fn tcp_write_chunk_bytes() -> usize {
+    std::env::var("MAGI2_TCP_WRITE_KB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|kb| (kb * 1024).max(4096))
+        .unwrap_or(128 * 1024)
+}
 /// Minimum per-peer transfer size to stripe across multiple TB5 wires (below this, 1 wire avoids extra wakeups).
 const DUAL_WIRE_STRIPE_MIN_BYTES: usize = 64 * 1024;
 
@@ -291,11 +316,20 @@ impl IoWorker {
             match cmd {
                 WorkerCmd::Shutdown => break,
                 WorkerCmd::Transfer { ptr, len } => {
+                    let wchunk = tcp_write_chunk_bytes();
                     let res = if is_tx {
                         let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
-                        stream
-                            .write_all(slice)
-                            .map_err(|e| format!("{label} tx({len}B): {e}"))
+                        let mut off = 0usize;
+                        let mut r = Ok(());
+                        while off < len {
+                            let end = (off + wchunk).min(len);
+                            if let Err(e) = stream.write_all(&slice[off..end]) {
+                                r = Err(format!("{label} tx({len}B @{off}): {e}"));
+                                break;
+                            }
+                            off = end;
+                        }
+                        r
                     } else {
                         let slice = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len) };
                         stream
@@ -412,7 +446,7 @@ impl TcpMesh {
 
         // Bind all listeners first (for links where rank == a < b) so remote peers can connect immediately.
         let mut accept_handles = Vec::new();
-        let mut connect_specs: Vec<(usize, usize, String, Ipv4Addr, u16)> = Vec::new();
+        let mut connect_specs: Vec<(usize, usize, String, Ipv4Addr, Ipv4Addr, u16)> = Vec::new();
 
         for l in &my_links {
             let port = spec
@@ -426,8 +460,9 @@ impl TcpMesh {
                 let if_a = l.if_a.clone();
                 let peer = l.b;
                 let wire = l.wire;
+                let buf_bytes = tcp_sock_buf_bytes();
                 #[cfg(target_os = "macos")]
-                let listener = mac_sock::bind_listener(ip_a, port, Some(&if_a), TCP_SOCK_BUF_BYTES)
+                let listener = mac_sock::bind_listener(ip_a, port, Some(&if_a), buf_bytes)
                     .map_err(Exception::custom)?;
                 #[cfg(not(target_os = "macos"))]
                 let listener = TcpListener::bind(SocketAddrV4::new(ip_a, port))
@@ -438,10 +473,8 @@ impl TcpMesh {
                         .accept()
                         .map_err(|e| format!("tb5 accept peer={peer} w={wire} ({if_a}): {e}"))?;
                     stream.set_nodelay(true).ok();
-                    #[cfg(target_os = "macos")]
-                    {
-                        let _ = mac_sock::tune_fd(stream.as_raw_fd(), Some(&if_a), TCP_SOCK_BUF_BYTES);
-                    }
+                    stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
+                    stream.set_write_timeout(Some(Duration::from_secs(120))).ok();
                     Ok((peer, wire, stream))
                 }));
             } else {
@@ -449,18 +482,23 @@ impl TcpMesh {
                     .ip_a
                     .parse()
                     .map_err(|e| Exception::custom(format!("bad remote ip_a {}: {e}", l.ip_a)))?;
-                connect_specs.push((l.a, l.wire, l.if_b.clone(), ip_a, port));
+                let ip_b: Ipv4Addr = l
+                    .ip_b
+                    .parse()
+                    .map_err(|e| Exception::custom(format!("bad local ip_b {}: {e}", l.ip_b)))?;
+                connect_specs.push((l.a, l.wire, l.if_b.clone(), ip_b, ip_a, port));
             }
         }
 
         // Connect in parallel to all smaller-rank peers on their dedicated TB5 interfaces.
         let mut connect_handles = Vec::new();
-        for (peer, wire, if_b, remote_ip, port) in connect_specs {
+        for (peer, wire, if_b, local_ip, remote_ip, port) in connect_specs {
             connect_handles.push(std::thread::spawn(move || -> Result<(usize, usize, TcpStream), String> {
                 let deadline = Instant::now() + Duration::from_secs(45);
+                let buf_bytes = tcp_sock_buf_bytes();
                 loop {
                     #[cfg(target_os = "macos")]
-                    let res = mac_sock::connect_bound(remote_ip, port, Some(&if_b), TCP_SOCK_BUF_BYTES);
+                    let res = mac_sock::connect_bound(Some(local_ip), remote_ip, port, Some(&if_b), buf_bytes);
                     #[cfg(not(target_os = "macos"))]
                     let res = TcpStream::connect(SocketAddrV4::new(remote_ip, port))
                         .map(|s| {
@@ -470,7 +508,11 @@ impl TcpMesh {
                         .map_err(|e| e.to_string());
 
                     match res {
-                        Ok(s) => return Ok((peer, wire, s)),
+                        Ok(s) => {
+                            s.set_read_timeout(Some(Duration::from_secs(120))).ok();
+                            s.set_write_timeout(Some(Duration::from_secs(120))).ok();
+                            return Ok((peer, wire, s));
+                        }
                         Err(e) => {
                             if Instant::now() >= deadline {
                                 return Err(format!(
@@ -537,11 +579,15 @@ impl TcpMesh {
             peers.push(workers);
         }
 
+        let buf_desc = match tcp_sock_buf_bytes() {
+            0 => "autotune".to_string(),
+            b => format!("{}KB buf", b / 1024),
+        };
         Ok(Self {
             rank,
             world,
             wires_per_peer,
-            mode_desc: format!("TB5 direct {wires_per_peer}-wire/peer TCP (4MB buf, persistent pool)"),
+            mode_desc: format!("TB5 direct {wires_per_peer}-wire/peer TCP ({buf_desc}, persistent pool)"),
             peers,
             tracker,
             scratch: Mutex::new(Vec::new()),
@@ -580,8 +626,9 @@ impl TcpMesh {
             .ok_or_else(|| Exception::custom(format!("missing port in {}", peer_addrs[rank])))?
             .parse()
             .map_err(|e| Exception::custom(format!("bad port in {}: {e}", peer_addrs[rank])))?;
+        let buf_bytes = tcp_sock_buf_bytes();
         #[cfg(target_os = "macos")]
-        let listener = mac_sock::bind_listener(Ipv4Addr::UNSPECIFIED, port, None, TCP_SOCK_BUF_BYTES)
+        let listener = mac_sock::bind_listener(Ipv4Addr::UNSPECIFIED, port, None, buf_bytes)
             .map_err(Exception::custom)?;
         #[cfg(not(target_os = "macos"))]
         let listener = TcpListener::bind(format!("0.0.0.0:{port}"))
@@ -593,10 +640,6 @@ impl TcpMesh {
             for _ in 0..need_accept {
                 let (mut stream, _) = listener.accept().map_err(|e| format!("accept: {e}"))?;
                 stream.set_nodelay(true).ok();
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = mac_sock::tune_fd(stream.as_raw_fd(), None, TCP_SOCK_BUF_BYTES);
-                }
                 let mut hdr = [0u8; 4];
                 stream
                     .read_exact(&mut hdr)
@@ -626,8 +669,8 @@ impl TcpMesh {
             };
             stream.set_nodelay(true).ok();
             #[cfg(target_os = "macos")]
-            {
-                let _ = mac_sock::tune_fd(stream.as_raw_fd(), None, TCP_SOCK_BUF_BYTES);
+            if buf_bytes > 0 {
+                let _ = mac_sock::tune_fd(stream.as_raw_fd(), None, buf_bytes);
             }
             stream
                 .write_all(&(rank as u32).to_le_bytes())
@@ -1262,5 +1305,28 @@ mod tests {
         assert_eq!(spec.base_port, 61520);
         assert_eq!(spec.links.len(), 1);
         assert_eq!(spec.links[0].if_a, "en2");
+    }
+
+    #[test]
+    #[ignore]
+    fn stress_tb5_mesh_4mac() {
+        let dist = Dist::from_env().expect("Dist::from_env");
+        let rank = dist.rank();
+        let world = dist.world();
+        // Exact 5s 540p shapes: [4, 19_660_800] u16 = 39.3MB/chunk (157MB total), and [4, 15_728_640] u16 = 31.5MB/chunk
+        let shapes: [&[i32]; 2] = [&[world as i32, 19_660_800], &[world as i32, 15_728_640]];
+        let a0 = mlx_rs::ops::zeros::<u16>(shapes[0]).unwrap();
+        let a1 = mlx_rs::ops::zeros::<u16>(shapes[1]).unwrap();
+        mlx_rs::transforms::eval([&a0, &a1]).unwrap();
+        let t0 = Instant::now();
+        for it in 0..160 {
+            let arr = if it % 4 == 0 { &a0 } else { &a1 };
+            let out = dist.all_to_all(arr).expect("all_to_all");
+            out.eval().unwrap();
+            if rank == 0 && (it + 1) % 20 == 0 {
+                eprintln!("[stress] iter {}/160 elapsed={:.2}s", it + 1, t0.elapsed().as_secs_f64());
+            }
+        }
+        eprintln!("[stress] r{rank} ALL 160 DONE in {:.2}s", t0.elapsed().as_secs_f64());
     }
 }

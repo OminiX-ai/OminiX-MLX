@@ -75,14 +75,15 @@ if [[ "$TRANSPORT" == "jaccl" ]]; then
   TRANS_ENV_REMOTE="MLX_IBV_DEVICES=$IBV_FILE MLX_JACCL_COORDINATOR=$COORD_IP:$COORD_PORT"
   TRANS_ENV_LOCAL=(MLX_IBV_DEVICES="$IBV_FILE" MLX_JACCL_COORDINATOR="$COORD_IP:$COORD_PORT")
 else
-  # Auto-discover live 80Gbps direct TB5 link-local IPs from $IBV_FILE (0 RDMA QPs, ~32 GB/s bidir full-mesh!).
+  # Auto-discover live 80Gbps direct TB5 link-local IPs from $IBV_FILE (0 RDMA QPs, ~19.5 GB/s bidir full-mesh).
+  # Default MAGI2_TB5_WIRES=1 avoids macOS XNU sosend() stall when 2 parallel 169.254/16 streams run per peer.
   # Falls back to 10GbE MAGI2_TCP_PEERS if any TB5 link is unavailable or MAGI2_TCP_FORCE_LAN=1.
   TB5_MESH_JSON=""
   if [[ "${MAGI2_TCP_FORCE_LAN:-0}" != "1" && -f "$IBV_FILE" ]]; then
-    TB5_MESH_JSON=$(python3 - "$IBV_FILE" "$COORD_PORT" <<'PY' || true
+    TB5_MESH_JSON=$(python3 - "$IBV_FILE" "$COORD_PORT" "${MAGI2_TB5_WIRES:-1}" <<'PY' || true
 import json, subprocess, sys, threading
 
-topo_path, base_port = sys.argv[1], int(sys.argv[2])
+topo_path, base_port, max_wires = sys.argv[1], int(sys.argv[2]), max(1, int(sys.argv[3]))
 with open(topo_path) as f:
     topo = json.load(f)
 hosts = ["ms001", "ms002", "ms003", "ms004"]
@@ -111,7 +112,9 @@ for a in range(4):
         devs_a = [ent_a] if isinstance(ent_a, str) else list(ent_a)
         devs_b = [ent_b] if isinstance(ent_b, str) else list(ent_b)
         pair_links = 0
-        for w, (da_raw, db_raw) in enumerate(zip(devs_a, devs_b)):
+        for da_raw, db_raw in zip(devs_a, devs_b):
+            if pair_links >= max_wires:
+                break
             da, db = da_raw.replace("rdma_", ""), db_raw.replace("rdma_", "")
             ipa, ipb = ips[a].get(da), ips[b].get(db)
             if ipa and ipb:
@@ -133,11 +136,24 @@ PY
   fi
 fi
 
+# Reap any stale/zombie magi2-daemon across all 4 Macs BEFORE launching so two ~85 GB/Mac
+# instances can NEVER overlap and OOM the cluster.
+reap_remote_daemons() {
+  for h in ms002 ms003 ms004; do
+    ssh -o BatchMode=yes -o ConnectTimeout=4 "$h" "pkill -9 -x magi2-daemon 2>/dev/null || true" >/dev/null 2>&1 &
+  done
+  wait 2>/dev/null || true
+}
+pkill -9 -x magi2-daemon 2>/dev/null || true
+reap_remote_daemons
+
 PIDS=()
 cleanup() {
   for p in "${PIDS[@]:-}"; do
     kill "$p" 2>/dev/null || true
   done
+  pkill -9 -x magi2-daemon 2>/dev/null || true
+  reap_remote_daemons
 }
 trap cleanup INT TERM
 
@@ -172,7 +188,23 @@ env DYLD_LIBRARY_PATH="$REMOTE_DIR" \
 RC=${PIPESTATUS[0]}
 set -e
 
-for p in "${PIDS[@]}"; do
-  wait "$p" || RC=$?
-done
+if [[ "$RC" -ne 0 ]]; then
+  cleanup
+else
+  # Bounded grace wait for clean remote shutdown; force-reap if any worker stalls.
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    alive=0
+    for p in "${PIDS[@]}"; do
+      if kill -0 "$p" 2>/dev/null; then alive=1; fi
+    done
+    [[ "$alive" -eq 0 ]] && break
+    sleep 0.5
+  done
+  for p in "${PIDS[@]}"; do
+    if kill -0 "$p" 2>/dev/null; then
+      cleanup
+      break
+    fi
+  done
+fi
 exit $RC
