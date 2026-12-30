@@ -12,10 +12,10 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mlx_rs::{error::Exception, ops::{concatenate_axis, indexing::IndexOp}, Array, Dtype};
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,12 @@ struct GenRequest {
     cond_path: Option<String>,
     #[serde(default)]
     keyframe_anchors: Vec<String>,
+    /// OASP cooperative step-level GPU yield when primary LLM (`H3_YIELD_STATE_ADDR`) is busy.
+    #[serde(default)]
+    yield_on_llm: Option<bool>,
+    /// Optional total yield budget in seconds for this request (overrides `H3_YIELD_MAX_S`).
+    #[serde(default)]
+    yield_max_s: Option<u64>,
     #[serde(default)]
     shutdown: bool,
 }
@@ -132,6 +138,7 @@ struct GenResponse {
     realtime_factor: f64,
     te_s: f64,
     dit_s: f64,
+    yield_s: f64,
     vdec_s: f64,
     sr_s: f64,
     avae_s: f64,
@@ -171,6 +178,108 @@ fn write_wav_stereo_planar_slice(path: &std::path::Path, planar: &[f32], sample_
     f.write_all(b"data").unwrap();
     f.write_all(&data_bytes.to_le_bytes()).unwrap();
     f.write_all(&pcm).unwrap();
+    Ok(())
+}
+
+/// Parse `(active_slots, waiting_count)` from a raw HTTP response returned by `/v1/oasp/state`.
+fn parse_oasp_state_busy(http_resp: &str) -> Option<(usize, usize)> {
+    let body = http_resp
+        .split_once("\r\n\r\n")
+        .or_else(|| http_resp.split_once("\n\n"))
+        .map(|(_, b)| b)
+        .unwrap_or(http_resp)
+        .trim();
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let active = v.get("active_slots").and_then(|x| x.as_u64())? as usize;
+    let waiting = v
+        .get("waiting_count")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as usize;
+    Some((active, waiting))
+}
+
+fn probe_primary_llm_busy(state_addr: &str) -> Option<(usize, usize)> {
+    let addr: SocketAddr = state_addr.to_socket_addrs().ok()?.next()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(150)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+    let req = format!(
+        "GET /v1/oasp/state HTTP/1.1\r\nHost: {state_addr}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::with_capacity(2048);
+    let _ = stream.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    parse_oasp_state_busy(&text)
+}
+
+/// Cooperative step-level OASP GPU yield between H3 DiT/decode phases when primary LLM is active.
+/// Rank 0 probes `state_addr/v1/oasp/state` and broadcasts a 1-int tick flag every 250ms so all 4
+/// ranks clear ephemeral Metal caches and yield 100% GPU compute cleanly without JACCL timeouts.
+fn maybe_yield_to_primary_llm(
+    dist: &Dist,
+    state_addr: &str,
+    max_total_ms: u64,
+    phase_label: &str,
+    total_yielded_ms: &mut u64,
+) -> Result<(), Exception> {
+    if state_addr.trim().is_empty() || max_total_ms == 0 {
+        return Ok(());
+    }
+    let poll_ms = 250u64;
+    let mut phase_yield_ms = 0u64;
+    let mut cleared_cache = false;
+
+    loop {
+        let should_wait_r0 = if dist.rank() == 0 {
+            if *total_yielded_ms >= max_total_ms {
+                0i32
+            } else if let Some((active, waiting)) = probe_primary_llm_busy(state_addr) {
+                if active + waiting > 0 {
+                    if phase_yield_ms == 0 {
+                        println!(
+                            "[h3-oasp-yield] pausing before {phase_label} (primary LLM active_slots={active}, waiting={waiting})"
+                        );
+                    }
+                    1i32
+                } else {
+                    0i32
+                }
+            } else {
+                0i32
+            }
+        } else {
+            0i32
+        };
+
+        let flag_r0 = if dist.rank() == 0 {
+            Some(Array::from_slice(&[should_wait_r0], &[1]))
+        } else {
+            None
+        };
+        let flag_arr = dist.broadcast_from_rank0(flag_r0.as_ref(), &[1], Dtype::Int32)?;
+        flag_arr.eval()?;
+        if flag_arr.as_slice::<i32>()[0] == 0 {
+            break;
+        }
+        if !cleared_cache {
+            unsafe {
+                mlx_sys::mlx_clear_cache();
+            }
+            cleared_cache = true;
+        }
+        std::thread::sleep(Duration::from_millis(poll_ms));
+        phase_yield_ms += poll_ms;
+        *total_yielded_ms += poll_ms;
+    }
+
+    if phase_yield_ms > 0 && dist.rank() == 0 {
+        println!(
+            "[h3-oasp-yield] resuming {phase_label} after {:.2}s yield (total_yield={:.2}s)",
+            phase_yield_ms as f64 / 1000.0,
+            *total_yielded_ms as f64 / 1000.0
+        );
+    }
     Ok(())
 }
 
@@ -250,6 +359,14 @@ fn main() -> Result<(), Exception> {
     let mut use_bf16_nax = true;
     let mut use_pipe = true;
     let mut use_ulysses = false;
+    let mut yield_state_addr = std::env::var("H3_YIELD_STATE_ADDR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none") && s != "0");
+    let default_yield_max_s: u64 = std::env::var("H3_YIELD_MAX_S")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
 
     let mut i = 1;
     while i < args.len() {
@@ -263,6 +380,15 @@ fn main() -> Result<(), Exception> {
             "--ane-model-dir" => { i += 1; ane_model_dir = args[i].clone(); }
             "--port" => { i += 1; port = args[i].parse().unwrap(); }
             "--nax-group" => { i += 1; nax_group = Some(args[i].parse().unwrap()); }
+            "--yield-state-addr" => {
+                i += 1;
+                let v = args[i].trim().to_string();
+                yield_state_addr = if v.is_empty() || v.eq_ignore_ascii_case("none") || v == "0" {
+                    None
+                } else {
+                    Some(v)
+                };
+            }
             "--bf16" => { nax_group = None; }
             "--no-bf16-nax" => { use_bf16_nax = false; }
             "--no-pipe" => { use_pipe = false; }
@@ -628,8 +754,14 @@ fn main() -> Result<(), Exception> {
             init_latents()?
         };
 
-        // Phase 2: DiT Denoising (0.00s load!)
+        // Phase 2: DiT Denoising (0.00s load!) with optional OASP step-level yield to primary LLM
         let use_dwd = req.decoder != "tiny" && run_steps == req.steps;
+        let do_yield = req.yield_on_llm.unwrap_or(yield_state_addr.is_some())
+            && yield_state_addr.is_some();
+        let yield_addr_str = yield_state_addr.as_deref().unwrap_or("");
+        let yield_budget_ms = req.yield_max_s.unwrap_or(default_yield_max_s).saturating_mul(1000);
+        let mut total_yield_ms = 0u64;
+
         let t_dit0 = Instant::now();
         let refined_text = dit.encode_text_tokens(&text_embeds)?;
         let mut final_vid_hidden: Option<Array> = None;
@@ -638,6 +770,15 @@ fn main() -> Result<(), Exception> {
         let n_cond_v = layout.num_cond_video as i32;
 
         for s in start_step..run_steps {
+            if do_yield {
+                maybe_yield_to_primary_llm(
+                    &dist,
+                    yield_addr_str,
+                    yield_budget_ms,
+                    &format!("dit step {}/{}", s + 1, run_steps),
+                    &mut total_yield_ms,
+                )?;
+            }
             let vt = v_sched.timesteps[s];
             let at = a_sched.timesteps[s];
             let vt_idx = cached_ts.iter().position(|&x| (x - vt).abs() < 1e-6).unwrap() as i32;
@@ -712,7 +853,19 @@ fn main() -> Result<(), Exception> {
             }
         }
         dist.barrier()?;
-        let dit_s = t_dit0.elapsed().as_secs_f64();
+        let dit_yield_s = (total_yield_ms as f64) / 1000.0;
+        let dit_s = (t_dit0.elapsed().as_secs_f64() - dit_yield_s).max(0.0);
+
+        if do_yield {
+            maybe_yield_to_primary_llm(
+                &dist,
+                yield_addr_str,
+                yield_budget_ms,
+                "video decode",
+                &mut total_yield_ms,
+            )?;
+        }
+        let yield_s = (total_yield_ms as f64) / 1000.0;
 
         // Phase 3: Video Decode (DWD 8L or TinyVAE 22MB)
         // Determine on rank 0 whether we can take the direct 4-Mac sharded Uint8 DWD path
@@ -831,6 +984,7 @@ fn main() -> Result<(), Exception> {
                     realtime_factor: clip_s / gen_s.max(1e-6),
                     te_s,
                     dit_s,
+                    yield_s,
                     vdec_s,
                     sr_s: 0.0,
                     avae_s: 0.0,
@@ -1034,6 +1188,7 @@ fn main() -> Result<(), Exception> {
                 realtime_factor: clip_s / gen_s,
                 te_s,
                 dit_s,
+                yield_s,
                 vdec_s,
                 sr_s,
                 avae_s,
@@ -1054,4 +1209,18 @@ fn main() -> Result<(), Exception> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_oasp_state_busy;
+
+    #[test]
+    fn h3_parse_oasp_state_counts() {
+        let busy = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"active_slots\":1,\"waiting_count\":2}";
+        assert_eq!(parse_oasp_state_busy(busy), Some((1, 2)));
+        let idle = "HTTP/1.1 200 OK\r\n\r\n{\"active_slots\":0,\"waiting_count\":0}";
+        assert_eq!(parse_oasp_state_busy(idle), Some((0, 0)));
+        assert_eq!(parse_oasp_state_busy("HTTP/1.1 500 Err\r\n\r\nfail"), None);
+    }
 }
