@@ -254,15 +254,19 @@ struct UpBlock3d {
 impl UpBlock3d {
     fn forward(&self, x: &Array, is_first_chunk: bool) -> Result<Array, Exception> {
         let mut h = if let Some(ref ci) = self.conv_in {
-            ci.forward(x)?
+            let y = ci.forward(x)?;
+            y.eval()?;
+            y
         } else {
             x.clone()
         };
         if let Some(ref up) = self.upsampler {
             h = up.forward(&h, is_first_chunk)?;
+            h.eval()?;
         }
         for rn in &self.resnets {
             h = rn.forward(&h)?;
+            h.eval()?;
         }
         Ok(h)
     }
@@ -377,8 +381,12 @@ impl TurboVAED {
         for rn in &self.mid_resnets {
             h = rn.forward(&h)?;
         }
+        h.eval()?;
         for blk in &self.up_blocks {
             h = blk.forward(&h, is_first_chunk)?;
+            // Materialize each up-block so 3D conv & FP32 RMSNorm scratch buffers release
+            // immediately instead of accumulating ~30 GB across all blocks on 5s+/720p clips.
+            h.eval()?;
         }
         h = rms_norm_no_affine(&h, 1e-8)?;
         h = silu(&h)?;
@@ -430,16 +438,21 @@ impl TurboVAED {
             num_frames += num_pad;
         }
 
+        // Free DiT MLX buffer cache before 3D VAE allocations begin.
+        unsafe { mlx_sys::mlx_clear_cache(); }
+
         let mut chunks: Vec<Array> = Vec::new();
         if num_frames == first {
             let out = self.decode_chunk(&z, true)?;
             out.eval()?;
+            unsafe { mlx_sys::mlx_clear_cache(); }
             chunks.push(out);
         } else {
             let out0 = self.decode_chunk(&z.index((.., ..(first + 1), .., .., ..)), true)?;
             let t0 = out0.shape()[1];
             let out0 = out0.index((.., ..(t0 - overlap), .., .., ..));
             out0.eval()?;
+            unsafe { mlx_sys::mlx_clear_cache(); }
             chunks.push(out0);
 
             let mut i = first;
@@ -455,6 +468,7 @@ impl TurboVAED {
                     out_i.index((.., overlap..(ti - overlap), .., .., ..))
                 };
                 cropped.eval()?;
+                unsafe { mlx_sys::mlx_clear_cache(); }
                 chunks.push(cropped);
                 i += step;
             }
