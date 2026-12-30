@@ -646,7 +646,14 @@ impl MultiHeadNvfp4MoE {
                 self.top_k,
                 self.d_head,
             )?;
-            if prof { out_c.eval()?; tp_unp += tu.elapsed().as_secs_f64() * 1000.0; }
+            if prof {
+                out_c.eval()?;
+                tp_unp += tu.elapsed().as_secs_f64() * 1000.0;
+            } else if chunk_sz < s_all {
+                // Materialize each MoE chunk immediately so temporary `gu`/`act` buffers are
+                // recycled inside MLX's cache instead of accumulating across all chunks!
+                out_c.eval()?;
+            }
             chunks.push(out_c);
             s0 = s1;
         }
