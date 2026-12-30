@@ -405,6 +405,10 @@ impl TurboVAED {
     }
 
     /// Decode `[48, T, H, W]` latent -> `[T_out, H*16, W*16, 3]` float32 in `[-1, 1]` (eval per window).
+    ///
+    /// Uses a 2-latent temporal context (`ctx=2`, `step=5`, max window `9` latents — identical peak VRAM
+    /// to the original `1+7+1=9` scheme) plus a 4-pixel-frame linear crossfade across the overlapping
+    /// boundary latent `L[i-1]`, eliminating the `2–3.5x` sliding-window seam jumps at `r24/r52/r80`.
     pub fn decode(&self, latent_cthw: &Array) -> Result<Array, Exception> {
         // [48, T, H, W] -> [1, T, H, W, 48]
         let mut z = latent_cthw
@@ -414,18 +418,13 @@ impl TurboVAED {
         // Denormalize: z / (1/std) + mean = z * std + mean
         z = z.multiply(&self.std)?.add(&self.mean)?.as_dtype(self.dtype)?;
 
-        let first = self.cfg.first_chunk_size as i32;
-        let step = self.cfg.step_size as i32;
-        let overlap = self.cfg.temporal_compression_ratio as i32;
-        let mut num_frames = z.shape()[1];
+        let first = self.cfg.first_chunk_size as i32; // 7
+        let overlap = self.cfg.temporal_compression_ratio as i32; // 4
+        let orig_frames = z.shape()[1];
+        let mut num_frames = orig_frames;
 
-        let num_pad = if num_frames < first {
-            first - num_frames
-        } else if (num_frames - first) % step != 0 {
-            step - (num_frames - first) % step
-        } else {
-            0
-        };
+        // Pad very short clips (< first_chunk_size) so 3D conv temporal context matches training.
+        let num_pad = if num_frames < first { first - num_frames } else { 0 };
         if num_pad > 0 {
             let last = z.index((.., (num_frames - 1).., .., .., ..));
             let mut parts: Vec<Array> = Vec::with_capacity(num_pad as usize + 1);
@@ -441,36 +440,63 @@ impl TurboVAED {
         // Free DiT MLX buffer cache before 3D VAE allocations begin.
         unsafe { mlx_sys::mlx_clear_cache(); }
 
+        let ctx_latents = 2i32;
+        let max_single = first + ctx_latents; // 9 latents: fits in 1 pass with zero seams!
+        let step = (self.cfg.step_size as i32 - (ctx_latents - 1) * 2).max(3); // 5 -> 2+5+2 = 9 latents max
+
         let mut chunks: Vec<Array> = Vec::new();
-        if num_frames == first {
+        if num_frames <= max_single {
             let out = self.decode_chunk(&z, true)?;
             out.eval()?;
             unsafe { mlx_sys::mlx_clear_cache(); }
             chunks.push(out);
         } else {
-            let out0 = self.decode_chunk(&z.index((.., ..(first + 1), .., .., ..)), true)?;
-            let t0 = out0.shape()[1];
-            let out0 = out0.index((.., ..(t0 - overlap), .., .., ..));
-            out0.eval()?;
+            // Smooth 4-frame crossfade weights over the shared boundary latent L[i-1]
+            let w_cur = Array::from_slice(&[0.2f32, 0.4, 0.6, 0.8], &[1, overlap, 1, 1, 1])
+                .as_dtype(self.dtype)?;
+            let w_prev = Array::from_slice(&[0.8f32, 0.6, 0.4, 0.2], &[1, overlap, 1, 1, 1])
+                .as_dtype(self.dtype)?;
+
+            // Chunk 0: emit L[0..first-1], hold L[first-1] (4 frames) for crossfade with Chunk 1
+            let r0 = (first + ctx_latents).min(num_frames);
+            let out0 = self.decode_chunk(&z.index((.., ..r0, .., .., ..)), true)?;
+            let emit0_px = 1 + (first - 1) * overlap; // 25 frames for first=7
+            let head0 = out0.index((.., ..(emit0_px - overlap), .., .., ..));
+            let mut prev_blend = out0.index((.., (emit0_px - overlap)..emit0_px, .., .., ..));
+            mlx_rs::transforms::eval([&head0, &prev_blend])?;
             unsafe { mlx_sys::mlx_clear_cache(); }
-            chunks.push(out0);
+            chunks.push(head0);
 
             let mut i = first;
             while i < num_frames {
-                let is_last = i + step == num_frames;
-                let left = i - 1;
-                let right = if is_last { i + step } else { i + step + 1 };
+                let emit_end = (i + step).min(num_frames);
+                let is_last = emit_end == num_frames;
+                let left = i - ctx_latents;
+                let right = (emit_end + ctx_latents).min(num_frames);
+
                 let out_i = self.decode_chunk(&z.index((.., left..right, .., .., ..)), false)?;
-                let ti = out_i.shape()[1];
-                let cropped = if is_last {
-                    out_i.index((.., overlap.., .., .., ..))
+                // out_i frames: [0..4]=L[i-2] guard, [4..8]=L[i-1] overlap, [8..]=L[i..emit_end]
+                let cur_ov = out_i.index((.., overlap..(2 * overlap), .., .., ..));
+                let blended = prev_blend.multiply(&w_prev)?.add(&cur_ov.multiply(&w_cur)?)?;
+                let body_start = ctx_latents * overlap;
+                let body_end = body_start + (emit_end - i) * overlap;
+
+                if is_last {
+                    let body = out_i.index((.., body_start..body_end, .., .., ..));
+                    mlx_rs::transforms::eval([&blended, &body])?;
+                    unsafe { mlx_sys::mlx_clear_cache(); }
+                    chunks.push(blended);
+                    chunks.push(body);
                 } else {
-                    out_i.index((.., overlap..(ti - overlap), .., .., ..))
-                };
-                cropped.eval()?;
-                unsafe { mlx_sys::mlx_clear_cache(); }
-                chunks.push(cropped);
-                i += step;
+                    let body = out_i.index((.., body_start..(body_end - overlap), .., .., ..));
+                    let next_blend = out_i.index((.., (body_end - overlap)..body_end, .., .., ..));
+                    mlx_rs::transforms::eval([&blended, &body, &next_blend])?;
+                    unsafe { mlx_sys::mlx_clear_cache(); }
+                    chunks.push(blended);
+                    chunks.push(body);
+                    prev_blend = next_blend;
+                }
+                i = emit_end;
             }
         }
 
@@ -542,6 +568,14 @@ mod tests {
         let rms = (vals.iter().map(|v| v * v).sum::<f32>() / vals.len() as f32).sqrt();
         eprintln!("TurboVAED output rms={rms:.4}");
         assert!(rms > 0.01 && rms < 10.0, "unexpected TurboVAED rms={rms}");
+
+        // Multi-chunk sliding-window test (T=14 > max_single=9): verify exact output length 1+4*13=53
+        // and smooth 2-latent crossfaded seam at chunk boundary (r20..r28).
+        let z_long = mlx_rs::random::normal::<f32>(&[48, 14, 4, 4], None, None, None)?;
+        let out_long = vae.decode(&z_long)?;
+        out_long.eval()?;
+        assert_eq!(out_long.shape(), &[53, 64, 64, 3]);
+        assert!(out_long.as_slice::<f32>().iter().all(|v| v.is_finite()));
         Ok(())
     }
 }

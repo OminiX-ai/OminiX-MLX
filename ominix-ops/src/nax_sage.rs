@@ -2581,20 +2581,36 @@ fn build_magi2_sol_boost(
         for bi in fb_lo..=fb_hi {
             bm[row_off + bi] = bm[row_off + bi].max(3e4f32);
         }
-        // 3. Pin co-located spatial stripe (+/-1 block) in +/-1 temporal neighbor frames and Frame 0
-        let mut anchor_frames = [usize::MAX; 3];
-        anchor_frames[0] = 0;
-        if q_frame > 0 { anchor_frames[1] = q_frame - 1; }
-        if q_frame + 1 < n_frames { anchor_frames[2] = q_frame + 1; }
-        for &af in &anchor_frames {
-            if af == usize::MAX || af == q_frame { continue; }
+        // 3. Pin ENTIRE immediate temporal neighbor frames (q_frame - 1 and q_frame + 1) so moving
+        // subjects and camera pans NEVER lose cross-frame attention alignment!
+        for af in [q_frame.checked_sub(1), (q_frame + 1 < n_frames).then_some(q_frame + 1)]
+            .into_iter()
+            .flatten()
+        {
+            let nf_lo = (af * rpf) / bk_u;
+            let nf_hi = (((af + 1) * rpf).min(v_u).saturating_sub(1) / bk_u).min(nb_k_u - 1);
+            for bi in nf_lo..=nf_hi {
+                if bi < suffix_blk0 {
+                    bm[row_off + bi] = bm[row_off + bi].max(2.5e4f32);
+                }
+            }
+        }
+        // 4. Pin co-located spatial band (+/-2 blocks) in Frame 0 and +/-2 temporal frames
+        let anchors = [
+            Some(0usize),
+            q_frame.checked_sub(2),
+            (q_frame + 2 < n_frames).then_some(q_frame + 2),
+        ];
+        for af in anchors.into_iter().flatten() {
+            if af == q_frame || af.abs_diff(q_frame) <= 1 {
+                continue;
+            }
             let target_tok = (af * rpf + q_in_f).min(v_u.saturating_sub(1));
             let tb = target_tok / bk_u;
-            let boost_val = if af == 0 { 1.5e4f32 } else { 2.0e4f32 };
-            for db in 0..=2usize {
-                let b_idx = (tb + db).saturating_sub(1);
+            for db in 0..=4usize {
+                let b_idx = (tb + db).saturating_sub(2);
                 if b_idx < suffix_blk0 && b_idx < nb_k_u {
-                    bm[row_off + b_idx] = bm[row_off + b_idx].max(boost_val);
+                    bm[row_off + b_idx] = bm[row_off + b_idx].max(1.5e4f32);
                 }
             }
         }
@@ -2648,7 +2664,7 @@ pub fn sol_sage2_attention_gqa_sinks(
     let suffix_blocks = nb_k - (v_tok / bk);
     let self_frame_blocks = (rows_per_frame.max(bk) + bk - 1) / bk + 1;
     let k_top = (((nb_k as f32) * keep_frac).ceil() as i32)
-        .max(suffix_blocks + self_frame_blocks + 12)
+        .max(suffix_blocks + 3 * self_frame_blocks + 16)
         .min(nb_k);
     if nb_k > 2048 || k_top >= nb_k - 2 {
         return sage2_attention_gqa_sinks(q, k, v, scale, sinks);
