@@ -10,8 +10,14 @@ import VideoToolbox
 /// Optical-Flow 2x Frame Interpolation (`VTFrameProcessor` / `VTFrameRateConversionConfiguration`)
 /// + Single-Pass Hardware VideoToolbox H.264 + 44.1 kHz Stereo AAC Muxer for MAGI-2.
 ///
-/// Exploits Apple M5 Ultra's unbonded Dual-ANE (`H11ANE` + `H11ANE1`, 0% Metal GPU contention!)
-/// and hardware optical-flow frame-rate conversion (`12.5 fps -> 25.0 fps`).
+/// Key quality guarantees:
+/// 1. When both 2x interpolation AND Dual-ANE `SPAN-2x` are enabled, optical-flow 2x interpolation
+///    runs FIRST at native LR resolution (`lrW x lrH`, `.quality`), and ALL even+odd frames then
+///    pass through the exact same `SPAN-2x` upscaler — eliminating the 12.5 Hz even/odd `-21%`
+///    sharpness strobing caused by warping post-SR frames.
+/// 2. Fast strided L1 scene-cut detection skips optical-flow warping across hard shot cuts
+///    (duplicating the outgoing frame cleanly and resetting sequential flow state on the next pair),
+///    eliminating double-exposure ghosting frames on multi-shot videos.
 ///
 /// Usage:
 ///   ane_sr_mux_44k <video.rgb> <audio.wav> <out.mp4> <lr_w> <lr_h> <in_fps> \
@@ -34,6 +40,7 @@ var interpFactor = 1
 var reqOutW: Int? = nil
 var reqOutH: Int? = nil
 var numWorkers = 4
+var sceneCutThresh: Double = 18.0
 
 var ai = 7
 while ai < CommandLine.arguments.count {
@@ -54,6 +61,9 @@ while ai < CommandLine.arguments.count {
     case "--workers":
         ai += 1
         numWorkers = max(1, Int(CommandLine.arguments[ai])!)
+    case "--scene-cut-thresh":
+        ai += 1
+        sceneCutThresh = Double(CommandLine.arguments[ai]) ?? 18.0
     default:
         fputs("Unknown arg: \(CommandLine.arguments[ai])\n", stderr)
         exit(2)
@@ -120,6 +130,63 @@ func scaleBGRA(src: CVPixelBuffer, dstPool: CVPixelBufferPool, srcW: Int, srcH: 
     return dst
 }
 
+func copyBGRA(_ src: CVPixelBuffer, intoPool pool: CVPixelBufferPool, height: Int) -> CVPixelBuffer {
+    var dstOpt: CVPixelBuffer?
+    CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dstOpt)
+    let dst = dstOpt!
+    CVPixelBufferLockBaseAddress(src, .readOnly)
+    CVPixelBufferLockBaseAddress(dst, [])
+    let srcPtr = CVPixelBufferGetBaseAddress(src)!
+    let dstPtr = CVPixelBufferGetBaseAddress(dst)!
+    let srcStride = CVPixelBufferGetBytesPerRow(src)
+    let dstStride = CVPixelBufferGetBytesPerRow(dst)
+    if srcStride == dstStride {
+        memcpy(dstPtr, srcPtr, srcStride * height)
+    } else {
+        let copyBytes = min(srcStride, dstStride)
+        for y in 0..<height {
+            memcpy(dstPtr.advanced(by: y * dstStride), srcPtr.advanced(by: y * srcStride), copyBytes)
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(dst, [])
+    CVPixelBufferUnlockBaseAddress(src, .readOnly)
+    return dst
+}
+
+/// Fast strided L1 mean absolute pixel difference (`0..255`) between two BGRA frames for hard scene-cut detection.
+func meanL1DiffBGRA(_ a: CVPixelBuffer, _ b: CVPixelBuffer, width: Int, height: Int) -> Double {
+    CVPixelBufferLockBaseAddress(a, .readOnly)
+    CVPixelBufferLockBaseAddress(b, .readOnly)
+    defer {
+        CVPixelBufferUnlockBaseAddress(b, .readOnly)
+        CVPixelBufferUnlockBaseAddress(a, .readOnly)
+    }
+    let pa = CVPixelBufferGetBaseAddress(a)!.assumingMemoryBound(to: UInt8.self)
+    let pb = CVPixelBufferGetBaseAddress(b)!.assumingMemoryBound(to: UInt8.self)
+    let sa = CVPixelBufferGetBytesPerRow(a)
+    let sb = CVPixelBufferGetBytesPerRow(b)
+    let stepY = max(1, height / 64)
+    let stepX = max(1, width / 96)
+    var sum: Int64 = 0
+    var count: Int64 = 0
+    var y = 0
+    while y < height {
+        let rowA = pa.advanced(by: y * sa)
+        let rowB = pb.advanced(by: y * sb)
+        var x = 0
+        while x < width {
+            let off = x * 4
+            sum += Int64(abs(Int(rowA[off]) - Int(rowB[off])))
+            sum += Int64(abs(Int(rowA[off + 1]) - Int(rowB[off + 1])))
+            sum += Int64(abs(Int(rowA[off + 2]) - Int(rowB[off + 2])))
+            count += 3
+            x += stepX
+        }
+        y += stepY
+    }
+    return count > 0 ? Double(sum) / Double(count) : 0.0
+}
+
 // 1. Optional Dual-ANE CoreML model loading (CPU + Neural Engine ONLY, 0% Metal GPU contention!)
 var loadedModels: [MLModel] = []
 var loadMs = 0.0
@@ -173,14 +240,16 @@ if let modelPath = aneModelPath {
     loadMs = (CFAbsoluteTimeGetCurrent() - tLoad0) * 1000.0
 }
 
-let maxInFlight = max(8, numWorkers * 3)
-let inPool = makePool(width: lrW, height: lrH, minCount: numWorkers + 4)
-let srPool = useAne ? makePool(width: srW, height: srH, minCount: maxInFlight + 2) : inPool
-let outPool = needScale ? makePool(width: outW, height: outH, minCount: maxInFlight + 4) : srPool
-let interpPool = (interpFactor > 1) ? makePool(width: outW, height: outH, minCount: 6) : outPool
+// Always run VTFrameProcessor optical-flow interpolation at native LR resolution (`lrW x lrH`)
+// BEFORE Dual-ANE `SPAN-2x` super-resolution so even and odd frames receive identical SR sharpening!
+let maxInFlight = max(12, numWorkers * 3)
+let inPool = makePool(width: lrW, height: lrH, minCount: maxInFlight + 8)
 let halfPool = (interpFactor > 1)
-    ? makePool(width: outW, height: outH, pixelFormat: kCVPixelFormatType_64RGBAHalf, minCount: 6)
-    : outPool
+    ? makePool(width: lrW, height: lrH, pixelFormat: kCVPixelFormatType_64RGBAHalf, minCount: 6)
+    : inPool
+let srPool = useAne ? makePool(width: srW, height: srH, minCount: maxInFlight + 4) : inPool
+let outPool = needScale ? makePool(width: outW, height: outH, minCount: maxInFlight + 4) : srPool
+
 var vtTransferOpt: VTPixelTransferSession?
 if interpFactor > 1 {
     VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &vtTransferOpt)
@@ -283,15 +352,15 @@ if let reader = aReader, let rOut = aReaderOut, let aInp = aInput {
     }
 }
 
-// 3. Optional Hardware Optical-Flow 2x Frame Rate Converter (macOS 15.4+ VTFrameProcessor)
+// 3. Hardware Optical-Flow 2x Frame Rate Converter at LR resolution (quality prioritization = .quality)
 var vtProc: Any? = nil
 if interpFactor > 1 {
     if #available(macOS 15.4, *) {
         if let cfg = VTFrameRateConversionConfiguration(
-            frameWidth: outW,
-            frameHeight: outH,
+            frameWidth: lrW,
+            frameHeight: lrH,
             usePrecomputedFlow: false,
-            qualityPrioritization: .normal,
+            qualityPrioritization: .quality,
             revision: .revision1
         ) {
             let p = VTFrameProcessor()
@@ -328,9 +397,24 @@ func fromRGBAHalf(_ halfPB: CVPixelBuffer, into dstBGRA: CVPixelBuffer) -> Bool 
     return VTPixelTransferSessionTransferImage(xfer, from: halfPB, to: dstBGRA) == noErr
 }
 
-func synthesizeMidpoint(prevHalf: CVPixelBuffer?, nextHalf: CVPixelBuffer?, prev: CVPixelBuffer, next: CVPixelBuffer, prevOutIdx: Int, nextOutIdx: Int, midOutIdx: Int) -> CVPixelBuffer {
+func synthesizeMidpointLR(
+    prevHalf: CVPixelBuffer?,
+    nextHalf: CVPixelBuffer?,
+    prev: CVPixelBuffer,
+    next: CVPixelBuffer,
+    prevOutIdx: Int,
+    nextOutIdx: Int,
+    midOutIdx: Int,
+    resetFlow: Bool
+) -> (CVPixelBuffer, Bool) {
+    // Hard scene-cut detection: never optical-flow warp across shot boundaries!
+    let l1 = meanL1DiffBGRA(prev, next, width: lrW, height: lrH)
+    if l1 >= sceneCutThresh {
+        return (copyBGRA(prev, intoPool: inPool, height: lrH), true)
+    }
+
     var midOpt: CVPixelBuffer?
-    CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, interpPool, &midOpt)
+    CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, inPool, &midOpt)
     let midPB = midOpt!
 
     if #available(macOS 15.4, *),
@@ -343,6 +427,7 @@ func synthesizeMidpoint(prevHalf: CVPixelBuffer?, nextHalf: CVPixelBuffer?, prev
             let t0 = CMTime(value: Int64((Double(prevOutIdx) * Double(timescale) / outFps).rounded()), timescale: timescale)
             let t1 = CMTime(value: Int64((Double(nextOutIdx) * Double(timescale) / outFps).rounded()), timescale: timescale)
             let tm = CMTime(value: Int64((Double(midOutIdx) * Double(timescale) / outFps).rounded()), timescale: timescale)
+            let mode: VTFrameRateConversionParameters.SubmissionMode = resetFlow ? .random : .sequential
             if let f0 = VTFrameProcessorFrame(buffer: p0h, presentationTimeStamp: t0),
                let f1 = VTFrameProcessorFrame(buffer: p1h, presentationTimeStamp: t1),
                let fm = VTFrameProcessorFrame(buffer: midHalf, presentationTimeStamp: tm),
@@ -351,7 +436,7 @@ func synthesizeMidpoint(prevHalf: CVPixelBuffer?, nextHalf: CVPixelBuffer?, prev
                    nextFrame: f1,
                    opticalFlow: nil,
                    interpolationPhase: [0.5],
-                   submissionMode: .sequential,
+                   submissionMode: mode,
                    destinationFrames: [fm]
                ) {
                 let sem = DispatchSemaphore(value: 0)
@@ -362,7 +447,7 @@ func synthesizeMidpoint(prevHalf: CVPixelBuffer?, nextHalf: CVPixelBuffer?, prev
                 }
                 sem.wait()
                 if procErr == nil && fromRGBAHalf(midHalf, into: midPB) {
-                    return midPB
+                    return (midPB, false)
                 }
                 if let e = procErr {
                     fputs("warn: VTFrameProcessor frame \(midOutIdx) failed (\(e)); using blend fallback\n", stderr)
@@ -377,155 +462,228 @@ func synthesizeMidpoint(prevHalf: CVPixelBuffer?, nextHalf: CVPixelBuffer?, prev
     let p0 = CVPixelBufferGetBaseAddress(prev)!.assumingMemoryBound(to: UInt8.self)
     let p1 = CVPixelBufferGetBaseAddress(next)!.assumingMemoryBound(to: UInt8.self)
     let pm = CVPixelBufferGetBaseAddress(midPB)!.assumingMemoryBound(to: UInt8.self)
-    let nBytes = CVPixelBufferGetBytesPerRow(midPB) * outH
+    let nBytes = CVPixelBufferGetBytesPerRow(midPB) * lrH
     for i in 0..<nBytes {
         pm[i] = UInt8((UInt16(p0[i]) + UInt16(p1[i])) >> 1)
     }
     CVPixelBufferUnlockBaseAddress(midPB, [])
     CVPixelBufferUnlockBaseAddress(next, .readOnly)
     CVPixelBufferUnlockBaseAddress(prev, .readOnly)
-    return midPB
+    return (midPB, false)
 }
 
-// 4. Concurrent Dual-ANE Producer Pool -> Ordered Consumer (+ Hardware Optical-Flow 2x Interp) -> VideoToolbox!
-let tRun0 = CFAbsoluteTimeGetCurrent()
-let inFlightSem = DispatchSemaphore(value: maxInFlight)
-let stateLock = NSLock()
-let readyCond = NSCondition()
-var readyBuffers: [Int: CVPixelBuffer] = [:]
-var nextFrameToSubmit = 0
-var producerError: Error? = nil
+func makeLRBGRA(basePtr: UnsafePointer<UInt8>, fIdx: Int) -> CVPixelBuffer {
+    var inPBOpt: CVPixelBuffer?
+    CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, inPool, &inPBOpt)
+    let inPB = inPBOpt!
+    CVPixelBufferLockBaseAddress(inPB, [])
+    let dstBase = CVPixelBufferGetBaseAddress(inPB)!
+    let dstStride = CVPixelBufferGetBytesPerRow(inPB)
+    let srcFrame = UnsafeMutableRawPointer(mutating: basePtr.advanced(by: fIdx * frameBytes))
+    var srcV = vImage_Buffer(
+        data: srcFrame,
+        height: vImagePixelCount(lrH),
+        width: vImagePixelCount(lrW),
+        rowBytes: lrW * 3
+    )
+    var dstV = vImage_Buffer(
+        data: dstBase,
+        height: vImagePixelCount(lrH),
+        width: vImagePixelCount(lrW),
+        rowBytes: dstStride
+    )
+    vImageConvert_RGB888toBGRA8888(&srcV, nil, 255, &dstV, false, vImage_Flags(kvImageNoFlags))
+    CVPixelBufferUnlockBaseAddress(inPB, [])
+    return inPB
+}
 
-let workerGroup = DispatchGroup()
+// 4. Stage 1 (LR Interp with scene-cut detection) -> Stage 2 (Concurrent Dual-ANE SPAN-2x SR) -> VideoToolbox!
+let tRun0 = CFAbsoluteTimeGetCurrent()
+var sceneCutsDetected = 0
+
 rgbData.withUnsafeBytes { rawBuf in
     let basePtr = rawBuf.bindMemory(to: UInt8.self).baseAddress!
-    let activeWorkers = useAne ? numWorkers : min(2, numWorkers)
 
-    for wIdx in 0..<activeWorkers {
-        workerGroup.enter()
-        let modelOpt: MLModel? = useAne ? loadedModels[wIdx] : nil
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { workerGroup.leave() }
-            while true {
-                inFlightSem.wait()
-                stateLock.lock()
-                if producerError != nil || nextFrameToSubmit >= numInFrames {
-                    stateLock.unlock()
-                    inFlightSem.signal()
-                    return
+    if !useAne && !needScale {
+        // Fast path (e.g. native 720p): no ANE SR or scale needed -> stream directly to AVAssetWriter!
+        var prevPB: CVPixelBuffer? = nil
+        var prevHalfPB: CVPixelBuffer? = nil
+        var outIdx = 0
+        var resetFlow = true
+        for fIdx in 0..<numInFrames {
+            let curPB = makeLRBGRA(basePtr: basePtr, fIdx: fIdx)
+            if interpFactor == 2 {
+                let curHalfPB = toRGBAHalf(curPB)
+                if let prev = prevPB {
+                    let (midPB, wasCut) = synthesizeMidpointLR(
+                        prevHalf: prevHalfPB,
+                        nextHalf: curHalfPB,
+                        prev: prev,
+                        next: curPB,
+                        prevOutIdx: outIdx - 1,
+                        nextOutIdx: outIdx + 1,
+                        midOutIdx: outIdx,
+                        resetFlow: resetFlow
+                    )
+                    if wasCut { sceneCutsDetected += 1 }
+                    resetFlow = wasCut
+                    appendFrame(midPB, outIdx: outIdx)
+                    outIdx += 1
                 }
-                let fIdx = nextFrameToSubmit
-                nextFrameToSubmit += 1
-                stateLock.unlock()
+                appendFrame(curPB, outIdx: outIdx)
+                outIdx += 1
+                prevPB = curPB
+                prevHalfPB = curHalfPB
+            } else {
+                appendFrame(curPB, outIdx: outIdx)
+                outIdx += 1
+            }
+        }
+        if interpFactor == 2, let last = prevPB {
+            appendFrame(last, outIdx: outIdx)
+            outIdx += 1
+        }
+    } else {
+        // Pipelined LR Interp Producer -> Concurrent Dual-ANE SPAN-2x Workers -> Ordered AVAssetWriter Consumer!
+        // Ensures BOTH even and odd frames receive identical SPAN-2x sharpening (zero 12.5Hz sharpness strobing!).
+        let queueCond = NSCondition()
+        var pendingLR: [(Int, CVPixelBuffer)] = []
+        var lrDone = false
 
-                autoreleasepool {
-                    var inPBOpt: CVPixelBuffer?
-                    CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, inPool, &inPBOpt)
-                    let inPB = inPBOpt!
-                    CVPixelBufferLockBaseAddress(inPB, [])
-                    let dstBase = CVPixelBufferGetBaseAddress(inPB)!
-                    let dstStride = CVPixelBufferGetBytesPerRow(inPB)
-                    let srcFrame = UnsafeMutableRawPointer(mutating: basePtr.advanced(by: fIdx * frameBytes))
-                    var srcV = vImage_Buffer(
-                        data: srcFrame,
-                        height: vImagePixelCount(lrH),
-                        width: vImagePixelCount(lrW),
-                        rowBytes: lrW * 3
-                    )
-                    var dstV = vImage_Buffer(
-                        data: dstBase,
-                        height: vImagePixelCount(lrH),
-                        width: vImagePixelCount(lrW),
-                        rowBytes: dstStride
-                    )
-                    vImageConvert_RGB888toBGRA8888(&srcV, nil, 255, &dstV, false, vImage_Flags(kvImageNoFlags))
-                    CVPixelBufferUnlockBaseAddress(inPB, [])
+        let readyCond = NSCondition()
+        var readyOut: [Int: CVPixelBuffer] = [:]
+        var workerError: Error? = nil
 
-                    do {
-                        var srPB = inPB
-                        if let model = modelOpt {
-                            var outPBOpt: CVPixelBuffer?
-                            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, srPool, &outPBOpt)
-                            let outPB = outPBOpt!
-                            let opts = MLPredictionOptions()
-                            opts.outputBackings = ["output_image": outPB]
-                            let feat = try MLDictionaryFeatureProvider(dictionary: [
-                                "input_image": MLFeatureValue(pixelBuffer: inPB)
-                            ])
-                            let out = try model.prediction(from: feat, options: opts)
-                            srPB = out.featureValue(for: "output_image")?.imageBufferValue ?? outPB
+        let inFlightSem = DispatchSemaphore(value: maxInFlight)
+        let workerGroup = DispatchGroup()
+
+        let activeWorkers = useAne ? numWorkers : min(2, numWorkers)
+        for wIdx in 0..<activeWorkers {
+            workerGroup.enter()
+            let modelOpt: MLModel? = useAne ? loadedModels[wIdx] : nil
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { workerGroup.leave() }
+                while true {
+                    queueCond.lock()
+                    while pendingLR.isEmpty && !lrDone {
+                        queueCond.wait()
+                    }
+                    if pendingLR.isEmpty && lrDone {
+                        queueCond.unlock()
+                        return
+                    }
+                    let (oIdx, lrPB) = pendingLR.removeFirst()
+                    queueCond.unlock()
+
+                    autoreleasepool {
+                        do {
+                            var srPB = lrPB
+                            if let model = modelOpt {
+                                var outPBOpt: CVPixelBuffer?
+                                CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, srPool, &outPBOpt)
+                                let outPB = outPBOpt!
+                                let opts = MLPredictionOptions()
+                                opts.outputBackings = ["output_image": outPB]
+                                let feat = try MLDictionaryFeatureProvider(dictionary: [
+                                    "input_image": MLFeatureValue(pixelBuffer: lrPB)
+                                ])
+                                let out = try model.prediction(from: feat, options: opts)
+                                srPB = out.featureValue(for: "output_image")?.imageBufferValue ?? outPB
+                            }
+                            let finalPB = needScale
+                                ? scaleBGRA(src: srPB, dstPool: outPool, srcW: srW, srcH: srH, dstW: outW, dstH: outH)
+                                : srPB
+                            readyCond.lock()
+                            readyOut[oIdx] = finalPB
+                            readyCond.broadcast()
+                            readyCond.unlock()
+                        } catch {
+                            readyCond.lock()
+                            workerError = error
+                            readyCond.broadcast()
+                            readyCond.unlock()
                         }
-                        let finalPB = needScale
-                            ? scaleBGRA(src: srPB, dstPool: outPool, srcW: srW, srcH: srH, dstW: outW, dstH: outH)
-                            : srPB
-                        readyCond.lock()
-                        readyBuffers[fIdx] = finalPB
-                        readyCond.broadcast()
-                        readyCond.unlock()
-                    } catch {
-                        stateLock.lock()
-                        producerError = error
-                        stateLock.unlock()
-                        readyCond.lock()
-                        readyCond.broadcast()
-                        readyCond.unlock()
                     }
                 }
             }
         }
-    }
 
-    var prevPB: CVPixelBuffer? = nil
-    var prevHalfPB: CVPixelBuffer? = nil
-    var outIdx = 0
-    for fIdx in 0..<numInFrames {
-        readyCond.lock()
-        while readyBuffers[fIdx] == nil {
-            stateLock.lock()
-            let err = producerError
-            stateLock.unlock()
-            if let err = err {
+        // Background LR producer (runs VTFrameProcessor sequentially at LR resolution, pushing bounded in-flight frames)
+        let lrGroup = DispatchGroup()
+        lrGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                queueCond.lock()
+                lrDone = true
+                queueCond.broadcast()
+                queueCond.unlock()
+                lrGroup.leave()
+            }
+            var prevPB: CVPixelBuffer? = nil
+            var prevHalfPB: CVPixelBuffer? = nil
+            var outIdx = 0
+            var resetFlow = true
+
+            func enqueueLR(_ pb: CVPixelBuffer) {
+                inFlightSem.wait()
+                queueCond.lock()
+                pendingLR.append((outIdx, pb))
+                outIdx += 1
+                queueCond.signal()
+                queueCond.unlock()
+            }
+
+            for fIdx in 0..<numInFrames {
+                let curPB = makeLRBGRA(basePtr: basePtr, fIdx: fIdx)
+                if interpFactor == 2 {
+                    let curHalfPB = toRGBAHalf(curPB)
+                    if let prev = prevPB {
+                        let (midPB, wasCut) = synthesizeMidpointLR(
+                            prevHalf: prevHalfPB,
+                            nextHalf: curHalfPB,
+                            prev: prev,
+                            next: curPB,
+                            prevOutIdx: outIdx - 1,
+                            nextOutIdx: outIdx + 1,
+                            midOutIdx: outIdx,
+                            resetFlow: resetFlow
+                        )
+                        if wasCut { sceneCutsDetected += 1 }
+                        resetFlow = wasCut
+                        enqueueLR(midPB)
+                    }
+                    enqueueLR(curPB)
+                    prevPB = curPB
+                    prevHalfPB = curHalfPB
+                } else {
+                    enqueueLR(curPB)
+                }
+            }
+            if interpFactor == 2, let last = prevPB {
+                enqueueLR(copyBGRA(last, intoPool: inPool, height: lrH))
+            }
+        }
+
+        // Ordered AVAssetWriter consumer
+        for oIdx in 0..<numOutFrames {
+            readyCond.lock()
+            while readyOut[oIdx] == nil && workerError == nil {
+                readyCond.wait()
+            }
+            if let err = workerError {
                 readyCond.unlock()
                 fputs("ANE worker failed: \(err)\n", stderr)
                 exit(1)
             }
-            readyCond.wait()
+            let pb = readyOut.removeValue(forKey: oIdx)!
+            readyCond.unlock()
+            appendFrame(pb, outIdx: oIdx)
+            inFlightSem.signal()
         }
-        let curPB = readyBuffers.removeValue(forKey: fIdx)!
-        readyCond.unlock()
 
-        if interpFactor == 2 {
-            let curHalfPB = toRGBAHalf(curPB)
-            if let prev = prevPB {
-                let midPB = synthesizeMidpoint(
-                    prevHalf: prevHalfPB,
-                    nextHalf: curHalfPB,
-                    prev: prev,
-                    next: curPB,
-                    prevOutIdx: outIdx - 1,
-                    nextOutIdx: outIdx + 1,
-                    midOutIdx: outIdx
-                )
-                appendFrame(midPB, outIdx: outIdx)
-                outIdx += 1
-            }
-            appendFrame(curPB, outIdx: outIdx)
-            outIdx += 1
-            prevPB = curPB
-            prevHalfPB = curHalfPB
-        } else {
-            appendFrame(curPB, outIdx: outIdx)
-            outIdx += 1
-        }
-        inFlightSem.signal()
+        lrGroup.wait()
+        workerGroup.wait()
     }
-    // Tail duplicate for 2x interpolation so output frame count == 2*N (exact clip duration)
-    if interpFactor == 2, let last = prevPB {
-        appendFrame(last, outIdx: outIdx)
-        outIdx += 1
-    }
-
-    workerGroup.wait()
 }
 
 if #available(macOS 15.4, *), let proc = vtProc as? VTFrameProcessor {
@@ -547,7 +705,7 @@ let runS = CFAbsoluteTimeGetCurrent() - tRun0
 let totalS = CFAbsoluteTimeGetCurrent() - tTotal0
 let effFps = Double(numOutFrames) / runS
 print(String(
-    format: "WROTE %@ (%d->%d frames %dx%d->%dx%d @ %.1f->%.1ffps + 44.1kHz stereo | ANE=%@ interp=%dx run=%.2fs (%.1f out-fps, load=%.0fms, total=%.2fs))",
+    format: "WROTE %@ (%d->%d frames %dx%d->%dx%d @ %.1f->%.1ffps + 44.1kHz stereo | ANE=%@ interp=%dx cuts=%d run=%.2fs (%.1f out-fps, load=%.0fms, total=%.2fs))",
     outPath, numInFrames, numOutFrames, lrW, lrH, outW, outH, inFps, outFps,
-    useAne ? "SPAN-2x" : "off", interpFactor, runS, effFps, loadMs, totalS
+    useAne ? "SPAN-2x" : "off", interpFactor, sceneCutsDetected, runS, effFps, loadMs, totalS
 ))

@@ -189,8 +189,8 @@ pub fn nvfp4_gather_qmm(
 
 /// Resolve Sol-Sage2 block-sparse `keep_frac` from `MAGI2_SOL_KEEP` env var:
 /// - `"0"` / `"off"` / `"dense"` -> `0.0` (exact dense SageAttention-2)
-/// - `"auto"` (default) -> `0.0` for `S < 20480`, `0.20` for `20480..48000` (540p 5s), `0.15` for `S >= 48000` (720p!)
-/// - explicit float (e.g. `"0.15"`, `"0.20"`) -> that exact `keep_frac`.
+/// - `"auto"` (default) -> `0.0` for `S < 20480`, `0.30` for `20480..48000` (540p 5s), `0.25` for `S >= 48000` (720p!)
+/// - explicit float (e.g. `"0.25"`, `"0.30"`) -> that exact `keep_frac`.
 pub fn resolve_sol_keep_frac(seq_len: i32) -> f32 {
     match std::env::var("MAGI2_SOL_KEEP") {
         Ok(val) => {
@@ -209,9 +209,9 @@ pub fn resolve_sol_keep_frac(seq_len: i32) -> f32 {
 
 fn auto_sol_keep(seq_len: i32) -> f32 {
     if seq_len >= 48_000 {
-        0.15
+        0.25
     } else if seq_len >= 20_480 {
-        0.20
+        0.30
     } else {
         0.0
     }

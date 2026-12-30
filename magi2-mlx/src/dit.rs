@@ -871,9 +871,13 @@ pub struct TeaCacheState {
 
 impl TeaCacheState {
     pub fn new(threshold: f32) -> Self {
+        let max_consec_skips = std::env::var("MAGI2_TEACACHE_MAX_CONSEC")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1);
         Self {
             threshold,
-            max_consec_skips: 2,
+            max_consec_skips,
             min_step: 2,
             prev_h1: None,
             prev_residual: None,
@@ -1121,7 +1125,7 @@ impl Magi2Transformer {
             // Rank 0 makes the authoritative skip decision and broadcasts it to all ranks.
             let skip_flag_r0 = if dist.is_main() {
                 let eligible = step_idx >= tc.min_step
-                    && step_idx + 1 < total_steps
+                    && step_idx + 2 < total_steps
                     && tc.prev_residual.is_some()
                     && tc.consec_skips < tc.max_consec_skips;
                 let do_skip = eligible && (tc.accum_rel_l1 + rel_l1 < tc.threshold);
