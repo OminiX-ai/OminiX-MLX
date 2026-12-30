@@ -722,11 +722,11 @@ pub struct ParsedToolCall {
 #[derive(Default)]
 pub struct DsmlStream {
     text: String,
-    tag: String,
-    calls: Vec<ParsedToolCall>,
-    block: Option<String>,
     committed: usize,
+    tag: String,
     trim_end: bool,
+    block: Option<String>,
+    calls: Vec<ParsedToolCall>,
 }
 
 impl DsmlStream {
@@ -734,26 +734,22 @@ impl DsmlStream {
     /// safe to stream immediately to the client.
     pub fn push(&mut self, piece: &str) -> &str {
         let start = self.committed;
-        for part in piece.split_inclusive(|c| c == '<' || c == '>') {
-            if part.ends_with('<') {
+        for part in piece.split_inclusive(['<', '>']) {
+            if let Some(before) = part.strip_suffix('<') {
                 if !self.tag.is_empty() {
                     self.resolve_tag();
                 }
-                self.literal(&part[..part.len() - 1]);
+                self.literal(before);
                 self.tag.push('<');
-            } else if !self.tag.is_empty() {
+            } else if self.tag.is_empty() {
+                self.literal(part);
+            } else {
                 self.tag.push_str(part);
-                let prefix = if self.block.is_some() { "</｜DSML｜" } else { "<｜DSML｜" };
-                let could_be = if self.tag.len() <= prefix.len() {
-                    prefix.starts_with(&self.tag)
-                } else {
-                    self.tag.starts_with(prefix)
-                };
-                if !could_be || part.ends_with('>') {
+                let marker = if self.block.is_some() { "</｜DSML｜" } else { "<｜DSML｜" };
+                // Don't wait for '>' on ordinary prose such as "x < y".
+                if !(marker.starts_with(&self.tag) || self.tag.starts_with(marker)) || part.ends_with('>') {
                     self.resolve_tag();
                 }
-            } else {
-                self.literal(part);
             }
         }
         &self.text[start..self.committed]
@@ -763,7 +759,7 @@ impl DsmlStream {
     pub fn finish(mut self) -> (String, String, Vec<ParsedToolCall>) {
         let start = self.committed;
         self.resolve_tag();
-        if let Some(block) = self.block.take() {
+        if let Some(block) = self.block {
             parse_dsml_invokes(&block, &mut self.calls);
         }
         if self.trim_end {
@@ -775,11 +771,10 @@ impl DsmlStream {
 
     fn resolve_tag(&mut self) {
         let mut tag = std::mem::take(&mut self.tag);
-        if self.block.is_some() {
+        if let Some(block) = &self.block {
             if find_dsml_close_tag(&tag, "calls").is_some() {
-                if let Some(block) = self.block.take() {
-                    parse_dsml_invokes(&block, &mut self.calls);
-                }
+                parse_dsml_invokes(block, &mut self.calls);
+                self.block = None;
             } else {
                 self.literal(&tag);
             }
@@ -819,7 +814,7 @@ impl DsmlStream {
 pub fn parse_dsml_tool_calls(content: &str) -> (String, Vec<ParsedToolCall>) {
     let mut stream = DsmlStream::default();
     stream.push(content);
-    let (_tail, text, calls) = stream.finish();
+    let (_, text, calls) = stream.finish();
     (text, calls)
 }
 
@@ -1089,6 +1084,103 @@ mod tests {
         c += &b;
         assert_eq!(r, "We need to think.");
         assert_eq!(c, "The answer is 4.");
+    }
+
+    #[test]
+    fn dsml_stream_commits_prose_without_exposing_a_split_tag() {
+        let mut s = DsmlStream::default();
+        for (delta, visible) in [
+            ("开头 🐳 \n", "开头 🐳"),
+            ("<", ""),
+            ("｜DS", ""),
+            ("ML｜ calls>\n<｜DSML｜ invoke name=\"read\">", ""),
+            ("</｜DSML｜ invoke>\n</", ""),
+            ("｜DSML｜ calls>继续\t", " \n继续"),
+            ("x <", "\tx"),
+            (" y  ", " < y"),
+        ] {
+            assert_eq!(s.push(delta), visible, "delta {delta:?}");
+        }
+        let (tail, text, calls) = s.finish();
+        assert!(tail.is_empty());
+        assert_eq!(text, "开头 🐳 \n继续\tx < y");
+        assert_eq!(calls, [ParsedToolCall { name: "read".into(), arguments: serde_json::json!({}) }]);
+    }
+
+    #[test]
+    fn dsml_stream_flushes_only_the_pending_literal_tail() {
+        for (prefix, pending) in [
+            ("", ""), ("", " \t\n"), ("  原文🙂", "\n  "), ("a", " <"), ("x", "<｜DSML｜ cal"),
+        ] {
+            let mut s = DsmlStream::default();
+            assert_eq!(s.push(&format!("{prefix}{pending}")), prefix);
+            assert_eq!(s.push(""), "");
+            let (tail, text, calls) = s.finish();
+            assert_eq!(tail, pending);
+            assert_eq!(text, format!("{prefix}{pending}"));
+            assert!(calls.is_empty());
+        }
+    }
+
+    // Every pair of character boundaries, including empty chunks, plus one character
+    // per delta. Compare each emitted prefix and the final result to a fixed oracle.
+    fn check_dsml_splits(raw: &str, expected: &str, calls: &[ParsedToolCall]) {
+        assert_eq!(parse_dsml_tool_calls(raw), (expected.to_string(), calls.to_vec()));
+        let check = |chunks: &[&str]| {
+            let mut s = DsmlStream::default();
+            let mut sent = String::new();
+            for chunk in chunks {
+                sent.push_str(s.push(chunk));
+                assert!(expected.starts_with(&sent), "premature delta {sent:?} for {chunks:?}");
+            }
+            let (tail, text, parsed) = s.finish();
+            sent.push_str(&tail);
+            assert_eq!(sent, expected, "chunks {chunks:?}");
+            assert_eq!(text, expected, "chunks {chunks:?}");
+            assert_eq!(parsed, calls, "chunks {chunks:?}");
+        };
+        let cuts: Vec<_> = raw.char_indices().map(|(i, _)| i).chain([raw.len()]).collect();
+        check(&cuts.windows(2).map(|w| &raw[w[0]..w[1]]).collect::<Vec<_>>());
+        for (i, &a) in cuts.iter().enumerate() {
+            for &b in &cuts[i..] {
+                check(&[&raw[..a], &raw[a..b], &raw[b..]]);
+            }
+        }
+    }
+
+    #[test]
+    fn dsml_stream_preserves_non_calls_at_every_split() {
+        for raw in ["", " \t", "  x < y && y > 0\n", "🙂<<｜DSML｜ calls_extra>  ", "<｜DSML｜ cal", "<p>世界</p>"] {
+            check_dsml_splits(raw, raw, &[]);
+        }
+        check_dsml_splits("\u{3000}<｜DSML｜calls></｜DSML｜calls>\n 正文 \t", "正文", &[]);
+    }
+
+    #[test]
+    fn dsml_stream_handles_multiple_blocks_and_typed_arguments_at_every_split() {
+        let raw = concat!(
+            "前<｜DSML｜calls><｜DSML｜invoke name=\"a\">",
+            "<｜DSML｜parameter name=\"s\" string=\"true\">007 < 中</｜DSML｜parameter>",
+            "</｜DSML｜invoke></｜DSML｜calls>中",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"b\">",
+            "<｜DSML｜ parameter name=\"v\">[1,true]</｜DSML｜ parameter>",
+            "</｜DSML｜ invoke></｜DSML｜ calls>后 \n"
+        );
+        let calls = [
+            ParsedToolCall { name: "a".into(), arguments: serde_json::json!({"s": "007 < 中"}) },
+            ParsedToolCall { name: "b".into(), arguments: serde_json::json!({"v": [1, true]}) },
+        ];
+        check_dsml_splits(raw, "前中后", &calls);
+    }
+
+    #[test]
+    fn dsml_stream_parses_an_unclosed_block_once_at_eof() {
+        let raw = " \n<｜DSML｜ calls><｜DSML｜ invoke name=\"a\"></｜DSML｜ invoke><｜DSML｜invoke name=\"b\">";
+        let calls = [
+            ParsedToolCall { name: "a".into(), arguments: serde_json::json!({}) },
+            ParsedToolCall { name: "b".into(), arguments: serde_json::json!({}) },
+        ];
+        check_dsml_splits(raw, "", &calls);
     }
 
     #[test]

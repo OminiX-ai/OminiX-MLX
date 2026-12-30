@@ -4774,6 +4774,13 @@ fn spawn_auto_tiered_spill(
     });
 }
 
+/// A partial block can yield a tool call at EOF. On cancellation discard both
+/// pending text and calls, including calls already parsed before cancellation.
+fn finish_chat_dsml(dsml: Option<DsmlStream>, finish: &str) -> Option<(String, Vec<ParsedToolCall>)> {
+    let (tail, _, calls) = dsml.filter(|_| finish != "cancelled")?.finish();
+    Some((tail, calls))
+}
+
 /// A chat or text completion: the prompt's tokens to the scheduler, its events back to the client.
 fn generate(c: &mut TcpStream, front: &Arc<Front>, body: &Value, chat: bool) -> Result<(), String> {
     let has_tools = chat && body.get("tools").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
@@ -4878,7 +4885,7 @@ fn generate(c: &mut TcpStream, front: &Arc<Front>, body: &Value, chat: bool) -> 
             cancel_flag.store(true, Ordering::Relaxed);
             return Ok(());
         }
-        let mut dsml = (chat && has_tools).then(DsmlStream::default);
+        let mut dsml = has_tools.then(DsmlStream::default);
         for ev in rx {
             match ev {
                 Event::Delta { reasoning, content } => {
@@ -4902,10 +4909,10 @@ fn generate(c: &mut TcpStream, front: &Arc<Front>, body: &Value, chat: bool) -> 
                 Event::PrefillProgress { .. } | Event::Preempted { .. } => {}
                 Event::Done { finish, prompt, cached, completion, reasoning, .. } => {
                     let mut effective_finish = finish;
-                    if let Some(d) = dsml.take() {
-                        let (tail, _clean_text, parsed_calls) = d.finish();
-                        if !tail.is_empty() {
-                            let _ = sse(c, &chunk(json!({"content": tail}), Value::Null));
+                    if let Some((tail, parsed_calls)) = finish_chat_dsml(dsml, finish) {
+                        if !tail.is_empty() && !sse(c, &chunk(json!({"content": tail}), Value::Null)) {
+                            cancel_flag.store(true, Ordering::Relaxed);
+                            return Ok(());
                         }
                         if !parsed_calls.is_empty() {
                             let tc_deltas: Vec<Value> = parsed_calls
@@ -4921,7 +4928,10 @@ fn generate(c: &mut TcpStream, front: &Arc<Front>, body: &Value, chat: bool) -> 
                                     })
                                 })
                                 .collect();
-                            let _ = sse(c, &chunk(json!({"tool_calls": tc_deltas}), Value::Null));
+                            if !sse(c, &chunk(json!({"tool_calls": tc_deltas}), Value::Null)) {
+                                cancel_flag.store(true, Ordering::Relaxed);
+                                return Ok(());
+                            }
                             if effective_finish == "stop" {
                                 effective_finish = "tool_calls";
                             }
@@ -5463,8 +5473,9 @@ fn generate_responses(c: &mut TcpStream, front: &Arc<Front>, body: &Value) -> Re
                         (Vec::new(), None, Vec::new())
                     } else if let Some(d) = dsml.take() {
                         let (tail, clean_text, parsed_calls) = d.finish();
-                        if !tail.is_empty() {
-                            let _ = sse(c, &json!({"type": "response.output_text.delta", "delta": tail}));
+                        if !tail.is_empty() && !sse(c, &json!({"type": "response.output_text.delta", "delta": tail})) {
+                            cancel_flag.store(true, Ordering::Relaxed);
+                            return Ok(());
                         }
                         build_responses_output_and_assistant_parsed(
                             &reasoning_text,
@@ -6430,6 +6441,28 @@ mod tests {
             super::shared_uncached_prefix(&leader, &waiting_ident, 0, leader.stable, 2048),
             None
         );
+    }
+
+    #[test]
+    fn cancelled_chat_discards_pending_text_and_tool_calls() {
+        let finish = |raw: &str, reason: &str| {
+            let mut parser = super::DsmlStream::default();
+            parser.push(raw);
+            super::finish_chat_dsml(Some(parser), reason)
+        };
+        let partial = "<｜DSML｜ calls><｜DSML｜ invoke name=\"read\">";
+        let closed = format!("{partial}</｜DSML｜ invoke></｜DSML｜ calls>");
+        for raw in [partial, &closed, "text <｜DS"] {
+            assert!(finish(raw, "cancelled").is_none());
+        }
+        assert_eq!(finish("text <｜DS", "stop").unwrap().0, " <｜DS");
+        for (raw, reason) in [(partial, "length"), (closed.as_str(), "stop")] {
+            let (tail, calls) = finish(raw, reason).unwrap();
+            assert!(tail.is_empty());
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].name, "read");
+        }
+        assert!(super::finish_chat_dsml(None, "stop").is_none());
     }
 
     #[test]
