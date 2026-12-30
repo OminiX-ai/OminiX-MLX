@@ -328,31 +328,56 @@ impl Session {
             };
             let row_end = row_start + expected_rows;
 
-            let kv_view = sp.kv.view().ok_or_else(|| {
-                Exception::custom(format!("kdn extract: missing LongKv on layer {layer_idx}"))
-            })?;
-            if (kv_view.shape()[0] as usize) < row_end || (kv_view.shape()[1] as usize) != DSV41_LONG_KV_DIM {
-                return Err(Exception::custom(format!(
-                    "kdn extract: LongKv layer {layer_idx} shape {:?} cannot cover rows {row_start}..{row_end} (dim {DSV41_LONG_KV_DIM})",
-                    kv_view.shape()
-                )));
-            }
-            let kv_slice = prep_bf16_2d(kv_view.index((row_start as i32..row_end as i32, ..)))?;
+            // KDN slots outlive this session. A contiguous slice can still own the
+            // full dequantized sequence. Gather just this block before storing it.
+            let count = expected_rows as i32;
+            // Pure BF16 sessions already own a shared buffer. Keep their
+            // zero-copy export path and do not build any gather indices.
+            let ids = (sp.kv.tiered.is_some() || sp.index_keys.tiered.is_some()).then(|| {
+                Array::from_slice(
+                    &(row_start as i32..row_end as i32).collect::<Vec<_>>(),
+                    &[count],
+                )
+            });
+            let gather = |rows: &crate::attn::Rows, dim: usize, name: &str| -> Result<Array, Exception> {
+                let invalid = || Exception::custom(format!(
+                    "kdn extract: {name} layer {layer_idx} cannot cover {row_start}..{row_end} (dim {dim})"
+                ));
+                if rows.used() < row_end as i32 {
+                    return Err(invalid());
+                }
+                let block = if let Some(tier) = &rows.tiered {
+                    if tier.dim != dim as i32 || tier.used < row_end as i32 {
+                        return Err(invalid());
+                    }
+                    let indices = ids.as_ref().ok_or_else(invalid)?.reshape(&[1, count])?;
+                    let (kv, _, remap) = tier.gather_sparse(&indices, None)?;
+                    // The GPU emits one row per ID. Restore source order for
+                    // deduplicated, host-planned NVMe reads.
+                    if tier.nvme_rows == 0 {
+                        kv
+                    } else {
+                        kv.take_axis(remap.reshape(&[count])?, 0)?
+                    }
+                } else {
+                    let a = rows.buffer().ok_or_else(invalid)?;
+                    if a.ndim() != 2 || a.shape()[0] < row_end as i32 || a.shape()[1] != dim as i32 {
+                        return Err(invalid());
+                    }
+                    match &ids {
+                        Some(ids) => a.take_axis(ids, 0)?,
+                        None => a.index((row_start as i32..row_end as i32, ..)),
+                    }
+                };
+                prep_bf16_2d(block)
+            };
+            let kv = gather(&sp.kv, DSV41_LONG_KV_DIM, "LongKv")?;
             long_specs.push((layer_idx, expected_rows, DSV41_LONG_KV_DIM, to_eval.len()));
-            to_eval.push(kv_slice);
+            to_eval.push(kv);
 
-            let idx_view = sp.index_keys.view().ok_or_else(|| {
-                Exception::custom(format!("kdn extract: missing IndexerKey on layer {layer_idx}"))
-            })?;
-            if (idx_view.shape()[0] as usize) < row_end || (idx_view.shape()[1] as usize) != DSV41_INDEXER_DIM {
-                return Err(Exception::custom(format!(
-                    "kdn extract: IndexerKey layer {layer_idx} shape {:?} cannot cover rows {row_start}..{row_end} (dim {DSV41_INDEXER_DIM})",
-                    idx_view.shape()
-                )));
-            }
-            let idx_slice = prep_bf16_2d(idx_view.index((row_start as i32..row_end as i32, ..)))?;
+            let keys = gather(&sp.index_keys, DSV41_INDEXER_DIM, "IndexerKey")?;
             idx_specs.push((layer_idx, expected_rows, DSV41_INDEXER_DIM, to_eval.len()));
-            to_eval.push(idx_slice);
+            to_eval.push(keys);
 
             if is_c2 && (end_tok % 2 != 0) {
                 if let Some((c0, _)) = &sp.carry.0 {

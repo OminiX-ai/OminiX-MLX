@@ -18,8 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use deepseek_v41_mlx::{
     chat::{
         expand_image_tokens, normalize_chat_messages_multimodal, parse_dsml_tool_calls,
-        responses_input_to_messages_multimodal, thinking_of, ChatRequest, Detok, Template,
-        ThinkSplit, Tokens,
+        responses_input_to_messages_multimodal, thinking_of, ChatRequest, Detok, DsmlStream,
+        ParsedToolCall, Template, ThinkSplit, Tokens,
     },
     dist::Group,
     kdn_bridge::{
@@ -4779,9 +4779,7 @@ fn generate(c: &mut TcpStream, front: &Arc<Front>, body: &Value, chat: bool) -> 
             cancel_flag.store(true, Ordering::Relaxed);
             return Ok(());
         }
-        let mut content_text = String::new();
-        let mut content_sent_len = 0usize;
-        let mut holding_dsml = false;
+        let mut dsml = (chat && has_tools).then(DsmlStream::default);
         for ev in rx {
             match ev {
                 Event::Delta { reasoning, content } => {
@@ -4790,16 +4788,11 @@ fn generate(c: &mut TcpStream, front: &Arc<Front>, body: &Value, chat: bool) -> 
                         return Ok(());
                     }
                     if !content.is_empty() {
-                        if has_tools {
-                            content_text += &content;
-                            if holding_dsml || content.contains("<｜") || content_text.contains("｜DSML｜") {
-                                holding_dsml = true;
-                            } else {
-                                if !sse(c, &chunk(json!({"content": content}), Value::Null)) {
-                                    cancel_flag.store(true, Ordering::Relaxed);
-                                    return Ok(());
-                                }
-                                content_sent_len = content_text.len();
+                        if let Some(d) = dsml.as_mut() {
+                            let safe = d.push(&content);
+                            if !safe.is_empty() && !sse(c, &chunk(json!({"content": safe}), Value::Null)) {
+                                cancel_flag.store(true, Ordering::Relaxed);
+                                return Ok(());
                             }
                         } else if !sse(c, &chunk(json!({"content": content}), Value::Null)) {
                             cancel_flag.store(true, Ordering::Relaxed);
@@ -4810,13 +4803,10 @@ fn generate(c: &mut TcpStream, front: &Arc<Front>, body: &Value, chat: bool) -> 
                 Event::PrefillProgress { .. } | Event::Preempted { .. } => {}
                 Event::Done { finish, prompt, cached, completion, reasoning, .. } => {
                     let mut effective_finish = finish;
-                    if has_tools {
-                        let (clean_text, parsed_calls) = parse_dsml_tool_calls(&content_text);
-                        if clean_text.len() > content_sent_len && clean_text.is_char_boundary(content_sent_len) {
-                            let rem = &clean_text[content_sent_len..];
-                            if !rem.is_empty() {
-                                let _ = sse(c, &chunk(json!({"content": rem}), Value::Null));
-                            }
+                    if let Some(d) = dsml.take() {
+                        let (tail, _clean_text, parsed_calls) = d.finish();
+                        if !tail.is_empty() {
+                            let _ = sse(c, &chunk(json!({"content": tail}), Value::Null));
                         }
                         if !parsed_calls.is_empty() {
                             let tc_deltas: Vec<Value> = parsed_calls
@@ -4949,6 +4939,20 @@ fn build_responses_output_and_assistant(
     has_tools: bool,
     resp_id: &str,
 ) -> (Vec<Value>, Option<Value>, Vec<(String, String, String, String)>) {
+    let (clean_text, parsed_calls) = if has_tools {
+        parse_dsml_tool_calls(content_text)
+    } else {
+        (content_text.to_string(), Vec::new())
+    };
+    build_responses_output_and_assistant_parsed(reasoning_text, &clean_text, &parsed_calls, resp_id)
+}
+
+fn build_responses_output_and_assistant_parsed(
+    reasoning_text: &str,
+    clean_text: &str,
+    parsed_calls: &[ParsedToolCall],
+    resp_id: &str,
+) -> (Vec<Value>, Option<Value>, Vec<(String, String, String, String)>) {
     let mut output: Vec<Value> = Vec::new();
     let mut emitted_calls: Vec<(String, String, String, String)> = Vec::new(); // (item_id, call_id, name, args_json)
     if !reasoning_text.is_empty() {
@@ -4958,11 +4962,6 @@ fn build_responses_output_and_assistant(
             "content": [{"type": "reasoning_text", "text": reasoning_text}],
         }));
     }
-    let (clean_text, parsed_calls) = if has_tools {
-        parse_dsml_tool_calls(content_text)
-    } else {
-        (content_text.to_string(), Vec::new())
-    };
     if !clean_text.is_empty() {
         output.push(json!({
             "type": "message",
@@ -5319,7 +5318,7 @@ fn generate_responses(c: &mut TcpStream, front: &Arc<Front>, body: &Value) -> Re
             return Ok(());
         }
         let (mut reasoning_text, mut content_text) = (String::new(), String::new());
-        let mut holding_dsml = false;
+        let mut dsml = has_tools.then(DsmlStream::default);
         for ev in rx {
             match ev {
                 Event::PrefillProgress { tokens_done, tokens_total } => {
@@ -5343,20 +5342,44 @@ fn generate_responses(c: &mut TcpStream, front: &Arc<Front>, body: &Value) -> Re
                         }
                     }
                     if !content.is_empty() {
-                        content_text += &content;
-                        if has_tools && (holding_dsml || content.contains("<｜") || content_text.contains("｜DSML｜")) {
-                            holding_dsml = true;
-                        } else if !sse(c, &json!({"type": "response.output_text.delta", "delta": content})) {
-                            cancel_flag.store(true, Ordering::Relaxed);
-                            return Ok(());
+                        if let Some(d) = dsml.as_mut() {
+                            let safe = d.push(&content);
+                            if !safe.is_empty()
+                                && !sse(c, &json!({"type": "response.output_text.delta", "delta": safe}))
+                            {
+                                cancel_flag.store(true, Ordering::Relaxed);
+                                return Ok(());
+                            }
+                        } else {
+                            content_text += &content;
+                            if !sse(c, &json!({"type": "response.output_text.delta", "delta": content})) {
+                                cancel_flag.store(true, Ordering::Relaxed);
+                                return Ok(());
+                            }
                         }
                     }
                 }
                 Event::Done { finish, prompt, cached, completion, reasoning, kv_tier } => {
                     let (output, assistant_msg, emitted_calls) = if warm_only || finish == "cancelled" {
                         (Vec::new(), None, Vec::new())
+                    } else if let Some(d) = dsml.take() {
+                        let (tail, clean_text, parsed_calls) = d.finish();
+                        if !tail.is_empty() {
+                            let _ = sse(c, &json!({"type": "response.output_text.delta", "delta": tail}));
+                        }
+                        build_responses_output_and_assistant_parsed(
+                            &reasoning_text,
+                            &clean_text,
+                            &parsed_calls,
+                            &id,
+                        )
                     } else {
-                        build_responses_output_and_assistant(&reasoning_text, &content_text, has_tools, &id)
+                        build_responses_output_and_assistant_parsed(
+                            &reasoning_text,
+                            &content_text,
+                            &[],
+                            &id,
+                        )
                     };
                     for (item_id, call_id, name, args_str) in emitted_calls {
                         let _ = sse(
