@@ -86,7 +86,14 @@ struct ScheduleMeta {
     completion_deadline_at: Option<Instant>,
     drop_if_missed: bool,
     abort_if_missed: bool,
+    /// True when this request's decode slot can yield/be paused or evicted for higher-priority traffic
+    /// (`batch` / `background` by default, or explicit `preemptible: true`).
     preemptible: bool,
+    /// True when this request's long prefill (>4K uncached tokens) can be 4K-chunked and paused-in-slot
+    /// for higher-priority traffic (`agent`, `batch`, `background` by default unless `preemptible: false`).
+    prefill_preemptible: bool,
+    /// Non-None when this job is a seamless continuation of an evicted decode slot (`paused_decode` key).
+    resume_id: Option<u64>,
     enqueued_at: Instant,
     /// Cooperative cancel flag checked on admission, chunk boundaries, and every decode step.
     cancel: Arc<AtomicBool>,
@@ -102,6 +109,8 @@ impl ScheduleMeta {
             drop_if_missed: false,
             abort_if_missed: false,
             preemptible: false,
+            prefill_preemptible: true,
+            resume_id: None,
             enqueued_at: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -128,10 +137,13 @@ impl ScheduleMeta {
             .and_then(Value::as_u64)
             .map(|p| p.min(255) as u8)
             .unwrap_or(default_prio);
-        let preemptible = sched
+        let explicit_preemptible = sched
             .and_then(|s| s.get("preemptible"))
-            .and_then(Value::as_bool)
-            .unwrap_or(default_preemptible);
+            .and_then(Value::as_bool);
+        let preemptible = explicit_preemptible.unwrap_or(default_preemptible);
+        // Agent (140) and below default to 4K-chunked prefill preemption so 100K agent prefills yield
+        // to interactive (220) / control (190) requests at 4K boundaries without yielding to sibling agents.
+        let prefill_preemptible = explicit_preemptible.unwrap_or(prio < 170);
         let now = Instant::now();
         let ttft_deadline_at = sched
             .and_then(|s| s.get("ttft_deadline_ms").or_else(|| s.get("deadline_ms")))
@@ -155,6 +167,8 @@ impl ScheduleMeta {
             drop_if_missed,
             abort_if_missed,
             preemptible,
+            prefill_preemptible,
+            resume_id: None,
             enqueued_at: now,
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -413,9 +427,24 @@ fn worker_loop(eng: &mut Engine, addr: &str, rank: i32, group: Option<&Group>) -
 // ---------------------------------------------------------------------------------------------------------------
 // the scheduler (rank 0)
 
+/// Saved streaming decode state when a preemptible low-priority decode slot is evicted
+/// under full-slot contention (`live.len() >= n_slots`) so it resumes seamlessly with zero
+/// lost or duplicated tokens once a slot opens.
+struct ResumeDecodeState {
+    orig_prompt_len: usize,
+    detok: Detok,
+    split: ThinkSplit,
+    generated: usize,
+    reasoning_tokens: usize,
+    cached: usize,
+    held: String,
+    generated_tokens: Vec<i32>,
+}
+
 struct Request {
     job: Job,
     slot: i32,
+    orig_prompt_len: usize,
     detok: Detok,
     split: ThinkSplit,
     generated: usize,
@@ -426,6 +455,10 @@ struct Request {
     held: String,
     done: Option<&'static str>,
     unindexed: Vec<i32>,
+    /// All token IDs generated so far for this request (used for lossless evict-and-resume).
+    generated_tokens: Vec<i32>,
+    /// Timestamp when this decode request was paused in-slot to yield to higher-priority live turns.
+    decode_paused_since: Option<Instant>,
     copy_history: Option<CopyHistory>,
     copy_proposed: usize,
     copy_accepted: usize,
@@ -1251,6 +1284,7 @@ fn emit(r: &mut Request, tokens: &Tokens, t: i32) {
         return;
     }
     r.generated += 1;
+    r.generated_tokens.push(t);
     if let Some(history) = &mut r.copy_history {
         history.push(t);
     } else {
@@ -2008,6 +2042,142 @@ fn pick_next_oasp(
     (best_idx.unwrap_or(0), false)
 }
 
+/// Select which live decode requests advance on this step:
+/// when `decode_yield` is enabled, preemptible low-priority slots (`batch`/`background`) pause in-slot
+/// (preserving 100% of KV state) while higher-priority turns (`prio >= low + 30`, e.g. `interactive`/`control`/`agent`)
+/// decode at full speed, with a starvation-free `decode_starvation_ms` WRR heartbeat floor.
+/// Returns `(selected_indices, newly_preempted_count)`.
+fn select_decode_step_indices(
+    live: &mut [Request],
+    decode_yield: bool,
+    decode_starvation_ms: u64,
+    now: Instant,
+) -> (Vec<usize>, u64) {
+    if !decode_yield || live.len() <= 1 {
+        for r in live.iter_mut() {
+            r.decode_paused_since = None;
+        }
+        return ((0..live.len()).collect(), 0);
+    }
+    let max_prio = live
+        .iter()
+        .filter(|r| r.done.is_none())
+        .map(|r| r.job.sched.priority_now())
+        .max()
+        .unwrap_or(0);
+    let mut step_indices = Vec::with_capacity(live.len());
+    let mut newly_preempted = 0u64;
+    for (idx, r) in live.iter_mut().enumerate() {
+        let p = r.job.sched.priority_now();
+        let should_yield = r.done.is_none()
+            && r.job.sched.preemptible
+            && max_prio >= p.saturating_add(30);
+        if should_yield {
+            let starved = decode_starvation_ms > 0
+                && r.decode_paused_since
+                    .is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_millis(decode_starvation_ms));
+            if starved {
+                // Starvation-free floor: let this paused stream emit one heartbeat step, then re-arm timer.
+                r.decode_paused_since = Some(now);
+                step_indices.push(idx);
+            } else {
+                if r.decode_paused_since.is_none() {
+                    r.decode_paused_since = Some(now);
+                    newly_preempted += 1;
+                    let _ = r.job.events.send(Event::Preempted {
+                        tokens_done: r.generated,
+                        tokens_total: r.job.max_tokens,
+                    });
+                    log(&format!(
+                        "oasp-decode-yield: paused slot {} (class={}, prio={}, gen={}) for higher-priority live turn (prio={})",
+                        r.slot, r.job.sched.class, p, r.generated, max_prio
+                    ));
+                }
+            }
+        } else {
+            r.decode_paused_since = None;
+            step_indices.push(idx);
+        }
+    }
+    if step_indices.is_empty() {
+        step_indices.extend(0..live.len());
+    }
+    (step_indices, newly_preempted)
+}
+
+/// Pick the best preemptible live decode slot to evict when all `n_slots` are occupied and a
+/// higher-priority request (`waiter_prio >= victim_prio + 30`) is waiting for admission.
+/// Prefers lowest priority, tie-breaking by fewest generated tokens to minimize resume replay.
+fn pick_decode_evict_victim(live: &[Request], waiter_prio: u8) -> Option<usize> {
+    let mut best: Option<(usize, u8, usize)> = None;
+    for (idx, r) in live.iter().enumerate() {
+        if r.done.is_some() || !r.job.sched.preemptible || r.job.one_call {
+            continue;
+        }
+        let p = r.job.sched.priority_now();
+        if waiter_prio < p.saturating_add(30) {
+            continue;
+        }
+        let cand = (p, r.generated);
+        if best.is_none_or(|(_, bp, bg)| cand < (bp, bg)) {
+            best = Some((idx, p, r.generated));
+        }
+    }
+    best.map(|(idx, _, _)| idx)
+}
+
+/// Convert an evicted decode `Request` back into a resumable `Job` stored in `waiting`,
+/// appending its already-emitted token IDs onto `prompt` so re-admission hits the original
+/// L1 prefix cache and resumes at the exact next token with zero dropped/duplicated output.
+fn evict_request_to_resumed_job(
+    victim: Request,
+    paused_decode: &mut HashMap<u64, ResumeDecodeState>,
+    next_resume_id: &mut u64,
+) -> Job {
+    let Request {
+        mut job,
+        orig_prompt_len,
+        detok,
+        split,
+        generated,
+        reasoning_tokens,
+        cached,
+        held,
+        generated_tokens,
+        ..
+    } = victim;
+    let _ = job.events.send(Event::Preempted {
+        tokens_done: generated,
+        tokens_total: job.max_tokens,
+    });
+    if !generated_tokens.is_empty() {
+        job.prompt.extend_from_slice(&generated_tokens);
+        if let Some(ref mut ck) = job.cache_tokens {
+            ck.extend_from_slice(&generated_tokens);
+        }
+    }
+    job.stable = job.prompt.len().saturating_sub(1);
+    job.copy_history = None;
+    job.need = None;
+    let rid = *next_resume_id;
+    *next_resume_id = next_resume_id.saturating_add(1);
+    paused_decode.insert(
+        rid,
+        ResumeDecodeState {
+            orig_prompt_len,
+            detok,
+            split,
+            generated,
+            reasoning_tokens,
+            cached,
+            held,
+            generated_tokens,
+        },
+    );
+    job.sched.resume_id = Some(rid);
+    job
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_telemetry(
     sink: &std::sync::Mutex<EngineTelemetry>,
@@ -2059,7 +2229,7 @@ fn publish_telemetry(
         t.deadlines_dropped_total = deadlines_dropped_total;
         t.cancellations_total = cancellations_total;
         t.starvation_promotions_total = starvation_promotions_total;
-        let preempt_overhead = if reading.is_some_and(|rd| rd.job.sched.preemptible) {
+        let preempt_overhead = if reading.is_some_and(|rd| rd.job.sched.prefill_preemptible) {
             reading.map_or(0, |rd| rd.widths.get(rd.next).copied().unwrap_or(0).min(4096))
         } else {
             reading_rem
@@ -2170,36 +2340,91 @@ fn keep_entry(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, sc
 
 /// Runs an admission op and turns its first token into a live request (a failed op fails the request and the server).
 #[allow(clippy::too_many_arguments)]
-fn admitted(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, tokens: &Tokens, mut job: Job, slot: i32, op: &Op, start: usize, kv_tier: &'static str, t: Instant, how: &str) -> Result<Request, Exception> {
+fn admitted(
+    eng: &mut Engine,
+    workers: &mut Workers,
+    group: Option<&Group>,
+    tokens: &Tokens,
+    mut job: Job,
+    slot: i32,
+    op: &Op,
+    start: usize,
+    kv_tier: &'static str,
+    t: Instant,
+    how: &str,
+    paused_decode: &mut HashMap<u64, ResumeDecodeState>,
+) -> Result<Request, Exception> {
     let out = match run(eng, workers, op, group) {
         Ok(o) => o,
         Err(e) => {
+            if let Some(rid) = job.sched.resume_id.take() {
+                paused_decode.remove(&rid);
+            }
             let _ = job.events.send(Event::Failed(e.to_string()));
             return Err(e);
         }
     };
-    log(&format!("admit slot {slot}: prompt {} tokens, {} from the cache ({kv_tier}), read {} {how}in {:.2} s", job.prompt.len(), start, job.prompt.len() - start, t.elapsed().as_secs_f64()));
+    let resumed = job.sched.resume_id.take().and_then(|rid| paused_decode.remove(&rid));
+    let resume_tag = if resumed.is_some() { " [resumed]" } else { "" };
+    log(&format!(
+        "admit slot {slot}{resume_tag}: prompt {} tokens, {} from the cache ({kv_tier}), read {} {how}in {:.2} s",
+        job.prompt.len(),
+        start,
+        job.prompt.len() - start,
+        t.elapsed().as_secs_f64()
+    ));
     let copy_history = job.copy_history.take();
-    let mut r = Request {
-        split: ThinkSplit::new(job.thinking),
-        job,
-        slot,
-        detok: Detok::default(),
-        generated: 0,
-        reasoning_tokens: 0,
-        cached: start,
-        kv_tier,
-        held: String::new(),
-        done: None,
-        unindexed: Vec::new(),
-        copy_history,
-        copy_proposed: 0,
-        copy_accepted: 0,
-        copy_shared_proposed: 0,
-        copy_armed: false,
-        copy_ema: 0.85,
-        copy_verified_ema_n: 0,
-        copy_streak: 0,
+    let mut r = if let Some(rs) = resumed {
+        Request {
+            job,
+            slot,
+            orig_prompt_len: rs.orig_prompt_len,
+            detok: rs.detok,
+            split: rs.split,
+            generated: rs.generated,
+            reasoning_tokens: rs.reasoning_tokens,
+            cached: rs.cached,
+            kv_tier,
+            held: rs.held,
+            done: None,
+            unindexed: Vec::new(),
+            generated_tokens: rs.generated_tokens,
+            decode_paused_since: None,
+            copy_history,
+            copy_proposed: 0,
+            copy_accepted: 0,
+            copy_shared_proposed: 0,
+            copy_armed: false,
+            copy_ema: 0.85,
+            copy_verified_ema_n: 0,
+            copy_streak: 0,
+        }
+    } else {
+        let orig_prompt_len = job.prompt.len();
+        Request {
+            split: ThinkSplit::new(job.thinking),
+            job,
+            slot,
+            orig_prompt_len,
+            detok: Detok::default(),
+            generated: 0,
+            reasoning_tokens: 0,
+            cached: start,
+            kv_tier,
+            held: String::new(),
+            done: None,
+            unindexed: Vec::new(),
+            generated_tokens: Vec::new(),
+            decode_paused_since: None,
+            copy_history,
+            copy_proposed: 0,
+            copy_accepted: 0,
+            copy_shared_proposed: 0,
+            copy_armed: false,
+            copy_ema: 0.85,
+            copy_verified_ema_n: 0,
+            copy_streak: 0,
+        }
     };
     for (_, toks) in &out {
         for &t in toks {
@@ -2211,7 +2436,21 @@ fn admitted(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, toke
 
 /// A job admitted in one op (its stable part, the cache entry, the opening and its first token).
 #[allow(clippy::too_many_arguments)]
-fn admit_now(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, sch: &mut Scheduler, tokens: &Tokens, job: Job, slot: i32, from: Option<u64>, slice: Option<SliceAt>, start: usize, stable: usize, kv_tier: &'static str) -> Result<Request, Exception> {
+fn admit_now(
+    eng: &mut Engine,
+    workers: &mut Workers,
+    group: Option<&Group>,
+    sch: &mut Scheduler,
+    tokens: &Tokens,
+    job: Job,
+    slot: i32,
+    from: Option<u64>,
+    slice: Option<SliceAt>,
+    start: usize,
+    stable: usize,
+    kv_tier: &'static str,
+    paused_decode: &mut HashMap<u64, ResumeDecodeState>,
+) -> Result<Request, Exception> {
     let keep = keep_entry(eng, workers, group, sch, &job, from, slice.is_some(), start, stable)?;
     // with no entry to keep, the prompt is read in one call: the stable part and the opening apart cost a
     // decode-width call after the prompt-width one (~0.15-0.2 s on four Macs; short prompts: most of the
@@ -2219,7 +2458,7 @@ fn admit_now(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, sch
     let (st_part, sfx) = if keep.is_some() { (job.prompt[start..stable].to_vec(), job.prompt[stable..].to_vec()) } else { (Vec::new(), job.prompt[start..].to_vec()) };
     let vis = slice_vision_for_range(&job.prompt, job.vision.as_ref(), start..job.prompt.len())?;
     let op = Op::Admit { slot, from, slice, stable: st_part, suffix: sfx, keep, sampling: job.sampling, vision: vis };
-    let req = admitted(eng, workers, group, tokens, job, slot, &op, start, kv_tier, Instant::now(), "")?;
+    let req = admitted(eng, workers, group, tokens, job, slot, &op, start, kv_tier, Instant::now(), "", paused_decode)?;
     maybe_save_disk(eng, workers, group, sch, keep, stable, req.job.cache_key())?;
     Ok(req)
 }
@@ -2235,7 +2474,7 @@ fn read_part(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, rd:
     };
     // Preemptible reads materialize each chunk cleanly (`last_defers: false`) so higher-priority
     // interactive requests can safely interleave `Op::Admit` / `Op::Step` between chunks.
-    let last_defers = !rd.job.sched.preemptible && rd.next + 1 < rd.widths.len();
+    let last_defers = !rd.job.sched.prefill_preemptible && rd.next + 1 < rd.widths.len();
     let vis = slice_vision_for_range(&rd.job.prompt, rd.job.vision.as_ref(), rd.start + rd.off..rd.start + rd.off + w)?;
     let op = Op::ReadPart {
         slot: rd.slot,
@@ -2296,13 +2535,21 @@ impl DecodeBudget {
 
 /// A long read's last step: its cache entry (decided now, so nothing could look the entry up before the session
 /// exists) and its admission, which resumes the session its parts read.
-fn finish_read(eng: &mut Engine, workers: &mut Workers, group: Option<&Group>, sch: &mut Scheduler, tokens: &Tokens, rd: Reading) -> Result<Request, Exception> {
+fn finish_read(
+    eng: &mut Engine,
+    workers: &mut Workers,
+    group: Option<&Group>,
+    sch: &mut Scheduler,
+    tokens: &Tokens,
+    rd: Reading,
+    paused_decode: &mut HashMap<u64, ResumeDecodeState>,
+) -> Result<Request, Exception> {
     let Reading { job, slot, from, slice, start, stable, kv_tier, t0, widths, .. } = rd;
     sch.clock += 1;
     let keep = keep_entry(eng, workers, group, sch, &job, from, slice.is_some(), start, stable)?;
     let vis = slice_vision_for_range(&job.prompt, job.vision.as_ref(), stable..job.prompt.len())?;
     let op = Op::Admit { slot, from: None, slice: None, stable: Vec::new(), suffix: job.prompt[stable..].to_vec(), keep, sampling: job.sampling, vision: vis };
-    let req = admitted(eng, workers, group, tokens, job, slot, &op, start, kv_tier, t0, &format!("in {} parts ", widths.len()))?;
+    let req = admitted(eng, workers, group, tokens, job, slot, &op, start, kv_tier, t0, &format!("in {} parts ", widths.len()), paused_decode)?;
     maybe_save_disk(eng, workers, group, sch, keep, stable, req.job.cache_key())?;
     Ok(req)
 }
@@ -2400,14 +2647,19 @@ fn scheduler(
         model_window,
         align: kv_align,
     };
-    // OASP/1.0-draft chunk-level preemptible prefill (`pause_in_slot`) + starvation-free WRR floor (ADR 0003).
+    // OASP/1.0-draft chunk-level preemptible prefill (`pause_in_slot`) + decode yield + starvation-free WRR floor (ADR 0003).
     let mut oasp_preempt = std::env::var("DSV41_OASP_PREEMPT").map(|v| v != "0").unwrap_or(true);
+    let mut oasp_preempt_max_prio: u8 = envu("DSV41_OASP_PREEMPT_MAX_PRIO", 170).min(255) as u8;
+    let mut oasp_decode_yield = std::env::var("DSV41_OASP_DECODE_YIELD").map(|v| v != "0").unwrap_or(true);
+    let mut decode_starvation_ms: u64 = envu("DSV41_DECODE_STARVATION_MS", 2_000) as u64;
     let mut preempt_chunk = envu("DSV41_PREEMPT_CHUNK", 4096).max(2048);
     let mut starvation_ms: u64 = envu("DSV41_STARVATION_MS", 10_000) as u64;
     let mut preemptions_total: u64 = 0;
     let mut deadlines_dropped_total: u64 = 0;
     let mut cancellations_total: u64 = 0;
     let mut starvation_promotions_total: u64 = 0;
+    let mut paused_decode: HashMap<u64, ResumeDecodeState> = HashMap::new();
+    let mut next_resume_id: u64 = 1;
     let mut reading: Option<Reading> = None;
     let mut decode_budget = DecodeBudget::Steps(0);
     loop {
@@ -2620,6 +2872,12 @@ fn scheduler(
                 swa_cfg.min_cut = (value.max(0) as usize).max(256);
             } else if name == "oasp_preempt" {
                 oasp_preempt = value != 0;
+            } else if name == "oasp_preempt_max_prio" {
+                oasp_preempt_max_prio = value.clamp(0, 255) as u8;
+            } else if name == "oasp_decode_yield" {
+                oasp_decode_yield = value != 0;
+            } else if name == "decode_starvation_ms" {
+                decode_starvation_ms = value.max(0) as u64;
             } else if name == "preempt_chunk" {
                 preempt_chunk = (value.max(2048)) as usize;
             } else if name == "starvation_ms" {
@@ -2639,6 +2897,12 @@ fn scheduler(
         let (c_n, d_n) = purge_cancelled_and_expired(&sch, &mut waiting, rd_rem, rd_prio, now_sched);
         cancellations_total += c_n;
         deadlines_dropped_total += d_n;
+        if (c_n > 0 || d_n > 0) && !paused_decode.is_empty() {
+            let reading_rid = reading.as_ref().and_then(|rd| rd.job.sched.resume_id);
+            paused_decode.retain(|rid, _| {
+                Some(*rid) == reading_rid || waiting.iter().any(|j| j.sched.resume_id == Some(*rid))
+            });
+        }
 
         // Mark cancelled or `abort_if_missed` completion-expired live decoding requests immediately.
         for r in &mut live {
@@ -2662,6 +2926,9 @@ fn scheduler(
         // 3. Otherwise follow boundary admission (`bmax`/`btail`) and read the next chunk.
         if let Some(mut rd) = reading.take() {
             if rd.job.sched.is_cancelled() {
+                if let Some(rid) = rd.job.sched.resume_id.take() {
+                    paused_decode.remove(&rid);
+                }
                 run(eng, workers, &Op::Free { slot: rd.slot }, group)?;
                 let _ = rd.job.events.send(Event::Done {
                     finish: "cancelled",
@@ -2674,6 +2941,9 @@ fn scheduler(
                 cancellations_total += 1;
                 log(&format!("oasp-cancel: aborted chunked prefill on slot {} at {}/{} tokens", rd.slot, rd.off, rd.st.len()));
             } else if rd.job.sched.is_completion_expired(now_sched) {
+                if let Some(rid) = rd.job.sched.resume_id.take() {
+                    paused_decode.remove(&rid);
+                }
                 run(eng, workers, &Op::Free { slot: rd.slot }, group)?;
                 let _ = rd.job.events.send(Event::Failed("deadline_unachievable".to_string()));
                 deadlines_dropped_total += 1;
@@ -2682,7 +2952,7 @@ fn scheduler(
                 // OASP chunk-boundary preemption: admit any higher-priority waiter immediately into free slots.
                 let rd_prio_now = rd.job.sched.priority_now();
                 let mut preempted_now = false;
-                if rd.job.sched.preemptible {
+                if rd.job.sched.prefill_preemptible {
                     let mut i = 0usize;
                     while i < waiting.len() {
                         let w_prio = effective_priority(&waiting[i], now_sched);
@@ -2705,7 +2975,7 @@ fn scheduler(
                         };
                         let job = waiting.remove(i).expect("a job");
                         let plan = plan_read_with_disk(eng, workers, group, &mut sch, &job, swa_cfg)?;
-                        let r = admit_now(eng, workers, group, &mut sch, tokens, job, slot, plan.from, plan.slice, plan.start, plan.stable, plan.kv_tier)?;
+                        let r = admit_now(eng, workers, group, &mut sch, tokens, job, slot, plan.from, plan.slice, plan.start, plan.stable, plan.kv_tier, &mut paused_decode)?;
                         log(&format!(
                             "oasp-preempt: admitted class={} (prio={}) on slot {} ahead of paused {} prefill ({}/{})",
                             r.job.sched.class,
@@ -2724,7 +2994,7 @@ fn scheduler(
                         let _ = rd.job.events.send(Event::Preempted { tokens_done: rd.off, tokens_total: rd.st.len() });
                     }
                 }
-                let high_prio_live = rd.job.sched.preemptible
+                let high_prio_live = rd.job.sched.prefill_preemptible
                     && live.iter().any(|r| r.done.is_none() && r.job.sched.priority_now() >= rd_prio_now.saturating_add(30));
                 if high_prio_live {
                     // Keep `rd` paused in its slot with partial KV intact while higher-priority turns decode at full speed.
@@ -2754,7 +3024,7 @@ fn scheduler(
                             continue;
                         }
                         let job = waiting.remove(i).expect("a job");
-                        let r = admit_now(eng, workers, group, &mut sch, tokens, job, slot, plan.from, plan.slice, plan.start, plan.stable, plan.kv_tier)?;
+                        let r = admit_now(eng, workers, group, &mut sch, tokens, job, slot, plan.from, plan.slice, plan.start, plan.stable, plan.kv_tier, &mut paused_decode)?;
                         live.push(r);
                         n += 1;
                     }
@@ -2764,7 +3034,7 @@ fn scheduler(
                         reading = Some(rd);
                     } else {
                         // the last part read: the request's admission (the cache entry, the opening and its first token)
-                        let r = finish_read(eng, workers, group, &mut sch, tokens, rd)?;
+                        let r = finish_read(eng, workers, group, &mut sch, tokens, rd, &mut paused_decode)?;
                         live.push(r);
                     }
                 } else {
@@ -2776,15 +3046,40 @@ fn scheduler(
             // at most `admit_cap` between two steps while other streams are decoding (a burst of new prompts otherwise
             // holds every live stream for all their reads: Codex review, 2026-11-28)
             let mut admitted = 0usize;
-            while live.len() < n_slots || waiting.iter().any(|j| j.warm_only) {
+            while live.len() < n_slots || waiting.iter().any(|j| j.warm_only) || (oasp_preempt && oasp_decode_yield && !waiting.is_empty()) {
                 if admit_cap > 0 && !live.is_empty() && admitted >= admit_cap {
                     break;
                 }
                 if waiting.is_empty() {
                     break;
                 }
+                // Full-slot OASP decode eviction: if all `n_slots` are occupied and a higher-priority
+                // non-warm waiter is queued, evict the lowest-priority preemptible decode slot into
+                // `waiting` (preserving all emitted tokens for seamless L1-cached continuation).
+                if live.len() >= n_slots && oasp_preempt && oasp_decode_yield {
+                    let best_waiter_prio = waiting
+                        .iter()
+                        .filter(|j| !j.warm_only)
+                        .map(|j| effective_priority(j, now_sched))
+                        .max()
+                        .unwrap_or(0);
+                    if let Some(v_idx) = pick_decode_evict_victim(&live, best_waiter_prio) {
+                        let victim = live.remove(v_idx);
+                        let v_slot = victim.slot;
+                        let v_class = victim.job.sched.class;
+                        let v_prio = victim.job.sched.priority_now();
+                        let v_gen = victim.generated;
+                        run(eng, workers, &Op::Free { slot: v_slot }, group)?;
+                        let resumed_job = evict_request_to_resumed_job(victim, &mut paused_decode, &mut next_resume_id);
+                        waiting.push_back(resumed_job);
+                        preemptions_total += 1;
+                        log(&format!(
+                            "oasp-decode-evict: freed slot {v_slot} (class={v_class}, prio={v_prio}, gen={v_gen}) for higher-priority waiter (prio={best_waiter_prio})"
+                        ));
+                    }
+                }
                 let (pick, starved_promoted) = if live.len() >= n_slots {
-                    // Slots full: only admit a slot-free `warm_only` job if one is waiting.
+                    // Slots full and no preemptible victim: only admit a slot-free `warm_only` job if one is waiting.
                     match waiting.iter().position(|j| j.warm_only) {
                         Some(idx) => (idx, false),
                         None => break,
@@ -2913,8 +3208,8 @@ fn scheduler(
                 }
                 let slot = (0..n_slots as i32).find(|k| !live.iter().any(|r| r.slot == *k)).expect("a free slot");
                 let use_preempt_chunks = oasp_preempt
-                    && job.sched.preemptible
-                    && job.sched.priority_now() < 140
+                    && job.sched.prefill_preemptible
+                    && job.sched.priority_now() < oasp_preempt_max_prio
                     && !job.one_call
                     && stable > start
                     && stable - start > preempt_chunk;
@@ -2951,7 +3246,7 @@ fn scheduler(
                     reading = Some(rd);
                     break;
                 }
-                let r = admit_now(eng, workers, group, &mut sch, tokens, job, slot, from, slice, start, stable, kv_tier)?;
+                let r = admit_now(eng, workers, group, &mut sch, tokens, job, slot, from, slice, start, stable, kv_tier, &mut paused_decode)?;
                 live.push(r);
             }
         }
@@ -2990,7 +3285,7 @@ fn scheduler(
                 if finish == "deadline_missed" {
                     let _ = r.job.events.send(Event::Failed("deadline_unachievable".to_string()));
                 } else {
-                    let _ = r.job.events.send(Event::Done { finish, prompt: r.job.prompt.len(), cached: r.cached, completion: r.generated + usize::from(finish == "stop"), reasoning: r.reasoning_tokens, kv_tier: r.kv_tier });
+                    let _ = r.job.events.send(Event::Done { finish, prompt: r.orig_prompt_len, cached: r.cached, completion: r.generated + usize::from(finish == "stop"), reasoning: r.reasoning_tokens, kv_tier: r.kv_tier });
                 }
             } else {
                 k += 1;
@@ -3005,8 +3300,15 @@ fn scheduler(
         if reading.is_some() && !decode_budget.take_step(Instant::now()) {
             continue;
         }
-        // one step for every live request
-        let slots: Vec<i32> = live.iter().map(|r| r.slot).collect();
+        // one step for active (non-yielded) live requests
+        let (step_indices, decode_preempts) = select_decode_step_indices(
+            &mut live,
+            oasp_preempt && oasp_decode_yield,
+            decode_starvation_ms,
+            Instant::now(),
+        );
+        preemptions_total += decode_preempts;
+        let slots: Vec<i32> = step_indices.iter().map(|&idx| live[idx].slot).collect();
         let n_live = slots.len();
         let t_step = Instant::now();
         if let Some(t) = between.take() {
@@ -3018,7 +3320,7 @@ fn scheduler(
         let mut op = Op::Step { slots: slots.clone() };
         let mut group_copy_slots: Vec<bool> = Vec::new();
         if copy_width > 0 && n_live == 1 {
-            let r = &mut live[0];
+            let r = &mut live[step_indices[0]];
             let history = r.copy_history.get_or_insert_with(|| CopyHistory::from_tokens(&r.job.prompt, r.unindexed.drain(..)));
             let limit = copy_width.min(r.job.max_tokens.saturating_sub(r.generated + 1));
             let long_prompt = r.job.prompt.len() > 32_768;
@@ -3080,7 +3382,8 @@ fn scheduler(
             let mut probs: Vec<f32> = Vec::with_capacity(n_live);
             let mut any = false;
             group_copy_slots.reserve(n_live);
-            for r in &mut live {
+            for &idx in &step_indices {
+                let r = &mut live[idx];
                 let history = r.copy_history.get_or_insert_with(|| CopyHistory::from_tokens(&r.job.prompt, r.unindexed.drain(..)));
                 let limit = group_copy_width.min(r.job.max_tokens.saturating_sub(r.generated + 1));
                 let long_prompt = r.job.prompt.len() > 32_768;
@@ -3144,7 +3447,7 @@ fn scheduler(
             && copy_v2
             && deepseek_v41_mlx::model::dspark_copy_extend()
         {
-            let r = &mut live[0];
+            let r = &mut live[step_indices[0]];
             let max_rem = r.job.max_tokens.saturating_sub(r.generated + 1);
             let ema = r.copy_ema;
             let ema_n = r.copy_verified_ema_n;
@@ -3183,41 +3486,43 @@ fn scheduler(
             run(eng, workers, &op, group)?
         };
         if matches!(op, Op::CopyStep { .. }) {
+            let idx0 = step_indices[0];
             let acc = out.first().map_or(0, |(_, t)| t.len().saturating_sub(1));
             let proposed = match &op { Op::CopyStep { drafts, .. } => drafts.len(), _ => 0 };
-            live[0].copy_accepted += acc;
+            live[idx0].copy_accepted += acc;
             if proposed > 0 {
                 let rate = acc as f32 / proposed as f32;
-                live[0].copy_ema = live[0].copy_ema * 0.8 + rate * 0.2;
-                live[0].copy_verified_ema_n += proposed;
+                live[idx0].copy_ema = live[idx0].copy_ema * 0.8 + rate * 0.2;
+                live[idx0].copy_verified_ema_n += proposed;
             }
             if acc >= 2 {
-                live[0].copy_armed = true;
-                live[0].copy_streak += 1;
+                live[idx0].copy_armed = true;
+                live[idx0].copy_streak += 1;
             } else if acc == 0 {
-                live[0].copy_armed = false;
-                live[0].copy_streak = 0;
+                live[idx0].copy_armed = false;
+                live[idx0].copy_streak = 0;
             }
         } else if matches!(op, Op::GroupCopyStep { .. }) {
             for (k, (_, t)) in out.iter().enumerate() {
                 if group_copy_slots.get(k).copied().unwrap_or(false) {
+                    let idx = step_indices[k];
                     let acc = t.len().saturating_sub(1);
                     let ver = eng.last_verified.get(k).copied().unwrap_or(0);
                     if copy_v2 {
-                        live[k].copy_proposed += ver;
+                        live[idx].copy_proposed += ver;
                     }
-                    live[k].copy_accepted += acc;
+                    live[idx].copy_accepted += acc;
                     if ver > 0 {
                         let rate = acc as f32 / ver as f32;
-                        live[k].copy_ema = live[k].copy_ema * 0.8 + rate * 0.2;
-                        live[k].copy_verified_ema_n += ver;
+                        live[idx].copy_ema = live[idx].copy_ema * 0.8 + rate * 0.2;
+                        live[idx].copy_verified_ema_n += ver;
                     }
                     if acc >= 2 {
-                        live[k].copy_armed = true;
-                        live[k].copy_streak += 1;
+                        live[idx].copy_armed = true;
+                        live[idx].copy_streak += 1;
                     } else if acc == 0 {
-                        live[k].copy_armed = false;
-                        live[k].copy_streak = 0;
+                        live[idx].copy_armed = false;
+                        live[idx].copy_streak = 0;
                     }
                 }
             }
@@ -3588,7 +3893,8 @@ fn is_known_switch(name: &str) -> bool {
         "wo_b_nax", "moe_no_post", "moe_dedup", "moe_up_q", "topk_whole_bpt",
         "engram_wkv_nax", "main_proj_nax", "prompt_groups_min",
         "shared_nax", "idx_shared", "hc_stage_v2", "wq_b_sk", "head_sk", "draft_head_fp8",
-        "prefix_coalesce", "coalesce_min", "oasp_preempt", "preempt_chunk", "starvation_ms",
+        "prefix_coalesce", "coalesce_min", "oasp_preempt", "oasp_preempt_max_prio",
+        "oasp_decode_yield", "decode_starvation_ms", "preempt_chunk", "starvation_ms",
     ].contains(&name)
 }
 
@@ -6573,6 +6879,107 @@ mod tests {
         assert!(q2.is_empty());
         assert!(matches!(rx_c.recv().unwrap(), super::Event::Done { finish: "cancelled", .. }));
         assert!(matches!(rx_d.recv().unwrap(), super::Event::Failed(m) if m == "deadline_unachievable"));
+    }
+
+    #[test]
+    fn oasp_agent_4k_prefill_and_decode_yield_and_evict_resume() {
+        use std::collections::HashMap;
+        let now = Instant::now();
+
+        // 1. Agent (140) defaults to prefill_preemptible=true (yields 4K prefill to interactive/control)
+        //    while keeping decode preemptible=false unless explicitly opted in.
+        let agent_meta = super::ScheduleMeta::from_request_body(&serde_json::json!({
+            "schedule": {"class": "agent"}
+        }));
+        assert_eq!(agent_meta.priority_now(), 140);
+        assert!(!agent_meta.preemptible);
+        assert!(agent_meta.prefill_preemptible);
+
+        let agent_pinned = super::ScheduleMeta::from_request_body(&serde_json::json!({
+            "schedule": {"class": "agent", "preemptible": false}
+        }));
+        assert!(!agent_pinned.prefill_preemptible);
+
+        let inter_meta = super::ScheduleMeta::from_request_body(&serde_json::json!({
+            "schedule": {"class": "interactive"}
+        }));
+        assert!(!inter_meta.prefill_preemptible);
+
+        // 2. In-batch decode yield: batch(80) pauses in-slot while interactive(220) decodes solo,
+        //    emits Event::Preempted, and gets a starvation-free heartbeat step after decode_starvation_ms.
+        let make_req = |slot: i32, class: &str, gen_toks: Vec<i32>| -> (super::Request, std::sync::mpsc::Receiver<super::Event>) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut j = job((1..=10).collect());
+            j.max_tokens = 128;
+            j.events = tx;
+            j.sched = super::ScheduleMeta::from_request_body(&serde_json::json!({
+                "schedule": {"class": class}
+            }));
+            let r = super::Request {
+                orig_prompt_len: j.prompt.len(),
+                split: super::ThinkSplit::new(false),
+                job: j,
+                slot,
+                detok: super::Detok::default(),
+                generated: gen_toks.len(),
+                reasoning_tokens: 0,
+                cached: 4,
+                kv_tier: "l1",
+                held: String::new(),
+                done: None,
+                unindexed: Vec::new(),
+                generated_tokens: gen_toks,
+                decode_paused_since: None,
+                copy_history: None,
+                copy_proposed: 0,
+                copy_accepted: 0,
+                copy_shared_proposed: 0,
+                copy_armed: false,
+                copy_ema: 0.85,
+                copy_verified_ema_n: 0,
+                copy_streak: 0,
+            };
+            (r, rx)
+        };
+
+        let (r_batch, rx_batch) = make_req(0, "batch", vec![101, 102, 103]);
+        let (r_inter, _rx_inter) = make_req(1, "interactive", vec![201]);
+        let mut live = vec![r_batch, r_inter];
+
+        let (idxs, preempts) = super::select_decode_step_indices(&mut live, true, 2_000, now);
+        assert_eq!(idxs, vec![1], "interactive(220) runs solo while batch(80) yields in-slot");
+        assert_eq!(preempts, 1);
+        assert!(matches!(rx_batch.try_recv().unwrap(), super::Event::Preempted { tokens_done: 3, tokens_total: 128 }));
+
+        // Second step shortly after: still yielded, no duplicate preemption event
+        let (idxs2, preempts2) = super::select_decode_step_indices(&mut live, true, 2_000, now + Duration::from_millis(500));
+        assert_eq!(idxs2, vec![1]);
+        assert_eq!(preempts2, 0);
+
+        // After starvation_ms (2500ms): starvation-free WRR heartbeat advances batch(80) 1 step
+        let (idxs3, _) = super::select_decode_step_indices(&mut live, true, 2_000, now + Duration::from_millis(2_500));
+        assert_eq!(idxs3, vec![0, 1]);
+
+        // 3. Full-slot decode eviction picks lowest-priority fewest-generated preemptible victim,
+        //    never evicts non-preemptible agent/interactive, and builds lossless continuation job.
+        let (r_bg_short, _rx_bg1) = make_req(2, "background", vec![301]);
+        let (r_bg_long, _rx_bg2) = make_req(3, "background", vec![301, 302, 303, 304]);
+        let (r_agent, _rx_ag) = make_req(4, "agent", vec![401]);
+        let mut full_live = vec![live.remove(0), live.remove(0), r_bg_short, r_bg_long, r_agent];
+        assert_eq!(super::pick_decode_evict_victim(&full_live, 140), Some(2), "must pick background(20) with 1 gen token");
+        assert_eq!(super::pick_decode_evict_victim(&full_live, 20), None, "equal priority must not evict");
+
+        let victim = full_live.remove(2);
+        let mut paused = HashMap::new();
+        let mut next_rid = 1u64;
+        let resumed = super::evict_request_to_resumed_job(victim, &mut paused, &mut next_rid);
+        assert_eq!(resumed.prompt, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 301]);
+        assert_eq!(resumed.stable, 10);
+        let rid = resumed.sched.resume_id.expect("resume_id attached");
+        let saved = paused.get(&rid).expect("saved decode state");
+        assert_eq!(saved.orig_prompt_len, 10);
+        assert_eq!(saved.generated, 1);
+        assert_eq!(saved.generated_tokens, vec![301]);
     }
 
     #[test]
