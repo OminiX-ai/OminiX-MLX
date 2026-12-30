@@ -29,7 +29,7 @@ fn main() -> Result<(), Exception> {
     let mut seconds = 5.0f64;
     let mut resolution = "540p".to_string();
     let mut aspect_ratio = "16:9".to_string();
-    let mut fps = 12.5f64;
+    let mut fps = 25.0f64;
     let mut steps_override: Option<usize> = None;
     let mut max_layers: Option<usize> = None;
     let mut seed = 42u64;

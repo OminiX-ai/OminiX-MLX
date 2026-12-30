@@ -20,7 +20,7 @@ fn main() -> Result<(), Exception> {
     let mut latents_path = "/Users/Shared/models/MAGI-2-NVFP4/out_latents.safetensors".to_string();
     let mut out_mp4 = "/Users/Shared/models/MAGI-2-NVFP4/out.mp4".to_string();
     let mut out_wav: Option<String> = None;
-    let mut fps = 12.5f64;
+    let mut fps = 25.0f64;
     let mut vae_dtype = Dtype::Bfloat16;
     let mut post_opts = MuxPostOptions::default();
 

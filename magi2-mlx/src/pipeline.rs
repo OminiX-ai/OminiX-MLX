@@ -4,10 +4,11 @@
 //! - Shifted Euler denoising loop with I2V first-frame pinning + 4-Mac TeaCache
 //! - Resident `TurboVAED` + `EAR_VAE` + VideoToolbox (`mux_mp4_44k`) / `ffmpeg` muxing.
 
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mlx_rs::{
     error::Exception,
@@ -167,10 +168,166 @@ pub fn broadcast_references(dist: &Dist, rank0_refs: Option<&References>) -> Res
     })
 }
 
+/// Cooperative step-level OASP GPU yield configuration for co-hosting `magi2-daemon`
+/// alongside the primary 4-Mac distributed LLM (`dsv41-serve`).
+///
+/// Between DiT denoising steps, Rank 0 polls `GET http://<state_addr>/v1/oasp/state`.
+/// While the primary LLM reports `active_slots + waiting_count > 0`, all 4 ranks release
+/// ephemeral Metal allocator caches and sleep on CPU (0% GPU usage, 0s weight reload) until
+/// the LLM turns drain or `max_total_ms` is reached.
+#[derive(Debug, Clone)]
+pub struct StepYieldConfig {
+    pub state_addr: String,
+    pub poll_ms: u64,
+    pub max_total_ms: u64,
+}
+
+impl StepYieldConfig {
+    pub fn new(state_addr: impl Into<String>, max_total_ms: u64) -> Self {
+        Self {
+            state_addr: state_addr.into(),
+            poll_ms: 500,
+            max_total_ms,
+        }
+    }
+}
+
+/// Parse `(active_slots, waiting_count)` from a raw HTTP response returned by `/v1/oasp/state`.
+pub fn parse_oasp_state_busy(http_resp: &str) -> Option<(usize, usize)> {
+    let body = http_resp
+        .split_once("\r\n\r\n")
+        .or_else(|| http_resp.split_once("\n\n"))
+        .map(|(_, b)| b)
+        .unwrap_or(http_resp)
+        .trim();
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let active = v.get("active_slots").and_then(|x| x.as_u64())? as usize;
+    let waiting = v
+        .get("waiting_count")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as usize;
+    Some((active, waiting))
+}
+
+fn probe_primary_llm_busy(state_addr: &str) -> Option<(usize, usize)> {
+    let addr: SocketAddr = state_addr.to_socket_addrs().ok()?.next()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(150)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+    let req = format!(
+        "GET /v1/oasp/state HTTP/1.1\r\nHost: {state_addr}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::with_capacity(2048);
+    let _ = stream.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    parse_oasp_state_busy(&text)
+}
+
+fn maybe_yield_between_steps(
+    dist: &Dist,
+    cfg: &StepYieldConfig,
+    step: usize,
+    steps: usize,
+    total_yielded_ms: &mut u64,
+) -> Result<(), Exception> {
+    if cfg.state_addr.trim().is_empty() || cfg.max_total_ms == 0 {
+        return Ok(());
+    }
+    let poll_ms = cfg.poll_ms.max(100);
+    let mut step_yield_ms = 0u64;
+    let mut cleared_cache = false;
+
+    loop {
+        let should_wait_r0 = if dist.is_main() {
+            if *total_yielded_ms >= cfg.max_total_ms {
+                0i32
+            } else if let Some((active, waiting)) = probe_primary_llm_busy(&cfg.state_addr) {
+                if active + waiting > 0 {
+                    if step_yield_ms == 0 {
+                        eprintln!(
+                            "[magi2-oasp-yield] pausing before step {}/{} (primary LLM active_slots={active}, waiting={waiting})",
+                            step + 1,
+                            steps
+                        );
+                    }
+                    1i32
+                } else {
+                    0i32
+                }
+            } else {
+                0i32
+            }
+        } else {
+            0i32
+        };
+
+        let flag_r0 = if dist.is_main() {
+            Some(Array::from_slice(&[should_wait_r0], &[1]))
+        } else {
+            None
+        };
+        let flag_arr = dist.broadcast_from_rank0(flag_r0.as_ref(), &[1], Dtype::Int32)?;
+        flag_arr.eval()?;
+        if flag_arr.as_slice::<i32>()[0] == 0 {
+            break;
+        }
+        if !cleared_cache {
+            unsafe {
+                mlx_sys::mlx_clear_cache();
+            }
+            cleared_cache = true;
+        }
+        std::thread::sleep(Duration::from_millis(poll_ms));
+        step_yield_ms += poll_ms;
+        *total_yielded_ms += poll_ms;
+    }
+
+    if step_yield_ms > 0 && dist.is_main() {
+        eprintln!(
+            "[magi2-oasp-yield] resuming step {}/{} after {:.1}s yield (total_yield={:.1}s)",
+            step + 1,
+            steps,
+            step_yield_ms as f64 / 1000.0,
+            *total_yielded_ms as f64 / 1000.0
+        );
+    }
+    Ok(())
+}
+
 /// Run the full `0..steps` shifted Euler denoising loop across all ranks with I2V first-frame pinning
 /// and optional 4-Mac synchronized TeaCache. Returns `(video_latent, audio_latent, skipped_steps)`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_denoise_loop(
+    model: &Magi2Transformer,
+    cfg: &Magi2Config,
+    dist: &Dist,
+    seq: &Magi2Sequence,
+    video: Array,
+    audio: Array,
+    first_frame: Option<&Array>,
+    steps: usize,
+    teacache_thresh: f32,
+) -> Result<(Array, Array, usize), Exception> {
+    let (v, a, skipped, _yield_ms) = run_denoise_loop_with_yield(
+        model,
+        cfg,
+        dist,
+        seq,
+        video,
+        audio,
+        first_frame,
+        steps,
+        teacache_thresh,
+        None,
+    )?;
+    Ok((v, a, skipped))
+}
+
+/// Same as [`run_denoise_loop`], plus optional OASP cooperative step-level GPU yield to the
+/// primary distributed LLM (`dsv41-serve`). Returns `(video, audio, skipped_steps, total_yield_ms)`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_denoise_loop_with_yield(
     model: &Magi2Transformer,
     cfg: &Magi2Config,
     dist: &Dist,
@@ -180,7 +337,8 @@ pub fn run_denoise_loop(
     first_frame: Option<&Array>,
     steps: usize,
     teacache_thresh: f32,
-) -> Result<(Array, Array, usize), Exception> {
+    yield_cfg: Option<&StepYieldConfig>,
+) -> Result<(Array, Array, usize, u64), Exception> {
     let ec = &cfg.evaluation_config;
     let (t_lat, h_lat, w_lat) = seq.grid;
     let v_ch = ec.z_dim as i32;
@@ -192,8 +350,12 @@ pub fn run_denoise_loop(
     } else {
         None
     };
+    let mut total_yielded_ms = 0u64;
 
     for step in 0..steps {
+        if let Some(yc) = yield_cfg {
+            maybe_yield_between_steps(dist, yc, step, steps, &mut total_yielded_ms)?;
+        }
         let t_step = Instant::now();
         if let Some(ff) = first_frame {
             video = concatenate_axis(&[ff, &video.index((.., 1.., .., ..))], 1)?;
@@ -243,7 +405,7 @@ pub fn run_denoise_loop(
         }
     }
     let skipped = tc_state.as_ref().map(|t| t.skipped_steps).unwrap_or(0);
-    Ok((video, audio, skipped))
+    Ok((video, audio, skipped, total_yielded_ms))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -480,4 +642,23 @@ pub fn decode_and_mux_with_opts(
         avae_s,
         mux_s,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_oasp_state_busy;
+
+    #[test]
+    fn parse_oasp_state_counts_from_http_response() {
+        let busy = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"active_slots\":2,\"waiting_count\":1}";
+        assert_eq!(parse_oasp_state_busy(busy), Some((2, 1)));
+
+        let idle = "HTTP/1.1 200 OK\r\n\r\n{\"active_slots\":0,\"waiting_count\":0}";
+        assert_eq!(parse_oasp_state_busy(idle), Some((0, 0)));
+
+        let minimal = "{\"active_slots\":3}";
+        assert_eq!(parse_oasp_state_busy(minimal), Some((3, 0)));
+
+        assert_eq!(parse_oasp_state_busy("HTTP/1.1 503 Unavailable\r\n\r\nerror"), None);
+    }
 }

@@ -26,7 +26,7 @@ use magi2_mlx::{
     ear_vae::{EarVaeDecoder, EarVaeEncoder},
     pipeline::{
         broadcast_references, broadcast_utf8_json, decode_and_mux_with_opts, encode_references,
-        run_denoise_loop, MuxPostOptions, RefGroupSpec,
+        run_denoise_loop_with_yield, MuxPostOptions, RefGroupSpec, StepYieldConfig,
     },
     sequence::{latent_lengths, resolve_size, Magi2Sequence, References},
     turbo_vaed::TurboVAED,
@@ -79,6 +79,13 @@ struct GenerateRequest {
     out_width: Option<usize>,
     #[serde(default)]
     out_height: Option<usize>,
+    /// OASP cooperative step-level GPU yield when primary LLM (`MAGI2_YIELD_STATE_ADDR`) is busy.
+    /// Defaults to `true` when `MAGI2_YIELD_STATE_ADDR` is configured; set `false` for non-preemptible requests.
+    #[serde(default)]
+    yield_on_llm: Option<bool>,
+    /// Optional total yield budget in seconds for this request (overrides `MAGI2_YIELD_MAX_S`).
+    #[serde(default)]
+    yield_max_s: Option<u64>,
 }
 
 fn default_out_mp4() -> String {
@@ -87,7 +94,7 @@ fn default_out_mp4() -> String {
 fn default_seconds() -> f64 { 5.0 }
 fn default_resolution() -> String { "540p".to_string() }
 fn default_aspect() -> String { "16:9".to_string() }
-fn default_fps() -> f64 { 12.5 }
+fn default_fps() -> f64 { 25.0 }
 fn default_seed() -> u64 { 42 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +115,10 @@ enum ControlMsg {
         has_ff: bool,
         has_vn: bool,
         has_an: bool,
+        #[serde(default)]
+        yield_on_llm: bool,
+        #[serde(default)]
+        yield_max_s: u64,
     },
 }
 
@@ -126,6 +137,7 @@ struct GenerateResponse {
     te_s: f64,
     ref_enc_s: f64,
     dit_s: f64,
+    yield_s: f64,
     vdec_s: f64,
     avae_s: f64,
     mux_s: f64,
@@ -290,11 +302,20 @@ fn main() -> Result<(), Exception> {
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
     let default_sol_keep = std::env::var("MAGI2_SOL_KEEP").unwrap_or_else(|_| "auto".to_string());
+    let yield_state_addr = std::env::var("MAGI2_YIELD_STATE_ADDR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let default_yield_max_s: u64 = std::env::var("MAGI2_YIELD_MAX_S")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600);
 
     if dist.is_main() {
         eprintln!(
-            "[magi2-daemon] Booting 4-Mac resident MAGI-2 NVFP4 daemon (world={}, dense_bits={dense_bits}, sage_attn={default_sage}, default_teacache={default_teacache}, cache_gb={cache_limit_gb})...",
-            dist.world()
+            "[magi2-daemon] Booting 4-Mac resident MAGI-2 NVFP4 daemon (world={}, dense_bits={dense_bits}, sage_attn={default_sage}, default_teacache={default_teacache}, cache_gb={cache_limit_gb}, yield_addr={:?})...",
+            dist.world(),
+            yield_state_addr
         );
     }
 
@@ -380,6 +401,7 @@ fn main() -> Result<(), Exception> {
                             "default_teacache": default_teacache,
                             "i2v_r2v_ready": wan_enc.is_some(),
                             "ane_sr_ready": mdir.join("bin/ane_sr_mux_44k").exists(),
+                            "yield_state_addr": yield_state_addr,
                             "requests_served": req_counter,
                             "ready": true
                         })
@@ -500,9 +522,12 @@ fn main() -> Result<(), Exception> {
                         let teacache = req.teacache.unwrap_or(default_teacache);
                         let sage_attn = req.sage_attn.unwrap_or(default_sage);
                         let sol_keep = req.sol_keep.clone().unwrap_or_else(|| default_sol_keep.clone());
+                        let yield_on_llm = req.yield_on_llm.unwrap_or(yield_state_addr.is_some())
+                            && yield_state_addr.is_some();
+                        let yield_max_s = req.yield_max_s.unwrap_or(default_yield_max_s);
 
                         eprintln!(
-                            "[magi2-daemon] req#{req_counter} from {peer}: {} {} @ {}fps {}s steps={steps} seed={} tc={teacache} sage={sage_attn} sol={sol_keep} ane={} interp={}x i2v={has_ff} refs=(a:{},i:{},v:{}) (te={te_s:.2}s, ref_enc={ref_enc_s:.2}s)",
+                            "[magi2-daemon] req#{req_counter} from {peer}: {} {} @ {}fps {}s steps={steps} seed={} tc={teacache} sage={sage_attn} sol={sol_keep} ane={} interp={}x yield={yield_on_llm} i2v={has_ff} refs=(a:{},i:{},v:{}) (te={te_s:.2}s, ref_enc={ref_enc_s:.2}s)",
                             req.resolution, req.aspect_ratio, req.fps, req.seconds, req.seed,
                             req.upscale_ane, req.interp_fps.unwrap_or(1),
                             refs.audios.len(), refs.images.len(), refs.videos.len()
@@ -522,6 +547,8 @@ fn main() -> Result<(), Exception> {
                             has_ff,
                             has_vn,
                             has_an,
+                            yield_on_llm,
+                            yield_max_s,
                         });
                         cond_r0 = Some(cond_map);
                         refs_r0 = Some(refs);
@@ -563,6 +590,8 @@ fn main() -> Result<(), Exception> {
                 has_ff,
                 has_vn,
                 has_an,
+                yield_on_llm,
+                yield_max_s,
             } => {
                 std::env::set_var("MAGI2_SAGE_ATTN", if sage_attn { "1" } else { "0" });
                 std::env::set_var("MAGI2_SOL_KEEP", &sol_keep);
@@ -618,8 +647,15 @@ fn main() -> Result<(), Exception> {
                     dist.world(),
                 )?;
 
+                let yield_cfg = if yield_on_llm {
+                    let addr = yield_state_addr.clone().unwrap_or_default();
+                    Some(StepYieldConfig::new(addr, yield_max_s.saturating_mul(1000)))
+                } else {
+                    None
+                };
+
                 let t_dit = Instant::now();
-                let (video, audio, skipped_steps) = run_denoise_loop(
+                let (video, audio, skipped_steps, yield_ms) = run_denoise_loop_with_yield(
                     &model,
                     &cfg,
                     &dist,
@@ -629,8 +665,10 @@ fn main() -> Result<(), Exception> {
                     first_frame.as_ref(),
                     steps,
                     teacache,
+                    yield_cfg.as_ref(),
                 )?;
-                let dit_s = t_dit.elapsed().as_secs_f64();
+                let yield_s = (yield_ms as f64) / 1000.0;
+                let dit_s = (t_dit.elapsed().as_secs_f64() - yield_s).max(0.0);
                 dist.barrier()?;
 
                 // Phase 3: Rank 0 decodes & muxes via resident VAEs and sends HTTP response
@@ -666,7 +704,7 @@ fn main() -> Result<(), Exception> {
                         Ok(dm) => {
                             let total_s = t_req_start.elapsed().as_secs_f64();
                             eprintln!(
-                                "[magi2-daemon] req#{req_counter} DONE -> {} ({}x{} {}f {:.2}s clip) | te={te_s:.2}s ref={ref_enc_s:.2}s dit={dit_s:.2}s (skip={skipped_steps}/{steps}) vdec={:.2}s avae={:.2}s mux={:.2}s total={total_s:.2}s",
+                                "[magi2-daemon] req#{req_counter} DONE -> {} ({}x{} {}f {:.2}s clip) | te={te_s:.2}s ref={ref_enc_s:.2}s dit={dit_s:.2}s (skip={skipped_steps}/{steps}, yield={yield_s:.1}s) vdec={:.2}s avae={:.2}s mux={:.2}s total={total_s:.2}s",
                                 req.out_mp4, dm.width, dm.height, dm.frames, dm.clip_s,
                                 dm.vdec_s, dm.avae_s, dm.mux_s
                             );
@@ -684,6 +722,7 @@ fn main() -> Result<(), Exception> {
                                 te_s,
                                 ref_enc_s,
                                 dit_s,
+                                yield_s,
                                 vdec_s: dm.vdec_s,
                                 avae_s: dm.avae_s,
                                 mux_s: dm.mux_s,

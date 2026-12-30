@@ -5,7 +5,7 @@
 #   3. Pure Rust MLX TurboVAED + EAR_VAE 44.1 kHz decoding           -> output.mp4 (+ .wav)
 #
 # Usage:
-#   ./run_magi2_e2e.sh --prompt "..." --out /tmp/magi2.mp4 [--seconds 5] [--resolution 540p] [--fps 12.5] [--steps 16] [--dense-bits 16|8] [--sync]
+#   ./run_magi2_e2e.sh --prompt "..." --out /tmp/magi2.mp4 [--seconds 5] [--resolution 540p] [--fps 25] [--steps 16] [--dense-bits 16|8] [--sync]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -19,7 +19,7 @@ OUT_MP4="/Users/Shared/models/MAGI-2-NVFP4/out_magi2.mp4"
 SECONDS_DUR="5.0"
 RESOLUTION="540p"
 ASPECT="16:9"
-FPS="12.5"
+FPS="25"
 STEPS="16"
 SEED="42"
 DENSE_BITS="${MAGI2_DENSE_BITS:-16}"
