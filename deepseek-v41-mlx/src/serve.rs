@@ -476,6 +476,9 @@ pub fn set_switch(name: &str, value: i64) -> bool {
         "hc_stage_v2" => crate::hc::HC_STAGE_V2.store((value != 0) as u8, Relaxed),
         "head_sk" => crate::ends::HEAD_SK.store((value != 0) as u8, Relaxed),
         "draft_head_fp8" => crate::ends::DRAFT_HEAD_FP8.store((value != 0) as u8, Relaxed),
+        "mcf_indexer" => crate::dec_topk::MCF_INDEXER.store((value != 0) as u8, Relaxed),
+        "mcf_min_rows" => crate::dec_topk::MCF_MIN_ROWS.store(value.clamp(4096, 524_288) as i32, Relaxed),
+        "dspark_copy_extend" => crate::model::DSPARK_COPY_EXTEND.store((value != 0) as u8, Relaxed),
         _ => return false,
     }
     true
@@ -734,6 +737,16 @@ impl<'m> Engine<'m> {
 
     /// Applies `op`; returns the tokens it committed, by slot.
     pub fn apply(&mut self, op: &Op, group: Option<&Group>) -> Result<Vec<(i32, Vec<i32>)>, Exception> {
+        self.apply_with_extender(op, group, None)
+    }
+
+    /// Like `apply`, with an optional Rank-0 hybrid DSpark -> Copy suffix extender for lone `Op::Step` rounds.
+    pub fn apply_with_extender(
+        &mut self,
+        op: &Op,
+        group: Option<&Group>,
+        copy_extender: Option<crate::model::CopyExtendFn<'_>>,
+    ) -> Result<Vec<(i32, Vec<i32>)>, Exception> {
         match op {
             Op::ReadPart { slot, from, slice, tokens, widths, last_defers, next, vision } => {
                 let k = *slot as usize;
@@ -886,9 +899,9 @@ impl<'m> Engine<'m> {
                 self.live[k] = Some(Live { last: t0, sampling: *sampling, pol, rounds: 0, since: std::time::Instant::now(), committed: 0, drafted0 });
                 Ok(vec![(*slot, vec![t0])])
             }
-            Op::Step { slots } => self.step(slots, group, None, None, None),
-            Op::CopyStep { slot, drafts } => self.step(&[*slot], group, Some(drafts), None, None),
-            Op::GroupCopyStep { slots, copies, probs } => self.step(slots, group, None, Some(copies), (!probs.is_empty()).then_some(probs.as_slice())),
+            Op::Step { slots } => self.step(slots, group, None, None, None, copy_extender),
+            Op::CopyStep { slot, drafts } => self.step(&[*slot], group, Some(drafts), None, None, None),
+            Op::GroupCopyStep { slots, copies, probs } => self.step(slots, group, None, Some(copies), (!probs.is_empty()).then_some(probs.as_slice()), None),
             Op::Free { slot } => {
                 let k = *slot as usize;
                 self.reading.remove(slot);
@@ -904,7 +917,12 @@ impl<'m> Engine<'m> {
                         } else {
                             String::new()
                         };
-                        eprintln!("[serve-time] slot {slot} done: {} drafter rounds committed {} tokens in {:.2} s ({:.1} tok/s alone); {} rounds drafted ({} skipped by the policy), {} drafts verified, {} accepted ({:.1} predicted){tree_note}; a draft {:.1} ms; a verify of 1 / 2 / 4 / 6 rows {:.1} / {:.1} / {:.1} / {:.1} ms",
+                        let ext_note = if p.copy_ext_rounds > 0 {
+                            format!("; copy-ext {} rounds (+{}/{} tok)", p.copy_ext_rounds, p.copy_ext_accepted, p.copy_ext_proposed)
+                        } else {
+                            String::new()
+                        };
+                        eprintln!("[serve-time] slot {slot} done: {} drafter rounds committed {} tokens in {:.2} s ({:.1} tok/s alone); {} rounds drafted ({} skipped by the policy), {} drafts verified, {} accepted ({:.1} predicted){tree_note}{ext_note}; a draft {:.1} ms; a verify of 1 / 2 / 4 / 6 rows {:.1} / {:.1} / {:.1} / {:.1} ms",
                             l.rounds, l.committed, l.since.elapsed().as_secs_f64(), l.committed as f64 / l.since.elapsed().as_secs_f64().max(1e-9),
                             p.drafted - l.drafted0, p.drafting.skipped, p.verified, p.accepted, p.predicted, p.draft_ms, p.cost.ms(1, 1), p.cost.ms(1, 2), p.cost.ms(1, 4), p.cost.ms(1, 6));
                     }
@@ -1390,7 +1408,7 @@ impl<'m> Engine<'m> {
         }
     }
 
-    fn step(&mut self, slots: &[i32], group: Option<&Group>, copy: Option<&[i32]>, group_copies: Option<&[Vec<i32>]>, copy_probs: Option<&[f32]>) -> Result<Vec<(i32, Vec<i32>)>, Exception> {
+    fn step(&mut self, slots: &[i32], group: Option<&Group>, copy: Option<&[i32]>, group_copies: Option<&[Vec<i32>]>, copy_probs: Option<&[f32]>, copy_extender: Option<crate::model::CopyExtendFn<'_>>) -> Result<Vec<(i32, Vec<i32>)>, Exception> {
         if slots.is_empty() {
             return Ok(Vec::new());
         }
@@ -1407,7 +1425,7 @@ impl<'m> Engine<'m> {
             let before = if l.rounds == 0 { Some(l.pol.clone()) } else { None };
             let (toks, _) = match copy {
                 Some(drafts) => self.model.copy_round_with(&mut self.batch, k, s, l.last, &mut l.pol, &l.sampling, group, drafts)?,
-                None => self.model.dspark_round_with_scratch(&mut self.batch, k, scratch, s, l.last, &mut l.pol, &l.sampling, group)?,
+                None => self.model.dspark_round_with_extend(&mut self.batch, k, scratch, s, l.last, &mut l.pol, &l.sampling, group, copy_extender)?,
             };
             if let Some(b) = before {
                 l.pol.cost = b.cost;
@@ -1533,13 +1551,13 @@ impl<'m> Engine<'m> {
             let last = self.live[0].as_ref().map(|l| l.last).unwrap_or(0);
             self.model.warm_rounds(&mut self.batch, 0, s, last, group)?;
             for _ in 0..3 {
-                self.step(&[0], group, None, None, None)?;
+                self.step(&[0], group, None, None, None, None)?;
             }
         }
         eprintln!("[serve] warm: drafter rounds done ({:.1} s)", t.elapsed().as_secs_f64());
         for n in 2..=slots {
             let all: Vec<i32> = (0..n).collect();
-            self.step(&all, group, None, None, None)?;
+            self.step(&all, group, None, None, None, None)?;
         }
         eprintln!("[serve] warm: batched steps of 2 to {slots} sessions done ({:.1} s)", t.elapsed().as_secs_f64());
         if group_rounds() && self.model.dspark.is_some() {
@@ -1549,7 +1567,7 @@ impl<'m> Engine<'m> {
             for n in 2..=slots.min(group_max() as i32) {
                 let all: Vec<i32> = (0..n).collect();
                 for _ in 0..2 {
-                    self.step(&all, group, None, None, None)?;
+                    self.step(&all, group, None, None, None, None)?;
                 }
             }
             self.gpol.fixed = false;
