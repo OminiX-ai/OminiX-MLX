@@ -48,6 +48,15 @@ fn main() -> Result<(), Exception> {
         i += 1;
     }
 
+    let cache_limit_gb: usize = std::env::var("MAGI2_MLX_CACHE_LIMIT_GB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    unsafe {
+        let mut prev = 0usize;
+        mlx_sys::mlx_set_cache_limit(&mut prev, cache_limit_gb << 30);
+    }
+
     let latents = Array::load_safetensors(&latents_path)
         .map_err(|e| Exception::custom(format!("load {latents_path}: {e:?}")))?;
     let video_latent = latents

@@ -604,15 +604,81 @@ pub fn decode_and_mux_with_opts(
     fps: f64,
     opts: &MuxPostOptions,
 ) -> Result<DecodeMetrics, Exception> {
+    let t0 = Instant::now();
+    let tail = tail_frames(fps);
+    let (rgb_bytes, dims) = turbo.decode_rgb_u8(video_latent, tail)?;
+    let vdec_s = t0.elapsed().as_secs_f64();
+    mux_rgb_and_audio_with_opts(
+        &rgb_bytes,
+        dims,
+        vdec_s,
+        ear_dec,
+        model_dir,
+        audio_latent,
+        out_mp4,
+        out_wav,
+        fps,
+        opts,
+    )
+}
+
+/// 4-Mac distributed video decode (`TurboVAED::decode_rgb_u8_dist`) + Rank-0 audio decode & mux.
+/// All ranks call this collectively; Rank 0 returns `Some(DecodeMetrics)` and workers return `None`.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_and_mux_dist_with_opts(
+    turbo: &TurboVAED,
+    ear_dec: Option<&EarVaeDecoder>,
+    dist: &Dist,
+    model_dir: &Path,
+    video_latent: &Array,
+    audio_latent: &Array,
+    out_mp4: Option<&str>,
+    out_wav: Option<&str>,
+    fps: f64,
+    opts: &MuxPostOptions,
+) -> Result<Option<DecodeMetrics>, Exception> {
+    let t0 = Instant::now();
+    let tail = tail_frames(fps);
+    let res = turbo.decode_rgb_u8_dist(video_latent, tail, dist)?;
+    let vdec_s = t0.elapsed().as_secs_f64();
+    if let Some((rgb_bytes, dims)) = res {
+        let dm = mux_rgb_and_audio_with_opts(
+            &rgb_bytes,
+            dims,
+            vdec_s,
+            ear_dec.expect("rank 0 EarVaeDecoder required"),
+            model_dir,
+            audio_latent,
+            out_mp4.expect("rank 0 out_mp4 required"),
+            out_wav,
+            fps,
+            opts,
+        )?;
+        Ok(Some(dm))
+    } else {
+        Ok(None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mux_rgb_and_audio_with_opts(
+    rgb_bytes: &[u8],
+    dims: [usize; 3],
+    vdec_s: f64,
+    ear_dec: &EarVaeDecoder,
+    model_dir: &Path,
+    audio_latent: &Array,
+    out_mp4: &str,
+    out_wav: Option<&str>,
+    fps: f64,
+    opts: &MuxPostOptions,
+) -> Result<DecodeMetrics, Exception> {
+    let [n_frames, height, width] = dims;
     if let Some(parent) = Path::new(out_mp4).parent() {
         if !parent.as_os_str().is_empty() {
             let _ = std::fs::create_dir_all(parent);
         }
     }
-    let t0 = Instant::now();
-    let tail = tail_frames(fps);
-    let (rgb_bytes, [n_frames, height, width]) = turbo.decode_rgb_u8(video_latent, tail)?;
-    let vdec_s = t0.elapsed().as_secs_f64();
 
     let t1 = Instant::now();
     let wav = ear_dec.decode(audio_latent)?;
@@ -654,7 +720,7 @@ pub fn decode_and_mux_with_opts(
 
     if use_ane_bin && ane_mux_bin.exists() {
         let rgb_path = format!("{out_mp4}.tmp.rgb");
-        std::fs::write(&rgb_path, &rgb_bytes)
+        std::fs::write(&rgb_path, rgb_bytes)
             .map_err(|e| Exception::custom(format!("write {rgb_path}: {e}")))?;
         let mut cmd = Command::new(&ane_mux_bin);
         cmd.args([
@@ -691,7 +757,7 @@ pub fn decode_and_mux_with_opts(
         }
     } else if mux_bin.exists() {
         let rgb_path = format!("{out_mp4}.tmp.rgb");
-        std::fs::write(&rgb_path, &rgb_bytes)
+        std::fs::write(&rgb_path, rgb_bytes)
             .map_err(|e| Exception::custom(format!("write {rgb_path}: {e}")))?;
         let status = Command::new(&mux_bin)
             .args([
@@ -739,7 +805,7 @@ pub fn decode_and_mux_with_opts(
             .stdin
             .as_mut()
             .unwrap()
-            .write_all(&rgb_bytes)
+            .write_all(rgb_bytes)
             .map_err(|e| Exception::custom(format!("write ffmpeg stdin: {e}")))?;
         let status = child
             .wait()
