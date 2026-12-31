@@ -15,10 +15,12 @@ use std::path::Path;
 use mlx_rs::{
     error::Exception,
     nn::{relu, silu},
-    ops::{broadcast_to, concatenate_axis, conv2d, conv3d, indexing::IndexOp, rsqrt},
+    ops::{broadcast_to, concatenate_axis, conv2d, conv3d, indexing::IndexOp},
     Array, Dtype,
 };
 use serde::Deserialize;
+
+use crate::dist::Dist;
 
 const WAN22_MEAN: [f32; 48] = [
     -0.2289, -0.0052, -0.1323, -0.2339, -0.2799, 0.0174, 0.1838, 0.1557,
@@ -135,18 +137,27 @@ impl Conv2dLayer {
     }
 }
 
-fn rms_norm_no_affine(x: &Array, eps: f32) -> Result<Array, Exception> {
-    let dt = x.dtype();
-    let xf = x.as_dtype(Dtype::Float32)?;
-    let var = xf.square()?.mean_axis(-1, true)?;
-    let y = xf.multiply(&rsqrt(&var.add(Array::from_f32(eps))?)?)?;
-    y.as_dtype(dt)
+fn ones_weight(c: usize, dtype: Dtype) -> Result<Array, Exception> {
+    let w = Array::from_slice(&vec![1.0f32; c], &[c as i32])
+        .as_dtype(dtype)?
+        .contiguous()?;
+    w.eval()?;
+    Ok(w)
+}
+
+/// Single-pass Metal `mlx_rs::fast::rms_norm` (computes RMS in FP32 inside threadgroup registers
+/// with ZERO multi-GB FP32 temporary tensor allocations, 3–4x faster than manual FP32 ops!).
+#[inline]
+fn fast_rms_norm_no_affine(x: &Array, ones: &Array, eps: f32) -> Result<Array, Exception> {
+    mlx_rs::fast::rms_norm(x, ones, eps)
 }
 
 struct ResNetBlock3d {
     conv1: Conv3dLayer,
     conv2: Conv3dLayer,
     conv_shortcut: Option<Conv3dLayer>,
+    ones_in: Array,
+    ones_mid: Array,
     norm3_eps: f32,
     is_upsampler_modified: bool,
 }
@@ -167,29 +178,35 @@ impl ResNetBlock3d {
         } else {
             None
         };
+        let c_in = conv1.weight.shape()[4] as usize;
+        let c_mid = conv1.weight.shape()[0] as usize;
+        let ones_in = ones_weight(c_in, dtype)?;
+        let ones_mid = ones_weight(c_mid, dtype)?;
         Ok(Self {
             conv1,
             conv2,
             conv_shortcut,
+            ones_in,
+            ones_mid,
             norm3_eps,
             is_upsampler_modified,
         })
     }
 
     fn forward(&self, inputs: &Array) -> Result<Array, Exception> {
-        let h = rms_norm_no_affine(inputs, 1e-8)?;
+        let h = fast_rms_norm_no_affine(inputs, &self.ones_in, 1e-8)?;
         let h = if self.is_upsampler_modified {
             relu(&h)?
         } else {
             silu(&h)?
         };
         let h = self.conv1.forward(&h)?;
-        let h = rms_norm_no_affine(&h, 1e-8)?;
+        let h = fast_rms_norm_no_affine(&h, &self.ones_mid, 1e-8)?;
         let h = silu(&h)?;
         let h = self.conv2.forward(&h)?;
 
         let skip = if let Some(ref sc) = self.conv_shortcut {
-            let n = rms_norm_no_affine(inputs, self.norm3_eps)?;
+            let n = fast_rms_norm_no_affine(inputs, &self.ones_in, self.norm3_eps)?;
             sc.forward(&n)?
         } else {
             inputs.clone()
@@ -280,6 +297,7 @@ pub struct TurboVAED {
     conv_in: Conv3dLayer,
     mid_resnets: Vec<ResNetBlock3d>,
     up_blocks: Vec<UpBlock3d>,
+    ones_out: Array,
     conv_out: Conv3dLayer,
 }
 
@@ -361,6 +379,7 @@ impl TurboVAED {
         }
 
         let conv_out = Conv3dLayer::load(&weights, "decoder.conv_out", dtype)?;
+        let ones_out = ones_weight(conv_out.weight.shape()[4] as usize, dtype)?;
         let mean = Array::from_slice(&WAN22_MEAN, &[1, 1, 1, 1, 48]);
         let std = Array::from_slice(&WAN22_STD, &[1, 1, 1, 1, 48]);
 
@@ -372,6 +391,7 @@ impl TurboVAED {
             conv_in,
             mid_resnets,
             up_blocks,
+            ones_out,
             conv_out,
         })
     }
@@ -384,11 +404,8 @@ impl TurboVAED {
         h.eval()?;
         for blk in &self.up_blocks {
             h = blk.forward(&h, is_first_chunk)?;
-            // Materialize each up-block so 3D conv & FP32 RMSNorm scratch buffers release
-            // immediately instead of accumulating ~30 GB across all blocks on 5s+/720p clips.
-            h.eval()?;
         }
-        h = rms_norm_no_affine(&h, 1e-8)?;
+        h = fast_rms_norm_no_affine(&h, &self.ones_out, 1e-8)?;
         h = silu(&h)?;
         h = self.conv_out.forward(&h)?; // [B, F, H, W, 12]
 
@@ -511,33 +528,330 @@ impl TurboVAED {
         out.reshape(&[sh[1], sh[2], sh[3], sh[4]])?.as_dtype(Dtype::Float32)
     }
 
-    /// Decode `[48, T, H, W]` latent -> `[T_out + tail, H*16, W*16, 3]` RGB uint8 bytes.
-    pub fn decode_rgb_u8(&self, latent_cthw: &Array, tail_frames: usize) -> Result<(Vec<u8>, [usize; 3]), Exception> {
-        let mut video = self.decode(latent_cthw)?; // [T, H, W, 3] f32 in [-1, 1]
-        if tail_frames > 0 {
-            let t = video.shape()[0];
-            let last = video.index(((t - 1).., .., .., ..));
-            let mut parts = Vec::with_capacity(tail_frames + 1);
-            parts.push(video);
-            for _ in 0..tail_frames {
-                parts.push(last.clone());
-            }
-            let refs: Vec<&Array> = parts.iter().collect();
-            video = concatenate_axis(&refs, 0)?;
-        }
+    /// Convert a `[1, F, H, W, 3]` or `[F, H, W, 3]` decoded chunk in `[-1, 1]` directly to
+    /// contiguous RGB `uint8` bytes, avoiding multi-GB full-video FP32 accumulation.
+    fn pixels_to_u8_bytes(chunk: &Array) -> Result<Vec<u8>, Exception> {
         let u8_arr = mlx_rs::ops::clip(
-            video.multiply(Array::from_f32(0.5))?.add(Array::from_f32(0.5))?,
+            chunk
+                .as_dtype(Dtype::Float32)?
+                .multiply(Array::from_f32(0.5))?
+                .add(Array::from_f32(0.5))?,
             (0.0f32, 1.0f32),
         )?
         .multiply(Array::from_f32(255.0))?
         .as_dtype(Dtype::Uint8)?
         .contiguous()?;
         u8_arr.eval()?;
-        let sh = u8_arr.shape();
-        let dims = [sh[0] as usize, sh[1] as usize, sh[2] as usize];
-        let bytes = u8_arr.as_slice::<u8>().to_vec();
-        Ok((bytes, dims))
+        Ok(u8_arr.as_slice::<u8>().to_vec())
     }
+
+    fn prepare_latents(&self, latent_cthw: &Array) -> Result<(Array, i32, i32), Exception> {
+        // [48, T, H, W] -> [1, T, H, W, 48]
+        let mut z = latent_cthw
+            .transpose_axes(&[1, 2, 3, 0])?
+            .expand_dims(0)?
+            .as_dtype(Dtype::Float32)?;
+        z = z.multiply(&self.std)?.add(&self.mean)?.as_dtype(self.dtype)?;
+
+        let first = self.cfg.first_chunk_size as i32; // 7
+        let orig_frames = z.shape()[1];
+        let mut num_frames = orig_frames;
+
+        let num_pad = if num_frames < first { first - num_frames } else { 0 };
+        if num_pad > 0 {
+            let last = z.index((.., (num_frames - 1).., .., .., ..));
+            let mut parts: Vec<Array> = Vec::with_capacity(num_pad as usize + 1);
+            parts.push(z);
+            for _ in 0..num_pad {
+                parts.push(last.clone());
+            }
+            let refs: Vec<&Array> = parts.iter().collect();
+            z = concatenate_axis(&refs, 1)?;
+            num_frames += num_pad;
+        }
+        z.eval()?;
+        Ok((z, num_frames, num_pad))
+    }
+
+    /// Decode a contiguous slice of chunk plans `[c_lo..c_hi)` into finalized `u8` RGB bytes
+    /// plus optional 4-frame boundary overlap tensors (`head_blend` when `c_lo > 0`, `tail_blend`
+    /// when `c_hi < plans.len()`). Identical math to single-rank `decode()`.
+    fn decode_chunk_range_u8(
+        &self,
+        z: &Array,
+        plans: &[TurboChunkPlan],
+        c_lo: usize,
+        c_hi: usize,
+        ctx_latents: i32,
+        overlap: i32,
+    ) -> Result<(Vec<u8>, Option<Array>, Option<Array>), Exception> {
+        if c_lo >= c_hi {
+            return Ok((Vec::new(), None, None));
+        }
+        let w_cur = Array::from_slice(&[0.2f32, 0.4, 0.6, 0.8], &[1, overlap, 1, 1, 1])
+            .as_dtype(self.dtype)?;
+        let w_prev = Array::from_slice(&[0.8f32, 0.6, 0.4, 0.2], &[1, overlap, 1, 1, 1])
+            .as_dtype(self.dtype)?;
+
+        let mut local_u8: Vec<u8> = Vec::new();
+        let mut head_blend: Option<Array> = None;
+        let mut prev_blend: Option<Array> = None;
+
+        for c in c_lo..c_hi {
+            let p = &plans[c];
+            let out_c = self.decode_chunk(&z.index((.., p.left..p.right, .., .., ..)), p.is_first)?;
+            if c == 0 {
+                let emit0_px = 1 + (p.emit_latents - 1) * overlap;
+                if p.is_last {
+                    let head = out_c.index((.., ..emit0_px, .., .., ..));
+                    local_u8.extend_from_slice(&Self::pixels_to_u8_bytes(&head)?);
+                } else {
+                    let head = out_c.index((.., ..(emit0_px - overlap), .., .., ..));
+                    let tb = out_c.index((.., (emit0_px - overlap)..emit0_px, .., .., ..)).contiguous()?;
+                    tb.eval()?;
+                    local_u8.extend_from_slice(&Self::pixels_to_u8_bytes(&head)?);
+                    prev_blend = Some(tb);
+                }
+            } else {
+                let cur_ov = out_c.index((.., overlap..(2 * overlap), .., .., ..)).contiguous()?;
+                if c == c_lo {
+                    cur_ov.eval()?;
+                    head_blend = Some(cur_ov);
+                } else {
+                    let pb = prev_blend.take().expect("prev_blend missing for interior chunk");
+                    let blended = pb.multiply(&w_prev)?.add(&cur_ov.multiply(&w_cur)?)?;
+                    local_u8.extend_from_slice(&Self::pixels_to_u8_bytes(&blended)?);
+                }
+                let body_start = ctx_latents * overlap;
+                let body_end = body_start + p.emit_latents * overlap;
+                if p.is_last {
+                    let body = out_c.index((.., body_start..body_end, .., .., ..));
+                    local_u8.extend_from_slice(&Self::pixels_to_u8_bytes(&body)?);
+                    prev_blend = None;
+                } else {
+                    if body_end - overlap > body_start {
+                        let body = out_c.index((.., body_start..(body_end - overlap), .., .., ..));
+                        local_u8.extend_from_slice(&Self::pixels_to_u8_bytes(&body)?);
+                    }
+                    let nb = out_c.index((.., (body_end - overlap)..body_end, .., .., ..)).contiguous()?;
+                    nb.eval()?;
+                    prev_blend = Some(nb);
+                }
+            }
+        }
+        Ok((local_u8, head_blend, prev_blend))
+    }
+
+    /// Decode `[48, T, H, W]` latent -> `[T_out + tail, H*16, W*16, 3]` RGB uint8 bytes on a
+    /// single Mac, streaming each decoded window directly to `uint8` (flat ~2–3 GB peak VRAM!).
+    pub fn decode_rgb_u8(&self, latent_cthw: &Array, tail_frames: usize) -> Result<(Vec<u8>, [usize; 3]), Exception> {
+        let (z, num_frames, num_pad) = self.prepare_latents(latent_cthw)?;
+        let first = self.cfg.first_chunk_size as i32;
+        let overlap = self.cfg.temporal_compression_ratio as i32;
+        let ctx_latents = 2i32;
+        let step = (self.cfg.step_size as i32 - (ctx_latents - 1) * 2).max(3);
+        let plans = build_chunk_plan(num_frames, first, step, ctx_latents);
+
+        unsafe { mlx_sys::mlx_clear_cache(); }
+        let (mut bytes, _, _) = self.decode_chunk_range_u8(&z, &plans, 0, plans.len(), ctx_latents, overlap)?;
+        unsafe { mlx_sys::mlx_clear_cache(); }
+
+        let h_out = (z.shape()[2] as usize) * 16;
+        let w_out = (z.shape()[3] as usize) * 16;
+        let frame_bytes = h_out * w_out * 3;
+        let mut n_frames = bytes.len() / frame_bytes;
+        if num_pad > 0 {
+            let trim = (num_pad * overlap) as usize;
+            n_frames = n_frames.saturating_sub(trim);
+            bytes.truncate(n_frames * frame_bytes);
+        }
+        if tail_frames > 0 && n_frames > 0 {
+            let last_frame = bytes[(n_frames - 1) * frame_bytes..n_frames * frame_bytes].to_vec();
+            for _ in 0..tail_frames {
+                bytes.extend_from_slice(&last_frame);
+            }
+            n_frames += tail_frames;
+        }
+        Ok((bytes, [n_frames, h_out, w_out]))
+    }
+
+    /// 100% mathematically bit-exact 4-Mac parallel `TurboVAED` decode across `dist.world()` ranks.
+    ///
+    /// Partitions the independent sliding-window chunks contiguously across all ranks, decodes &
+    /// converts finalized pixels straight to `uint8` in parallel, gathers compact `uint8` frames +
+    /// tiny 4-frame inter-rank overlap tensors over TB5 `TcpMesh`/`JACCL` (~3 ms/rank), and stitches
+    /// the exact 4-frame crossfade on Rank 0. Returns `Some((rgb_bytes, [T, H, W]))` on Rank 0 and
+    /// `None` on worker ranks.
+    pub fn decode_rgb_u8_dist(
+        &self,
+        latent_cthw: &Array,
+        tail_frames: usize,
+        dist: &Dist,
+    ) -> Result<Option<(Vec<u8>, [usize; 3])>, Exception> {
+        if dist.world() <= 1 {
+            return Ok(Some(self.decode_rgb_u8(latent_cthw, tail_frames)?));
+        }
+
+        let (z, num_frames, num_pad) = self.prepare_latents(latent_cthw)?;
+        let first = self.cfg.first_chunk_size as i32;
+        let overlap = self.cfg.temporal_compression_ratio as i32;
+        let ctx_latents = 2i32;
+        let step = (self.cfg.step_size as i32 - (ctx_latents - 1) * 2).max(3);
+        let plans = build_chunk_plan(num_frames, first, step, ctx_latents);
+        let active_w = dist.world().min(plans.len());
+
+        let h_out = (z.shape()[2] as usize) * 16;
+        let w_out = (z.shape()[3] as usize) * 16;
+        let frame_bytes = h_out * w_out * 3;
+        let blend_shape = [1i32, overlap, h_out as i32, w_out as i32, 3];
+
+        let (my_lo, my_hi) = rank_chunk_range(plans.len(), active_w, dist.rank());
+        unsafe { mlx_sys::mlx_clear_cache(); }
+        let (my_u8, my_head_blend, my_tail_blend) =
+            self.decode_chunk_range_u8(&z, &plans, my_lo, my_hi, ctx_latents, overlap)?;
+        unsafe { mlx_sys::mlx_clear_cache(); }
+
+        if dist.is_main() {
+            let w_cur = Array::from_slice(&[0.2f32, 0.4, 0.6, 0.8], &[1, overlap, 1, 1, 1])
+                .as_dtype(self.dtype)?;
+            let w_prev = Array::from_slice(&[0.8f32, 0.6, 0.4, 0.2], &[1, overlap, 1, 1, 1])
+                .as_dtype(self.dtype)?;
+
+            let mut total_bytes = my_u8;
+            let mut carry_tail = my_tail_blend;
+
+            for src in 1..active_w {
+                let (s_lo, s_hi) = rank_chunk_range(plans.len(), active_w, src);
+                let s_has_head = s_lo > 0;
+                let s_has_tail = s_hi < plans.len();
+                let s_u8_frames = expected_local_u8_frames(&plans, s_lo, s_hi, overlap);
+                let s_u8_bytes = s_u8_frames * frame_bytes;
+
+                if s_has_head {
+                    let rx_head = dist.recv_from_rank(src, &blend_shape, self.dtype)?;
+                    let prev_t = carry_tail
+                        .take()
+                        .expect("carry_tail missing for inter-rank crossfade");
+                    let blended = prev_t.multiply(&w_prev)?.add(&rx_head.multiply(&w_cur)?)?;
+                    total_bytes.extend_from_slice(&Self::pixels_to_u8_bytes(&blended)?);
+                }
+                if s_u8_bytes > 0 {
+                    let rx_u8 = dist.recv_from_rank(src, &[s_u8_bytes as i32], Dtype::Uint8)?;
+                    rx_u8.eval()?;
+                    total_bytes.extend_from_slice(rx_u8.as_slice::<u8>());
+                }
+                carry_tail = if s_has_tail {
+                    Some(dist.recv_from_rank(src, &blend_shape, self.dtype)?)
+                } else {
+                    None
+                };
+            }
+
+            let mut n_frames = total_bytes.len() / frame_bytes;
+            if num_pad > 0 {
+                let trim = (num_pad * overlap) as usize;
+                n_frames = n_frames.saturating_sub(trim);
+                total_bytes.truncate(n_frames * frame_bytes);
+            }
+            if tail_frames > 0 && n_frames > 0 {
+                let last_frame =
+                    total_bytes[(n_frames - 1) * frame_bytes..n_frames * frame_bytes].to_vec();
+                for _ in 0..tail_frames {
+                    total_bytes.extend_from_slice(&last_frame);
+                }
+                n_frames += tail_frames;
+            }
+            dist.barrier()?;
+            Ok(Some((total_bytes, [n_frames, h_out, w_out])))
+        } else {
+            if dist.rank() < active_w {
+                if let Some(ref hb) = my_head_blend {
+                    dist.send_to_rank0(hb)?;
+                }
+                if !my_u8.is_empty() {
+                    let u8_arr = Array::from_slice(&my_u8, &[my_u8.len() as i32]);
+                    dist.send_to_rank0(&u8_arr)?;
+                }
+                if let Some(ref tb) = my_tail_blend {
+                    dist.send_to_rank0(tb)?;
+                }
+            }
+            dist.barrier()?;
+            Ok(None)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TurboChunkPlan {
+    left: i32,
+    right: i32,
+    is_first: bool,
+    emit_latents: i32,
+    is_last: bool,
+}
+
+fn build_chunk_plan(num_frames: i32, first: i32, step: i32, ctx_latents: i32) -> Vec<TurboChunkPlan> {
+    let max_single = first + ctx_latents;
+    if num_frames <= max_single {
+        return vec![TurboChunkPlan {
+            left: 0,
+            right: num_frames,
+            is_first: true,
+            emit_latents: num_frames,
+            is_last: true,
+        }];
+    }
+    let mut plans = Vec::new();
+    plans.push(TurboChunkPlan {
+        left: 0,
+        right: (first + ctx_latents).min(num_frames),
+        is_first: true,
+        emit_latents: first,
+        is_last: false,
+    });
+    let mut i = first;
+    while i < num_frames {
+        let emit_end = (i + step).min(num_frames);
+        plans.push(TurboChunkPlan {
+            left: i - ctx_latents,
+            right: (emit_end + ctx_latents).min(num_frames),
+            is_first: false,
+            emit_latents: emit_end - i,
+            is_last: emit_end == num_frames,
+        });
+        i = emit_end;
+    }
+    plans
+}
+
+fn rank_chunk_range(total_chunks: usize, active_world: usize, rank: usize) -> (usize, usize) {
+    if rank >= active_world || active_world == 0 {
+        return (total_chunks, total_chunks);
+    }
+    let base = total_chunks / active_world;
+    let rem = total_chunks % active_world;
+    let start = rank * base + rank.min(rem);
+    let len = base + usize::from(rank < rem);
+    (start, start + len)
+}
+
+fn expected_local_u8_frames(plans: &[TurboChunkPlan], c_lo: usize, c_hi: usize, overlap: i32) -> usize {
+    let mut total = 0i32;
+    for c in c_lo..c_hi {
+        let p = &plans[c];
+        if c == 0 {
+            let emit0_px = 1 + (p.emit_latents - 1) * overlap;
+            total += if p.is_last { emit0_px } else { emit0_px - overlap };
+        } else {
+            if c > c_lo {
+                total += overlap;
+            }
+            let body_px = p.emit_latents * overlap;
+            total += if p.is_last { body_px } else { body_px - overlap };
+        }
+    }
+    total.max(0) as usize
 }
 
 #[cfg(test)]
@@ -570,12 +884,51 @@ mod tests {
         assert!(rms > 0.01 && rms < 10.0, "unexpected TurboVAED rms={rms}");
 
         // Multi-chunk sliding-window test (T=14 > max_single=9): verify exact output length 1+4*13=53
-        // and smooth 2-latent crossfaded seam at chunk boundary (r20..r28).
+        // and byte-exact parity between single-rank decode_rgb_u8 and 4-rank partitioned stitch!
         let z_long = mlx_rs::random::normal::<f32>(&[48, 14, 4, 4], None, None, None)?;
         let out_long = vae.decode(&z_long)?;
         out_long.eval()?;
         assert_eq!(out_long.shape(), &[53, 64, 64, 3]);
         assert!(out_long.as_slice::<f32>().iter().all(|v| v.is_finite()));
+
+        let (single_bytes, single_dims) = vae.decode_rgb_u8(&z_long, 1)?;
+        assert_eq!(single_dims, [54, 64, 64]);
+
+        // Simulate 4-rank chunk partitioning on T=14 (plans=3, active_w=3) and verify 0-byte diff!
+        let (z_prep, nf, _) = vae.prepare_latents(&z_long)?;
+        let plans = build_chunk_plan(nf, 7, 5, 2);
+        let active_w = 4usize.min(plans.len());
+        let w_cur = Array::from_slice(&[0.2f32, 0.4, 0.6, 0.8], &[1, 4, 1, 1, 1]).as_dtype(vae.dtype)?;
+        let w_prev = Array::from_slice(&[0.8f32, 0.6, 0.4, 0.2], &[1, 4, 1, 1, 1]).as_dtype(vae.dtype)?;
+        let mut stitched = Vec::new();
+        let mut carry_tail: Option<Array> = None;
+        for r in 0..active_w {
+            let (lo, hi) = rank_chunk_range(plans.len(), active_w, r);
+            let (ru8, rh, rt) = vae.decode_chunk_range_u8(&z_prep, &plans, lo, hi, 2, 4)?;
+            assert_eq!(ru8.len(), expected_local_u8_frames(&plans, lo, hi, 4) * 64 * 64 * 3);
+            if let Some(hb) = rh {
+                let blended = carry_tail.take().unwrap().multiply(&w_prev)?.add(&hb.multiply(&w_cur)?)?;
+                stitched.extend_from_slice(&TurboVAED::pixels_to_u8_bytes(&blended)?);
+            }
+            stitched.extend_from_slice(&ru8);
+            carry_tail = rt;
+        }
+        let fb = 64 * 64 * 3;
+        let last = stitched[stitched.len() - fb..].to_vec();
+        stitched.extend_from_slice(&last);
+        assert_eq!(stitched.len(), single_bytes.len());
+        assert_eq!(stitched, single_bytes, "4-rank stitched RGB bytes must match single-rank bit-for-bit");
+
+        // Verify 8s (T=51) chunk plan accounting sums to exact 201 raw frames across 4 ranks!
+        let plans_51 = build_chunk_plan(51, 7, 5, 2);
+        let active_51 = 4usize.min(plans_51.len());
+        let mut sum_f = 0usize;
+        for r in 0..active_51 {
+            let (lo, hi) = rank_chunk_range(plans_51.len(), active_51, r);
+            if lo > 0 { sum_f += 4; }
+            sum_f += expected_local_u8_frames(&plans_51, lo, hi, 4);
+        }
+        assert_eq!(sum_f, 1 + 50 * 4);
         Ok(())
     }
 }

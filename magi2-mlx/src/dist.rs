@@ -895,6 +895,56 @@ impl TcpMesh {
         }
     }
 
+    fn send_to_rank0(&self, x: &Array) -> Result<(), Exception> {
+        if self.rank == 0 {
+            return Ok(());
+        }
+        let xc = x.contiguous()?;
+        xc.eval()?;
+        let (in_ptr, elem_bytes) = array_raw_ptr_and_elem_size(&xc)?;
+        let nbytes: usize = xc.shape().iter().map(|&d| d as usize).product::<usize>() * elem_bytes;
+        if nbytes == 0 {
+            return Ok(());
+        }
+        let workers = &self.peers[0];
+        self.tracker.reset();
+        let mut expected = 0usize;
+        for (w_idx, (rel_off, slen)) in stripe_ranges(nbytes, workers.len()).into_iter().enumerate() {
+            workers[w_idx].tx.submit(unsafe { in_ptr.add(rel_off) as usize }, slen);
+            expected += 1;
+        }
+        self.tracker.wait_all(expected).map_err(Exception::custom)
+    }
+
+    fn recv_from_rank(&self, src: usize, shape: &[i32], dtype: Dtype) -> Result<Array, Exception> {
+        let elem_bytes = dtype_elem_size(dtype)?;
+        let nbytes: usize = shape.iter().map(|&d| d as usize).product::<usize>() * elem_bytes;
+        let mut out_buf = self.scratch.lock().unwrap();
+        if out_buf.len() < nbytes {
+            out_buf.resize(nbytes, 0);
+        }
+        if nbytes > 0 {
+            let out_ptr = out_buf.as_mut_ptr();
+            let workers = &self.peers[src];
+            self.tracker.reset();
+            let mut expected = 0usize;
+            for (w_idx, (rel_off, slen)) in stripe_ranges(nbytes, workers.len()).into_iter().enumerate() {
+                workers[w_idx].rx.submit(unsafe { out_ptr.add(rel_off) as usize }, slen);
+                expected += 1;
+            }
+            self.tracker.wait_all(expected).map_err(Exception::custom)?;
+        }
+        let raw = unsafe {
+            mlx_sys::mlx_array_new_data(
+                out_buf.as_ptr() as *const c_void,
+                shape.as_ptr(),
+                shape.len() as i32,
+                dtype.into(),
+            )
+        };
+        Ok(unsafe { Array::from_ptr(raw) })
+    }
+
     fn barrier(&self) -> Result<(), Exception> {
         let tok = Array::from_slice(&vec![0u8; self.world], &[self.world as i32]);
         let _ = self.all_to_all(&tok)?;
@@ -1309,6 +1359,38 @@ impl Dist {
                     rx.eval()?;
                     Ok(rx)
                 }
+            }
+        }
+    }
+
+    /// Point-to-point send from a non-zero rank to rank 0 (used by 4-Mac parallel `TurboVAED`).
+    pub fn send_to_rank0(&self, x: &Array) -> Result<(), Exception> {
+        if self.world <= 1 || self.rank == 0 {
+            return Ok(());
+        }
+        match &self.backend {
+            DistBackend::Single => Ok(()),
+            DistBackend::Tcp(m) => m.send_to_rank0(x),
+            DistBackend::Jaccl(g) => {
+                let xc = x.contiguous()?;
+                xc.eval()?;
+                let tok = g.send(&xc, 0)?;
+                tok.eval()?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Point-to-point receive on rank 0 from `src` (paired with [`Self::send_to_rank0`]).
+    pub fn recv_from_rank(&self, src: usize, shape: &[i32], dtype: Dtype) -> Result<Array, Exception> {
+        assert!(self.rank == 0 && src > 0 && src < self.world, "invalid recv_from_rank({src}) on rank {}", self.rank);
+        match &self.backend {
+            DistBackend::Single => Err(Exception::custom("recv_from_rank called in Single mode")),
+            DistBackend::Tcp(m) => m.recv_from_rank(src, shape, dtype),
+            DistBackend::Jaccl(g) => {
+                let rx = g.recv(shape, dtype, src as i32)?;
+                rx.eval()?;
+                Ok(rx)
             }
         }
     }

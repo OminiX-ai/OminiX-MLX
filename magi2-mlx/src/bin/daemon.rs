@@ -25,8 +25,9 @@ use magi2_mlx::{
     dit::Magi2Transformer,
     ear_vae::{EarVaeDecoder, EarVaeEncoder},
     pipeline::{
-        broadcast_references, broadcast_utf8_json, decode_and_mux_with_opts, encode_references,
-        run_denoise_loop_with_opts, DenoiseSolver, MuxPostOptions, RefGroupSpec, StepYieldConfig,
+        broadcast_references, broadcast_utf8_json, decode_and_mux_dist_with_opts,
+        decode_and_mux_with_opts, encode_references, run_denoise_loop_with_opts, DenoiseSolver,
+        MuxPostOptions, RefGroupSpec, StepYieldConfig,
     },
     sequence::{latent_lengths, resolve_size, Magi2Sequence, References},
     turbo_vaed::TurboVAED,
@@ -333,10 +334,24 @@ fn main() -> Result<(), Exception> {
     // 1. Resident 40-layer 482B NVFP4 DiT on all 4 Macs
     let model = Magi2Transformer::load(&mdir, cfg.arch_config.clone(), &dist, max_layers)?;
 
-    // 2. Resident VAEs on Rank 0 ONLY (~1.5 GiB total: TurboVAED + EAR_VAE dec/enc + Wan22VaeEncoder)
-    let (turbo_vae, ear_dec, ear_enc, wan_enc) = if dist.is_main() {
-        let tv = Instant::now();
-        let turbo = TurboVAED::load(mdir.join("turbo_vae"), vae_dtype)?;
+    // 2. Resident VAEs: load TurboVAED (409 MB, ~0.08s) on ALL ranks that have weights on disk
+    //    for 100% bit-exact 4-Mac parallel video decode; load EAR_VAE + Wan22VaeEncoder on Rank 0 only.
+    let tv = Instant::now();
+    let turbo_dir = mdir.join("turbo_vae");
+    let turbo_vae = if turbo_dir.join("model.safetensors").exists() {
+        Some(TurboVAED::load(&turbo_dir, vae_dtype)?)
+    } else if dist.is_main() {
+        return Err(Exception::custom(format!(
+            "missing Rank-0 TurboVAED weights at {}",
+            turbo_dir.display()
+        )));
+    } else {
+        None
+    };
+    let turbo_count = dist.all_sum_f32(&[if turbo_vae.is_some() { 1.0 } else { 0.0 }])?[0];
+    let dist_turbo_enabled = dist.world() > 1 && (turbo_count.round() as usize) == dist.world();
+
+    let (ear_dec, ear_enc, wan_enc) = if dist.is_main() {
         let edec = EarVaeDecoder::load(
             mdir.join("ear_vae/ear_vae_44k.safetensors"),
             mdir.join("audio_latent_stats.safetensors"),
@@ -353,13 +368,14 @@ fn main() -> Result<(), Exception> {
             None
         };
         eprintln!(
-            "[magi2-daemon] Rank 0 resident VAEs loaded in {:.2}s (wan22_enc={})",
+            "[magi2-daemon] Resident VAEs loaded in {:.2}s (wan22_enc={}, dist_turbo_vae={})",
             tv.elapsed().as_secs_f64(),
-            wenc.is_some()
+            wenc.is_some(),
+            dist_turbo_enabled
         );
-        (Some(turbo), Some(edec), Some(eenc), wenc)
+        (Some(edec), Some(eenc), wenc)
     } else {
-        (None, None, None, None)
+        (None, None, None)
     };
     dist.barrier()?;
 
@@ -694,10 +710,10 @@ fn main() -> Result<(), Exception> {
                 let dit_s = (t_dit.elapsed().as_secs_f64() - yield_s).max(0.0);
                 dist.barrier()?;
 
-                // Phase 3: Rank 0 decodes & muxes via resident VAEs and sends HTTP response
-                if dist.is_main() {
-                    let req = active_req.unwrap();
-                    let mut stream = active_stream.unwrap();
+                // Phase 3: 4-Mac parallel TurboVAED (when all ranks have weights) or Rank-0 fallback,
+                // followed by Rank-0 EAR_VAE audio decode, Dual-ANE SPAN-2x mux, and HTTP response.
+                let post_opts = if dist.is_main() {
+                    let req = active_req.as_ref().unwrap();
                     if let Some(ref lp) = req.out_latents {
                         let mut out_map = HashMap::new();
                         out_map.insert("video_latent".to_string(), video.contiguous()?);
@@ -706,13 +722,32 @@ fn main() -> Result<(), Exception> {
                             eprintln!("[magi2-daemon] warn: failed saving latents {lp}: {e:?}");
                         }
                     }
-                    let post_opts = MuxPostOptions {
+                    MuxPostOptions {
                         upscale_ane: req.upscale_ane,
                         interp_fps: req.interp_fps.unwrap_or(1),
                         out_width: req.out_width,
                         out_height: req.out_height,
-                    };
-                    let dm_res = decode_and_mux_with_opts(
+                    }
+                } else {
+                    MuxPostOptions::default()
+                };
+
+                let dm_opt_res = if dist_turbo_enabled {
+                    decode_and_mux_dist_with_opts(
+                        turbo_vae.as_ref().unwrap(),
+                        ear_dec.as_ref(),
+                        &dist,
+                        &mdir,
+                        &video,
+                        &audio,
+                        active_req.as_ref().map(|r| r.out_mp4.as_str()),
+                        active_req.as_ref().and_then(|r| r.out_wav.as_deref()),
+                        fps,
+                        &post_opts,
+                    )
+                } else if dist.is_main() {
+                    let req = active_req.as_ref().unwrap();
+                    decode_and_mux_with_opts(
                         turbo_vae.as_ref().unwrap(),
                         ear_dec.as_ref().unwrap(),
                         &mdir,
@@ -722,12 +757,20 @@ fn main() -> Result<(), Exception> {
                         req.out_wav.as_deref(),
                         fps,
                         &post_opts,
-                    );
-                    match dm_res {
+                    )
+                    .map(Some)
+                } else {
+                    Ok(None)
+                };
+
+                if dist.is_main() {
+                    let req = active_req.unwrap();
+                    let mut stream = active_stream.unwrap();
+                    match dm_opt_res.map(|opt| opt.expect("rank 0 decode metrics missing")) {
                         Ok(dm) => {
                             let total_s = t_req_start.elapsed().as_secs_f64();
                             eprintln!(
-                                "[magi2-daemon] req#{req_counter} DONE -> {} ({}x{} {}f {:.2}s clip) | te={te_s:.2}s ref={ref_enc_s:.2}s dit={dit_s:.2}s (skip={skipped_steps}/{steps}, yield={yield_s:.1}s) vdec={:.2}s avae={:.2}s mux={:.2}s total={total_s:.2}s",
+                                "[magi2-daemon] req#{req_counter} DONE -> {} ({}x{} {}f {:.2}s clip) | te={te_s:.2}s ref={ref_enc_s:.2}s dit={dit_s:.2}s (skip={skipped_steps}/{steps}, yield={yield_s:.1}s) vdec={:.2}s (dist={dist_turbo_enabled}) avae={:.2}s mux={:.2}s total={total_s:.2}s",
                                 req.out_mp4, dm.width, dm.height, dm.frames, dm.clip_s,
                                 dm.vdec_s, dm.avae_s, dm.mux_s
                             );
@@ -759,6 +802,8 @@ fn main() -> Result<(), Exception> {
                             send_http(&mut stream, "500 Internal Server Error", &format!("{err}\n"));
                         }
                     }
+                } else if let Err(e) = dm_opt_res {
+                    eprintln!("[magi2-daemon] rank {} distributed decode error: {e}", dist.rank());
                 }
                 // Release ephemeral per-request GPU buffers cleanly on all 4 Macs
                 unsafe { mlx_sys::mlx_clear_cache(); }

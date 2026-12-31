@@ -735,7 +735,7 @@ const SOL_SAGE2_DIRECT_SRC: &str = r#"
         tensor<device int8_t, dextents<int, 2>, tensor_inline> KB((device int8_t*)k_bp, blk_ext);
         op_qk.run(Q_mat, KB, s_i32);
 
-        float k_sc = is_cent ? kc_scale[kcs_base + ulong(c_bi)] : k_scale[ks_base + ulong(blk)];
+        float k_sc = is_cent ? kcs_ptr[c_bi] : ks_ptr[blk];
         int valid_k = s_k_real - blk * BK;
         bool tail = (!is_cent) && (valid_k < BK);
         int cb_off = c_bi * BK;

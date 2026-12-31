@@ -41,7 +41,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$CACHE_GB" ]]; then
-  if [[ "$STREAM_MOE" == "1" ]]; then CACHE_GB=2; else CACHE_GB=32; fi
+  if [[ "$STREAM_MOE" == "1" ]]; then CACHE_GB=2; else CACHE_GB=4; fi
 fi
 
 SRC_BIN="/Users/Shared/src/OminiX-MLX-monorepo/target/release/magi2-daemon"
@@ -64,6 +64,9 @@ if [[ $SYNC -eq 1 ]] || [[ ! -f "$REMOTE_DIR/magi2-daemon" ]]; then
   for h in ms002 ms003 ms004; do
     ssh -o BatchMode=yes "$h" "mkdir -p $REMOTE_DIR"
     rsync -a -e "ssh -o BatchMode=yes -o Compression=no" "$REMOTE_DIR/" "$h:$REMOTE_DIR/" &
+    if [[ -d "/Users/Shared/models/MAGI-2-NVFP4/turbo_vae" ]]; then
+      rsync -a -e "ssh -o BatchMode=yes -o Compression=no" "/Users/Shared/models/MAGI-2-NVFP4/turbo_vae/" "$h:/Users/Shared/models/MAGI-2-NVFP4/turbo_vae/" &
+    fi
   done
   wait
 fi
