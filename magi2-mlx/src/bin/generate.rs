@@ -59,6 +59,10 @@ fn main() -> Result<(), Exception> {
                 i += 1;
                 std::env::set_var("MAGI2_SOL_KEEP", &args[i]);
             }
+            "--solver" => {
+                i += 1;
+                std::env::set_var("MAGI2_SOLVER", &args[i]);
+            }
             other => panic!("unknown arg: {other}"),
         }
         i += 1;
@@ -114,7 +118,11 @@ fn main() -> Result<(), Exception> {
         None
     };
 
-    let mut refs_r0: Option<References> = None;
+    let mut refs_r0: Option<References> = if dist.is_main() {
+        Some(References::default())
+    } else {
+        None
+    };
     if dist.is_main() {
         let groups = parse_ref_groups(&ref_groups_spec)?;
         let need_wan = image_path.is_some()

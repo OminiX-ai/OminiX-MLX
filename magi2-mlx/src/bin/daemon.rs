@@ -26,7 +26,7 @@ use magi2_mlx::{
     ear_vae::{EarVaeDecoder, EarVaeEncoder},
     pipeline::{
         broadcast_references, broadcast_utf8_json, decode_and_mux_with_opts, encode_references,
-        run_denoise_loop_with_yield, MuxPostOptions, RefGroupSpec, StepYieldConfig,
+        run_denoise_loop_with_opts, DenoiseSolver, MuxPostOptions, RefGroupSpec, StepYieldConfig,
     },
     sequence::{latent_lengths, resolve_size, Magi2Sequence, References},
     turbo_vaed::TurboVAED,
@@ -65,9 +65,12 @@ struct GenerateRequest {
     teacache: Option<f32>,
     #[serde(default)]
     sage_attn: Option<bool>,
-    /// Sol-Sage2 block-sparse keep fraction (`"auto"`, `"0"` for dense, or e.g. `"0.15"`, `"0.20"`).
+    /// Sol-Sage2 block-sparse keep fraction (`"auto"`, `"0"` for dense, or e.g. `"0.16"`, `"0.20"`).
     #[serde(default)]
     sol_keep: Option<String>,
+    /// Flow-matching ODE solver (`"auto"`, `"euler"`, `"ab2"`).
+    #[serde(default)]
+    solver: Option<String>,
     /// Enable Dual-ANE CoreML `SPAN-2x` 2x neural super-resolution (`896x512 -> 1792x1024`, 0% GPU!).
     #[serde(default)]
     upscale_ane: bool,
@@ -111,6 +114,8 @@ enum ControlMsg {
         teacache: f32,
         sage_attn: bool,
         sol_keep: String,
+        #[serde(default)]
+        solver: String,
         text_len: i32,
         has_ff: bool,
         has_vn: bool,
@@ -302,6 +307,12 @@ fn main() -> Result<(), Exception> {
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
     let default_sol_keep = std::env::var("MAGI2_SOL_KEEP").unwrap_or_else(|_| "auto".to_string());
+    let default_steps: usize = std::env::var("MAGI2_DEFAULT_STEPS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(12);
+    let a2a_int8 = magi2_mlx::dist::a2a_int8_enabled();
     let yield_state_addr = std::env::var("MAGI2_YIELD_STATE_ADDR")
         .ok()
         .map(|s| s.trim().to_string())
@@ -313,7 +324,7 @@ fn main() -> Result<(), Exception> {
 
     if dist.is_main() {
         eprintln!(
-            "[magi2-daemon] Booting 4-Mac resident MAGI-2 NVFP4 daemon (world={}, dense_bits={dense_bits}, sage_attn={default_sage}, default_teacache={default_teacache}, cache_gb={cache_limit_gb}, yield_addr={:?})...",
+            "[magi2-daemon] Booting 4-Mac resident MAGI-2 NVFP4 daemon (world={}, dense_bits={dense_bits}, sage_attn={default_sage}, a2a_int8={a2a_int8}, default_steps={default_steps}, default_teacache={default_teacache}, cache_gb={cache_limit_gb}, yield_addr={:?})...",
             dist.world(),
             yield_state_addr
         );
@@ -398,6 +409,8 @@ fn main() -> Result<(), Exception> {
                             "dense_bits": dense_bits,
                             "sage_attn": default_sage,
                             "sol_keep": default_sol_keep,
+                            "a2a_int8": a2a_int8,
+                            "default_steps": default_steps,
                             "default_teacache": default_teacache,
                             "i2v_r2v_ready": wan_enc.is_some(),
                             "ane_sr_ready": mdir.join("bin/ane_sr_mux_44k").exists(),
@@ -518,16 +531,19 @@ fn main() -> Result<(), Exception> {
                         let has_ff = cond_map.contains_key("first_frame");
                         let has_vn = cond_map.contains_key("video_noise");
                         let has_an = cond_map.contains_key("audio_noise");
-                        let steps = req.steps.unwrap_or(ec.num_inference_steps);
+                        let steps = req.steps.unwrap_or(default_steps);
                         let teacache = req.teacache.unwrap_or(default_teacache);
                         let sage_attn = req.sage_attn.unwrap_or(default_sage);
                         let sol_keep = req.sol_keep.clone().unwrap_or_else(|| default_sol_keep.clone());
+                        let solver_str = DenoiseSolver::parse_opt(req.solver.as_deref(), steps)
+                            .as_str()
+                            .to_string();
                         let yield_on_llm = req.yield_on_llm.unwrap_or(yield_state_addr.is_some())
                             && yield_state_addr.is_some();
                         let yield_max_s = req.yield_max_s.unwrap_or(default_yield_max_s);
 
                         eprintln!(
-                            "[magi2-daemon] req#{req_counter} from {peer}: {} {} @ {}fps {}s steps={steps} seed={} tc={teacache} sage={sage_attn} sol={sol_keep} ane={} interp={}x yield={yield_on_llm} i2v={has_ff} refs=(a:{},i:{},v:{}) (te={te_s:.2}s, ref_enc={ref_enc_s:.2}s)",
+                            "[magi2-daemon] req#{req_counter} from {peer}: {} {} @ {}fps {}s steps={steps} solver={solver_str} seed={} tc={teacache} sage={sage_attn} sol={sol_keep} ane={} interp={}x yield={yield_on_llm} i2v={has_ff} refs=(a:{},i:{},v:{}) (te={te_s:.2}s, ref_enc={ref_enc_s:.2}s)",
                             req.resolution, req.aspect_ratio, req.fps, req.seconds, req.seed,
                             req.upscale_ane, req.interp_fps.unwrap_or(1),
                             refs.audios.len(), refs.images.len(), refs.videos.len()
@@ -543,6 +559,7 @@ fn main() -> Result<(), Exception> {
                             teacache,
                             sage_attn,
                             sol_keep,
+                            solver: solver_str,
                             text_len,
                             has_ff,
                             has_vn,
@@ -586,6 +603,7 @@ fn main() -> Result<(), Exception> {
                 teacache,
                 sage_attn,
                 sol_keep,
+                solver,
                 text_len,
                 has_ff,
                 has_vn,
@@ -655,7 +673,11 @@ fn main() -> Result<(), Exception> {
                 };
 
                 let t_dit = Instant::now();
-                let (video, audio, skipped_steps, yield_ms) = run_denoise_loop_with_yield(
+                let denoise_solver = DenoiseSolver::parse_opt(
+                    if solver.is_empty() { None } else { Some(solver.as_str()) },
+                    steps,
+                );
+                let (video, audio, skipped_steps, yield_ms) = run_denoise_loop_with_opts(
                     &model,
                     &cfg,
                     &dist,
@@ -665,6 +687,7 @@ fn main() -> Result<(), Exception> {
                     first_frame.as_ref(),
                     steps,
                     teacache,
+                    denoise_solver,
                     yield_cfg.as_ref(),
                 )?;
                 let yield_s = (yield_ms as f64) / 1000.0;

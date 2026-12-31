@@ -189,8 +189,8 @@ pub fn nvfp4_gather_qmm(
 
 /// Resolve Sol-Sage2 block-sparse `keep_frac` from `MAGI2_SOL_KEEP` env var:
 /// - `"0"` / `"off"` / `"dense"` -> `0.0` (exact dense SageAttention-2)
-/// - `"auto"` (default) -> `0.0` for `S < 20480`, `0.30` for `20480..48000` (540p 5s), `0.25` for `S >= 48000` (720p!)
-/// - explicit float (e.g. `"0.25"`, `"0.30"`) -> that exact `keep_frac`.
+/// - `"auto"` (default) -> `0.0` for `S < 20480`, `0.20` for `20480..48000` (540p 12.5fps), `0.16` for `S >= 48000` (540p 25fps & 720p; full `+/-1` frame pinning floor in `nax_sage.rs` still guaranteed!)
+/// - explicit float (e.g. `"0.16"`, `"0.25"`) -> that exact `keep_frac`.
 pub fn resolve_sol_keep_frac(seq_len: i32) -> f32 {
     match std::env::var("MAGI2_SOL_KEEP") {
         Ok(val) => {
@@ -207,11 +207,36 @@ pub fn resolve_sol_keep_frac(seq_len: i32) -> f32 {
     }
 }
 
+/// Resolve Step-0 middle-layer (`MoE layers 2..37`) Sol-Sage2 `keep_frac` from `MAGI2_STEP0_SOL_KEEP`:
+/// Boundary `mm_layers` (`0, 1, 38, 39`) ALWAYS stay 100% dense on Step 0 to establish global structure
+/// from pure Gaussian noise; middle MoE layers can safely engage higher-keep `Sol-Sage2` (`0.30` at `S >= 48K`)
+/// once L0–L1 have established global text-conditioned structure. Returns `0.0` whenever `MAGI2_SOL_KEEP=0`.
+pub fn resolve_step0_sol_keep_frac(seq_len: i32) -> f32 {
+    if resolve_sol_keep_frac(seq_len) <= 0.0 {
+        return 0.0;
+    }
+    match std::env::var("MAGI2_STEP0_SOL_KEEP") {
+        Ok(val) => {
+            let s = val.trim().to_ascii_lowercase();
+            if s.is_empty() || s == "auto" {
+                if seq_len >= 48_000 { 0.30 } else { 0.0 }
+            } else if s == "0" || s == "off" || s == "false" || s == "dense" {
+                0.0
+            } else {
+                s.parse::<f32>().unwrap_or(0.0)
+            }
+        }
+        Err(_) => {
+            if seq_len >= 48_000 { 0.30 } else { 0.0 }
+        }
+    }
+}
+
 fn auto_sol_keep(seq_len: i32) -> f32 {
     if seq_len >= 48_000 {
-        0.25
+        0.16
     } else if seq_len >= 20_480 {
-        0.30
+        0.20
     } else {
         0.0
     }

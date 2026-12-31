@@ -30,6 +30,23 @@ const SWIGLU7_SRC: &str = r#"
     out[ulong(row) * ulong(f) + ulong(col)] = T(g * sig * (u + 1.0f) * out_scale);
 "#;
 
+const SWIGLU7_BF4_SRC: &str = r#"
+    uint col4 = thread_position_in_grid.x;
+    uint row  = thread_position_in_grid.y;
+    uint rows = params[0];
+    uint f4   = params[1];
+    float out_scale = as_type<float>(params[2]);
+    if (col4 >= f4 || row >= rows) return;
+
+    const device bfloat4* x4 = (const device bfloat4*)x;
+    device bfloat4* o4       = (device bfloat4*)out;
+    ulong base4 = ulong(row) * ulong(2u * f4);
+    float4 g = min(float4(x4[base4 + ulong(col4)]), float4(7.0f));
+    float4 u = clamp(float4(x4[base4 + ulong(f4 + col4)]), float4(-7.0f), float4(7.0f));
+    float4 sig = 1.0f / (1.0f + metal::exp(-1.702f * g));
+    o4[ulong(row) * ulong(f4) + ulong(col4)] = bfloat4(g * sig * (u + 1.0f) * out_scale);
+"#;
+
 pub fn fused_swiglu7(x: &Array) -> Result<Array, Exception> {
     fused_swiglu7_scaled(x, 1.0)
 }
@@ -37,8 +54,47 @@ pub fn fused_swiglu7(x: &Array) -> Result<Array, Exception> {
 /// Fused clamped SwiGLU7 with register-fused output scalar `out_scale` (eliminates a separate
 /// `[flat_n, 2048]` BF16 multiply pass for `RBA_NVFP4_INV_GAIN` inside NVFP4 MoE!).
 pub fn fused_swiglu7_scaled(x: &Array, out_scale: f32) -> Result<Array, Exception> {
-    static K: OnceLock<MetalKernel> = OnceLock::new();
-    let k = K.get_or_init(|| {
+    static K_SCALAR: OnceLock<MetalKernel> = OnceLock::new();
+    static K_BF4: OnceLock<MetalKernel> = OnceLock::new();
+    let x_c = x.contiguous()?;
+    let sh = x_c.shape();
+    let ndim = sh.len();
+    let last = sh[ndim - 1];
+    let f = last / 2;
+    let rows: i32 = sh[..ndim - 1].iter().product();
+    let dtype = x_c.dtype();
+    let mut out_sh = sh.to_vec();
+    out_sh[ndim - 1] = f;
+
+    if dtype == Dtype::Bfloat16 && f % 4 == 0 {
+        let f4 = f / 4;
+        let k = K_BF4.get_or_init(|| {
+            MetalKernel::new(
+                "magi2_swiglu7_scaled_bf4_v1",
+                &["x", "params"],
+                &["out"],
+                SWIGLU7_BF4_SRC,
+                NO_FMA_HEADER,
+            )
+            .expect("create magi2_swiglu7_scaled_bf4_v1")
+        });
+        let params = Array::from_slice(&[rows as u32, f4 as u32, out_scale.to_bits()], &[3]);
+        let tg_x = f4.min(256).max(1);
+        let outs = k.apply(
+            &[&x_c.reshape(&[rows, last])?, &params],
+            &Launch {
+                outputs: &[(&[rows, f], dtype)],
+                grid: [f4, rows, 1],
+                threadgroup: [tg_x, 1, 1],
+                ints: &[],
+                dtypes: &[],
+                bools: &[],
+            },
+        )?;
+        return outs.into_iter().next().unwrap().reshape(&out_sh);
+    }
+
+    let k = K_SCALAR.get_or_init(|| {
         MetalKernel::new(
             "magi2_swiglu7_scaled_v2",
             &["x", "params"],
@@ -48,16 +104,7 @@ pub fn fused_swiglu7_scaled(x: &Array, out_scale: f32) -> Result<Array, Exceptio
         )
         .expect("create magi2_swiglu7_scaled_v2")
     });
-    let x_c = x.contiguous()?;
-    let sh = x_c.shape();
-    let ndim = sh.len();
-    let last = sh[ndim - 1];
-    let f = last / 2;
-    let rows: i32 = sh[..ndim - 1].iter().product();
-    let dtype = x_c.dtype();
     let params = Array::from_slice(&[rows as u32, f as u32, out_scale.to_bits()], &[3]);
-    let mut out_sh = sh.to_vec();
-    out_sh[ndim - 1] = f;
     let tg_x = f.min(256).max(1);
     let outs = k.apply(
         &[&x_c.reshape(&[rows, last])?, &params],
@@ -365,6 +412,217 @@ const MHC_POST_SPREAD_SRC: &str = r#"
     }
 "#;
 
+/// Single-pass per-row inverse RMS (`rsqrt(mean(x^2) + eps)`) directly on BF16 `[T, K]` (`K % 4 == 0`).
+/// Avoids allocating `4.3 GB` FP32 intermediates in `HyperConnection::pre` (0.9ms vs ~60ms)!
+/// Grid: `[256, T, 1]`, TG: `[256, 1, 1]`.
+const BF16_ROW_INV_RMS_SRC: &str = r#"
+    uint tid = thread_position_in_threadgroup.x; // 0..255
+    uint row = threadgroup_position_in_grid.y;
+    uint k4  = params[0]; // K / 4
+    uint K   = params[1];
+    float eps = as_type<float>(params[2]);
+    const device bfloat4* x4 = (const device bfloat4*)x + ulong(row) * ulong(k4);
+    float ss = 0.0f;
+    for (uint i = tid; i < k4; i += 256u) {
+        float4 v = float4(x4[i]);
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    float sg_sum = simd_sum(ss);
+    threadgroup float sh[8];
+    if (thread_index_in_simdgroup == 0) sh[simdgroup_index_in_threadgroup] = sg_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tot = sh[0] + sh[1] + sh[2] + sh[3] + sh[4] + sh[5] + sh[6] + sh[7];
+        inv_rms[row] = rsqrt(tot / float(K) + eps);
+    }
+"#;
+
+/// Fused `h = float(raw_h[row, i]) * inv_rms[row] + bias[i]` + 20-iter 4x4 Sinkhorn-Knopp in registers!
+const MHC_SCALE_BIAS_SINKHORN_4X4_SRC: &str = r#"
+    uint row = thread_position_in_grid.x;
+    uint T   = params[0];
+    if (row >= T) return;
+
+    float r = inv_rms[row];
+    ulong base = ulong(row) * 24ul;
+    for (uint i = 0; i < 4; ++i) {
+        float vp = float(raw_h[base + i]) * r + bias[i];
+        float vo = float(raw_h[base + 4u + i]) * r + bias[4u + i];
+        h_pre[ulong(row) * 4ul + i]  = bfloat16_t(1.0f / (1.0f + metal::exp(-vp)));
+        h_post[ulong(row) * 4ul + i] = bfloat16_t(2.0f / (1.0f + metal::exp(-vo)));
+    }
+
+    float hr[16];
+    for (uint i = 0; i < 16; ++i) {
+        hr[i] = float(raw_h[base + 8u + i]) * r + bias[8u + i];
+    }
+
+    float m[16];
+    constexpr float EPS = 1e-12f;
+    for (uint rr = 0; rr < 4; ++rr) {
+        float mx = hr[rr * 4u];
+        for (uint c = 1; c < 4; ++c) mx = max(mx, hr[rr * 4u + c]);
+        float sum = 0.0f;
+        for (uint c = 0; c < 4; ++c) {
+            float e = metal::exp(hr[rr * 4u + c] - mx);
+            m[rr * 4u + c] = e;
+            sum += e;
+        }
+        float inv = 1.0f / sum;
+        for (uint c = 0; c < 4; ++c) m[rr * 4u + c] = m[rr * 4u + c] * inv + EPS;
+    }
+
+    for (uint it = 0; it < 20; ++it) {
+        for (uint c = 0; c < 4; ++c) {
+            float s = m[c] + m[4u + c] + m[8u + c] + m[12u + c] + EPS;
+            float inv = 1.0f / s;
+            m[c] *= inv; m[4u + c] *= inv; m[8u + c] *= inv; m[12u + c] *= inv;
+        }
+        for (uint rr = 0; rr < 4; ++rr) {
+            uint o = rr * 4u;
+            float s = m[o] + m[o + 1u] + m[o + 2u] + m[o + 3u] + EPS;
+            float inv = 1.0f / s;
+            m[o] *= inv; m[o + 1u] *= inv; m[o + 2u] *= inv; m[o + 3u] *= inv;
+        }
+    }
+
+    ulong ob = ulong(row) * 16ul;
+    for (uint i = 0; i < 16; ++i) {
+        h_res[ob + i] = bfloat16_t(m[i]);
+    }
+"#;
+
+/// Vectorized `bfloat4` 4-stream pre-mix: `s [T, 4, C]`, `h_pre [T, 4]` -> `out [T, C]`.
+const MHC_PRE_MIX_BF4_SRC: &str = r#"
+    uint c4 = thread_position_in_grid.x;
+    uint t  = thread_position_in_grid.y;
+    uint C4 = params[0];
+    uint T  = params[1];
+    if (c4 >= C4 || t >= T) return;
+
+    ulong pb = ulong(t) * 4ul;
+    float p0 = float(h_pre[pb + 0ul]);
+    float p1 = float(h_pre[pb + 1ul]);
+    float p2 = float(h_pre[pb + 2ul]);
+    float p3 = float(h_pre[pb + 3ul]);
+
+    const device bfloat4* s4 = (const device bfloat4*)s;
+    device bfloat4* o4       = (device bfloat4*)out;
+    ulong sb = ulong(t) * 4ul * ulong(C4) + ulong(c4);
+    float4 acc = p0 * float4(s4[sb])
+               + p1 * float4(s4[sb + ulong(C4)])
+               + p2 * float4(s4[sb + 2ul * ulong(C4)])
+               + p3 * float4(s4[sb + 3ul * ulong(C4)]);
+    o4[ulong(t) * ulong(C4) + ulong(c4)] = bfloat4(acc);
+"#;
+
+/// Vectorized `bfloat4` 4-stream post-spread: `s [T, 4, C]`, `branch_out [T, C]` -> `out [T, 4, C]`.
+const MHC_POST_SPREAD_BF4_SRC: &str = r#"
+    uint c4 = thread_position_in_grid.x;
+    uint t  = thread_position_in_grid.y;
+    uint C4 = params[0];
+    uint T  = params[1];
+    if (c4 >= C4 || t >= T) return;
+
+    const device bfloat4* s4 = (const device bfloat4*)s;
+    const device bfloat4* b4 = (const device bfloat4*)branch_out;
+    device bfloat4* o4       = (device bfloat4*)out;
+
+    ulong sb = ulong(t) * 4ul * ulong(C4) + ulong(c4);
+    float4 s0 = float4(s4[sb]);
+    float4 s1 = float4(s4[sb + ulong(C4)]);
+    float4 s2 = float4(s4[sb + 2ul * ulong(C4)]);
+    float4 s3 = float4(s4[sb + 3ul * ulong(C4)]);
+    float4 bv = float4(b4[ulong(t) * ulong(C4) + ulong(c4)]);
+
+    ulong pb = ulong(t) * 4ul;
+    ulong rb = ulong(t) * 16ul;
+    for (uint i = 0; i < 4; ++i) {
+        ulong ri = rb + ulong(i) * 4ul;
+        float4 acc = float(h_res[ri + 0ul]) * s0
+                   + float(h_res[ri + 1ul]) * s1
+                   + float(h_res[ri + 2ul]) * s2
+                   + float(h_res[ri + 3ul]) * s3
+                   + float(h_post[pb + ulong(i)]) * bv;
+        o4[sb + ulong(i) * ulong(C4)] = bfloat4(acc);
+    }
+"#;
+
+pub fn fused_bf16_row_inv_rms(x_bf16: &Array, eps: f32) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "magi2_bf16_row_inv_rms_v1",
+            &["x", "params"],
+            &["inv_rms"],
+            BF16_ROW_INV_RMS_SRC,
+            "",
+        )
+        .expect("create magi2_bf16_row_inv_rms_v1")
+    });
+    let xc = x_bf16.contiguous()?;
+    let sh = xc.shape();
+    let t = sh[0];
+    let dim = sh[1];
+    assert_eq!(dim % 4, 0, "fused_bf16_row_inv_rms requires dim % 4 == 0");
+    let params = Array::from_slice(&[(dim / 4) as u32, dim as u32, eps.to_bits()], &[3]);
+    let outs = k.apply(
+        &[&xc, &params],
+        &Launch {
+            outputs: &[(&[t], Dtype::Float32)],
+            grid: [256, t, 1],
+            threadgroup: [256, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
+}
+
+pub fn fused_mhc_scale_bias_sinkhorn_4x4(
+    raw_h_bf16: &Array,
+    inv_rms: &Array,
+    bias_f32: &Array,
+) -> Result<(Array, Array, Array), Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "magi2_mhc_scale_bias_sinkhorn_4x4_v1",
+            &["raw_h", "inv_rms", "bias", "params"],
+            &["h_pre", "h_post", "h_res"],
+            MHC_SCALE_BIAS_SINKHORN_4X4_SRC,
+            NO_FMA_HEADER,
+        )
+        .expect("create magi2_mhc_scale_bias_sinkhorn_4x4_v1")
+    });
+    let hc = raw_h_bf16.contiguous()?;
+    let rc = inv_rms.contiguous()?;
+    let bc = bias_f32.contiguous()?;
+    let t = hc.shape()[0];
+    let params = Array::from_slice(&[t as u32, 0u32], &[2]);
+    let tg = t.min(256).max(1);
+    let mut outs = k.apply(
+        &[&hc, &rc, &bc, &params],
+        &Launch {
+            outputs: &[
+                (&[t, 4], Dtype::Bfloat16),
+                (&[t, 4], Dtype::Bfloat16),
+                (&[t, 4, 4], Dtype::Bfloat16),
+            ],
+            grid: [t, 1, 1],
+            threadgroup: [tg, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    let h_res = outs.pop().unwrap();
+    let h_post = outs.pop().unwrap();
+    let h_pre = outs.pop().unwrap();
+    Ok((h_pre, h_post, h_res))
+}
+
 pub fn fused_mhc_sinkhorn_4x4(h_logits_f32: &Array) -> Result<(Array, Array, Array), Exception> {
     static K: OnceLock<MetalKernel> = OnceLock::new();
     let k = K.get_or_init(|| {
@@ -403,8 +661,40 @@ pub fn fused_mhc_sinkhorn_4x4(h_logits_f32: &Array) -> Result<(Array, Array, Arr
 }
 
 pub fn fused_mhc_pre_mix(s: &Array, h_pre: &Array) -> Result<Array, Exception> {
-    static K: OnceLock<MetalKernel> = OnceLock::new();
-    let k = K.get_or_init(|| {
+    static K_SCALAR: OnceLock<MetalKernel> = OnceLock::new();
+    static K_BF4: OnceLock<MetalKernel> = OnceLock::new();
+    let sc = s.contiguous()?;
+    let pc = h_pre.contiguous()?;
+    let t = sc.shape()[0];
+    let c = sc.shape()[2];
+    if c % 4 == 0 {
+        let c4 = c / 4;
+        let k = K_BF4.get_or_init(|| {
+            MetalKernel::new(
+                "magi2_mhc_pre_mix_bf4_v1",
+                &["s", "h_pre", "params"],
+                &["out"],
+                MHC_PRE_MIX_BF4_SRC,
+                NO_FMA_HEADER,
+            )
+            .expect("create magi2_mhc_pre_mix_bf4_v1")
+        });
+        let params = Array::from_slice(&[c4 as u32, t as u32], &[2]);
+        let tg_x = c4.min(256).max(1);
+        let outs = k.apply(
+            &[&sc, &pc, &params],
+            &Launch {
+                outputs: &[(&[t, c], Dtype::Bfloat16)],
+                grid: [c4, t, 1],
+                threadgroup: [tg_x, 1, 1],
+                ints: &[],
+                dtypes: &[],
+                bools: &[],
+            },
+        )?;
+        return Ok(outs.into_iter().next().unwrap());
+    }
+    let k = K_SCALAR.get_or_init(|| {
         MetalKernel::new(
             "magi2_mhc_pre_mix_v1",
             &["s", "h_pre", "params"],
@@ -414,10 +704,6 @@ pub fn fused_mhc_pre_mix(s: &Array, h_pre: &Array) -> Result<Array, Exception> {
         )
         .expect("create magi2_mhc_pre_mix_v1")
     });
-    let sc = s.contiguous()?;
-    let pc = h_pre.contiguous()?;
-    let t = sc.shape()[0];
-    let c = sc.shape()[2];
     let params = Array::from_slice(&[c as u32, t as u32], &[2]);
     let tg_x = c.min(256).max(1);
     let outs = k.apply(
@@ -440,8 +726,42 @@ pub fn fused_mhc_post_spread(
     h_post: &Array,
     h_res: &Array,
 ) -> Result<Array, Exception> {
-    static K: OnceLock<MetalKernel> = OnceLock::new();
-    let k = K.get_or_init(|| {
+    static K_SCALAR: OnceLock<MetalKernel> = OnceLock::new();
+    static K_BF4: OnceLock<MetalKernel> = OnceLock::new();
+    let sc = s.contiguous()?;
+    let bc = branch_out.contiguous()?;
+    let pc = h_post.contiguous()?;
+    let rc = h_res.contiguous()?;
+    let t = sc.shape()[0];
+    let c = sc.shape()[2];
+    if c % 4 == 0 {
+        let c4 = c / 4;
+        let k = K_BF4.get_or_init(|| {
+            MetalKernel::new(
+                "magi2_mhc_post_spread_bf4_v1",
+                &["s", "branch_out", "h_post", "h_res", "params"],
+                &["out"],
+                MHC_POST_SPREAD_BF4_SRC,
+                NO_FMA_HEADER,
+            )
+            .expect("create magi2_mhc_post_spread_bf4_v1")
+        });
+        let params = Array::from_slice(&[c4 as u32, t as u32], &[2]);
+        let tg_x = c4.min(256).max(1);
+        let outs = k.apply(
+            &[&sc, &bc, &pc, &rc, &params],
+            &Launch {
+                outputs: &[(&[t, 4, c], Dtype::Bfloat16)],
+                grid: [c4, t, 1],
+                threadgroup: [tg_x, 1, 1],
+                ints: &[],
+                dtypes: &[],
+                bools: &[],
+            },
+        )?;
+        return Ok(outs.into_iter().next().unwrap());
+    }
+    let k = K_SCALAR.get_or_init(|| {
         MetalKernel::new(
             "magi2_mhc_post_spread_v1",
             &["s", "branch_out", "h_post", "h_res", "params"],
@@ -451,12 +771,6 @@ pub fn fused_mhc_post_spread(
         )
         .expect("create magi2_mhc_post_spread_v1")
     });
-    let sc = s.contiguous()?;
-    let bc = branch_out.contiguous()?;
-    let pc = h_post.contiguous()?;
-    let rc = h_res.contiguous()?;
-    let t = sc.shape()[0];
-    let c = sc.shape()[2];
     let params = Array::from_slice(&[c as u32, t as u32], &[2]);
     let tg_x = c.min(256).max(1);
     let outs = k.apply(
@@ -465,6 +779,428 @@ pub fn fused_mhc_post_spread(
             outputs: &[(&[t, 4, c], Dtype::Bfloat16)],
             grid: [c, t, 1],
             threadgroup: [tg_x, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
+}
+
+// ============================================================================
+// 2b. Single-Pass Fused QKV RMSNorm + 96-dim Partial RoPE + Ulysses Pack
+//     & Fused Sigmoid Gate + Modality Permute (eliminates ~3.5 GB FP32 temps/layer!)
+// ============================================================================
+
+/// Single-pass fused Q/K FP32 RMSNorm + 96-dim partial RoPE + modality->sequence unpermute +
+/// Ulysses All-to-All pack `[ws, rows, hq_loc + 2*hkv_loc, 128]` BF16!
+/// Zero threadgroup memory, zero barriers (100% register `simd_sum` + `simd_shuffle`!).
+/// Grid: `[32, hq + 2*hkv, rows]`, TG: `[32, 1, 1]`.
+const QKV_NORM_ROPE_PACK_SRC: &str = r#"
+    uint lane  = thread_index_in_simdgroup;     // 0..31 (4 dims/lane = 128 dims)
+    uint h_idx = threadgroup_position_in_grid.y; // 0..(hq + 2*hkv - 1)
+    uint s     = threadgroup_position_in_grid.z; // 0..(rows - 1), sequence order
+
+    uint rows     = params[0];
+    uint hq       = params[1];
+    uint hkv      = params[2];
+    uint ws       = params[3];
+    uint num_mod  = params[4];
+    uint s0       = params[5];
+    uint s01      = params[6];
+    uint is_ident = params[7];
+
+    uint total_h = hq + 2u * hkv;
+    if (h_idx >= total_h || s >= rows) return;
+
+    uint src_row = (is_ident != 0u) ? s : uint(inv_perm[s]);
+    uint m = 0u;
+    if (num_mod > 1u) {
+        m = (src_row < s0) ? 0u : ((src_row < s01) ? 1u : 2u);
+    }
+
+    const device bfloat4* qkv4 = (const device bfloat4*)qkv;
+    ulong in_idx = (ulong(src_row) * ulong(total_h) + ulong(h_idx)) * 32ul + ulong(lane);
+    float4 v = float4(qkv4[in_idx]);
+
+    if (h_idx < hq + hkv) {
+        float ss = simd_sum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
+        float inv_rms = rsqrt(ss * (1.0f / 128.0f) + 1e-6f);
+        const device float4* nw4 = (const device float4*)((h_idx < hq) ? q_norm_w : k_norm_w);
+        v = (v * inv_rms) * nw4[ulong(m) * 32ul + ulong(lane)];
+
+        ushort partner = ushort((lane < 12u) ? (lane + 12u) : ((lane < 24u) ? (lane - 12u) : lane));
+        float4 vp = float4(
+            simd_shuffle(v.x, partner),
+            simd_shuffle(v.y, partner),
+            simd_shuffle(v.z, partner),
+            simd_shuffle(v.w, partner)
+        );
+        if (lane < 24u) {
+            const device float4* r4 = (const device float4*)(rope + ulong(s) * 96ul);
+            if (lane < 12u) {
+                float4 sv = r4[lane];
+                float4 cv = r4[12u + lane];
+                v = v * cv - vp * sv;
+            } else {
+                uint k = lane - 12u;
+                float4 sv = r4[k];
+                float4 cv = r4[12u + k];
+                v = v * cv + vp * sv;
+            }
+        }
+    }
+
+    uint hq_loc  = hq / ws;
+    uint hkv_loc = hkv / ws;
+    uint pack_h  = hq_loc + 2u * hkv_loc;
+    uint r, lh;
+    if (h_idx < hq) {
+        r  = h_idx / hq_loc;
+        lh = h_idx % hq_loc;
+    } else if (h_idx < hq + hkv) {
+        uint ki = h_idx - hq;
+        r  = ki / hkv_loc;
+        lh = hq_loc + (ki % hkv_loc);
+    } else {
+        uint vi = h_idx - hq - hkv;
+        r  = vi / hkv_loc;
+        lh = hq_loc + hkv_loc + (vi % hkv_loc);
+    }
+    device bfloat4* out4 = (device bfloat4*)packed;
+    ulong out_idx = ((ulong(r) * ulong(rows) + ulong(s)) * ulong(pack_h) + ulong(lh)) * 32ul + ulong(lane);
+    out4[out_idx] = bfloat4(v);
+"#;
+
+/// Fused Q/K RMSNorm (FP32) + 96-dim partial RoPE + modality->sequence unpermute + Ulysses `[ws, rows, pack_h, 128]` pack!
+/// Supports `D = 128`, `rope_dim = 96` (`half_d = 48`).
+#[allow(clippy::too_many_arguments)]
+pub fn fused_qkv_norm_rope_pack(
+    qkv_bf16: &Array,
+    q_norm_w_f32: &Array, // [num_mod, 128] f32
+    k_norm_w_f32: &Array, // [num_mod, 128] f32
+    rope_f32: &Array,     // [rows, 96] f32
+    inv_perm: &Array,     // [rows] i32
+    sizes: &[i32; 3],
+    hq: i32,
+    hkv: i32,
+    ws: i32,
+    is_identity_perm: bool,
+) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "magi2_qkv_norm_rope_pack_v1",
+            &["qkv", "q_norm_w", "k_norm_w", "rope", "inv_perm", "params"],
+            &["packed"],
+            QKV_NORM_ROPE_PACK_SRC,
+            NO_FMA_HEADER,
+        )
+        .expect("create magi2_qkv_norm_rope_pack_v1")
+    });
+    let qkv_c = qkv_bf16.contiguous()?;
+    let qw_c = q_norm_w_f32.contiguous()?;
+    let kw_c = k_norm_w_f32.contiguous()?;
+    let rp_c = rope_f32.contiguous()?;
+    let ip_c = inv_perm.contiguous()?;
+    let rows = qkv_c.shape()[0];
+    let num_mod = qw_c.shape()[0];
+    let hq_loc = hq / ws;
+    let hkv_loc = hkv / ws;
+    let pack_h = hq_loc + 2 * hkv_loc;
+    let total_h = hq + 2 * hkv;
+    let params = Array::from_slice(
+        &[
+            rows as u32,
+            hq as u32,
+            hkv as u32,
+            ws as u32,
+            num_mod as u32,
+            sizes[0] as u32,
+            (sizes[0] + sizes[1]) as u32,
+            if is_identity_perm { 1u32 } else { 0u32 },
+        ],
+        &[8],
+    );
+    let outs = k.apply(
+        &[&qkv_c, &qw_c, &kw_c, &rp_c, &ip_c, &params],
+        &Launch {
+            outputs: &[(&[ws, rows, pack_h, 128], Dtype::Bfloat16)],
+            grid: [32, total_h, rows],
+            threadgroup: [32, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
+}
+
+/// Fused sequence->modality permute + FP32 sigmoid gate on `out_seq [rows, hq, 128]` BF16 -> `[rows, hq * 128]` BF16!
+/// Eliminates `take_axis(&perm)` + `472 MB` FP32 cast + `sigmoid` + `multiply` + BF16 cast!
+/// Grid: `[32, hq, rows]`, TG: `[32, 1, 1]`.
+const SIGMOID_GATE_PERM_BF16_SRC: &str = r#"
+    uint lane  = thread_index_in_simdgroup;
+    uint h     = threadgroup_position_in_grid.y;
+    uint m_row = threadgroup_position_in_grid.z;
+    uint rows  = params[0];
+    uint hq    = params[1];
+    uint is_id = params[2];
+    if (h >= hq || m_row >= rows) return;
+
+    uint src_seq = (is_id != 0u) ? m_row : uint(perm[m_row]);
+    float gv = float(g[ulong(m_row) * ulong(hq) + ulong(h)]);
+    float gate = 1.0f / (1.0f + metal::exp(-gv));
+
+    const device bfloat4* in4 = (const device bfloat4*)out_seq;
+    device bfloat4* out4      = (device bfloat4*)gated;
+    ulong src_i = (ulong(src_seq) * ulong(hq) + ulong(h)) * 32ul + ulong(lane);
+    ulong dst_i = (ulong(m_row)   * ulong(hq) + ulong(h)) * 32ul + ulong(lane);
+    out4[dst_i] = bfloat4(float4(in4[src_i]) * gate);
+"#;
+
+pub fn fused_sigmoid_gate_perm_bf16(
+    out_seq_bf16: &Array, // [rows, hq, 128] bf16
+    g_bf16_or_f32: &Array, // [rows, hq] f32 or bf16 (cast to f32 if needed; tiny [14400, 64] = 3.6MB)
+    perm: &Array,          // [rows] i32
+    is_identity_perm: bool,
+) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "magi2_sigmoid_gate_perm_bf16_v1",
+            &["out_seq", "g", "perm", "params"],
+            &["gated"],
+            SIGMOID_GATE_PERM_BF16_SRC,
+            NO_FMA_HEADER,
+        )
+        .expect("create magi2_sigmoid_gate_perm_bf16_v1")
+    });
+    let oc = out_seq_bf16.contiguous()?;
+    let gc = g_bf16_or_f32.as_dtype(Dtype::Float32)?.contiguous()?;
+    let pc = perm.contiguous()?;
+    let rows = oc.shape()[0];
+    let hq = oc.shape()[1];
+    let params = Array::from_slice(
+        &[rows as u32, hq as u32, if is_identity_perm { 1u32 } else { 0u32 }],
+        &[3],
+    );
+    let outs = k.apply(
+        &[&oc, &gc, &pc, &params],
+        &Launch {
+            outputs: &[(&[rows, hq * 128], Dtype::Bfloat16)],
+            grid: [32, hq, rows],
+            threadgroup: [32, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
+}
+
+// ============================================================================
+// 2c. Per-Group-128 INT8 Quantized All-to-All Pack / Unpack (cuts TB5 wire +
+//     wrap memcpy traffic by 48.4% with FP32 scales, cos > 0.99995!)
+// ============================================================================
+
+/// Quantize `[ws, s, h_loc, D]` (already rank-first) OR `[s, ws, h_loc, D]` (fusing Ulysses
+/// seq->head transpose!) into `[ws, chunk_bytes]` uint8 where each rank's contiguous chunk is:
+///   `[int8_data: (s * h_loc * D) bytes | f32_scales: (s * h_loc * G * 4) bytes]`, `G = D / 128`.
+/// Both sections are 16-byte / 4-byte aligned and travel in ONE single `all_to_all`!
+/// Grid: `[32, ws * h_loc * G, s]`, TG: `[32, 1, 1]`.
+const A2A_QUANT_I8_SRC: &str = r#"
+    uint lane = thread_index_in_simdgroup; // 0..31 (4 elems/lane = 128 elems/group)
+    uint flat = threadgroup_position_in_grid.y; // 0..(ws * h_loc * G - 1)
+    uint si   = threadgroup_position_in_grid.z; // 0..(s - 1)
+
+    uint ws            = params[0];
+    uint s             = params[1];
+    uint h_loc         = params[2];
+    uint g_per_row     = params[3]; // D / 128
+    uint src_rank_first = params[4]; // 1: x is [ws, s, h_loc, D]; 0: x is [s, ws, h_loc, D]
+    if (si >= s || flat >= ws * h_loc * g_per_row) return;
+
+    uint g  = flat % g_per_row;
+    uint t1 = flat / g_per_row;
+    uint lh = t1 % h_loc;
+    uint r  = t1 / h_loc;
+
+    ulong src_grp;
+    if (src_rank_first != 0u) {
+        src_grp = ((ulong(r) * ulong(s) + ulong(si)) * ulong(h_loc) + ulong(lh)) * ulong(g_per_row) + ulong(g);
+    } else {
+        uint h_all = ws * h_loc;
+        uint h_in  = r * h_loc + lh;
+        src_grp = (ulong(si) * ulong(h_all) + ulong(h_in)) * ulong(g_per_row) + ulong(g);
+    }
+
+    const device bfloat4* x4 = (const device bfloat4*)x;
+    float4 v = float4(x4[src_grp * 32ul + ulong(lane)]);
+    float amax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+    float gmax = simd_max(amax);
+    float sc = max(gmax * (1.0f / 127.0f), 1e-8f);
+    float inv = 1.0f / sc;
+
+    ulong n_rows   = ulong(s) * ulong(h_loc);
+    ulong n_groups = n_rows * ulong(g_per_row);
+    ulong data_bytes  = n_groups * 128ul;
+    ulong chunk_bytes = data_bytes + n_groups * 4ul;
+    ulong dst_grp = (ulong(si) * ulong(h_loc) + ulong(lh)) * ulong(g_per_row) + ulong(g);
+
+    device uint8_t* r_base = packed + ulong(r) * chunk_bytes;
+    device char4* q4 = (device char4*)r_base;
+    q4[dst_grp * 32ul + ulong(lane)] = char4(int4(clamp(rint(v * inv), -127.0f, 127.0f)));
+    if (lane == 0u) {
+        device float* sc_ptr = (device float*)(r_base + data_bytes);
+        sc_ptr[dst_grp] = sc;
+    }
+"#;
+
+/// Dequantize `[ws, chunk_bytes]` uint8 back to BF16:
+/// - `dst_transpose_h2s == 0`: `[ws * s, h_loc, D]` BF16 (seq_to_head / attn a2a_in)
+/// - `dst_transpose_h2s == 1`: `[s, ws * h_loc, D]` BF16 (head_to_seq, fusing final transpose!)
+/// Grid: `[32, ws * h_loc * G, s]`, TG: `[32, 1, 1]`.
+const A2A_DEQUANT_I8_SRC: &str = r#"
+    uint lane = thread_index_in_simdgroup;
+    uint flat = threadgroup_position_in_grid.y;
+    uint si   = threadgroup_position_in_grid.z;
+
+    uint ws            = params[0];
+    uint s             = params[1];
+    uint h_loc         = params[2];
+    uint g_per_row     = params[3];
+    uint dst_trans_h2s = params[4];
+    if (si >= s || flat >= ws * h_loc * g_per_row) return;
+
+    uint g  = flat % g_per_row;
+    uint t1 = flat / g_per_row;
+    uint lh = t1 % h_loc;
+    uint r  = t1 / h_loc;
+
+    ulong n_rows   = ulong(s) * ulong(h_loc);
+    ulong n_groups = n_rows * ulong(g_per_row);
+    ulong data_bytes  = n_groups * 128ul;
+    ulong chunk_bytes = data_bytes + n_groups * 4ul;
+    ulong src_grp = (ulong(si) * ulong(h_loc) + ulong(lh)) * ulong(g_per_row) + ulong(g);
+
+    const device uint8_t* r_base = packed + ulong(r) * chunk_bytes;
+    const device char4* q4 = (const device char4*)r_base;
+    const device float* sc_ptr = (const device float*)(r_base + data_bytes);
+    float sc = sc_ptr[src_grp];
+    float4 qv = float4(q4[src_grp * 32ul + ulong(lane)]) * sc;
+
+    ulong dst_grp;
+    if (dst_trans_h2s != 0u) {
+        uint h_all = ws * h_loc;
+        uint h_out = r * h_loc + lh;
+        dst_grp = (ulong(si) * ulong(h_all) + ulong(h_out)) * ulong(g_per_row) + ulong(g);
+    } else {
+        dst_grp = ((ulong(r) * ulong(s) + ulong(si)) * ulong(h_loc) + ulong(lh)) * ulong(g_per_row) + ulong(g);
+    }
+
+    device bfloat4* out4 = (device bfloat4*)out;
+    out4[dst_grp * 32ul + ulong(lane)] = bfloat4(qv);
+"#;
+
+/// Pack & per-group-128 INT8 quantize BF16 tensor for Ulysses All-to-All (`D % 128 == 0`).
+/// - If `src_rank_first == true`: `x` has shape `[ws, s, h_loc, D]`
+/// - If `src_rank_first == false`: `x` has shape `[s, ws * h_loc, D]` (fuses `[1, 0, 2, 3]` transpose!)
+/// Returns `[ws, chunk_bytes]` `uint8` ready for `dist.all_to_all`.
+pub fn fused_a2a_quant_i8(
+    x_bf16: &Array,
+    ws: i32,
+    s: i32,
+    h_loc: i32,
+    d: i32,
+    src_rank_first: bool,
+) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "magi2_a2a_quant_i8_v1",
+            &["x", "params"],
+            &["packed"],
+            A2A_QUANT_I8_SRC,
+            "",
+        )
+        .expect("create magi2_a2a_quant_i8_v1")
+    });
+    assert_eq!(d % 128, 0, "fused_a2a_quant_i8 requires D % 128 == 0, got {d}");
+    let xc = x_bf16.contiguous()?;
+    let g_per_row = d / 128;
+    let n_groups = (s as i64) * (h_loc as i64) * (g_per_row as i64);
+    let chunk_bytes = (n_groups * 132) as i32;
+    let params = Array::from_slice(
+        &[
+            ws as u32,
+            s as u32,
+            h_loc as u32,
+            g_per_row as u32,
+            if src_rank_first { 1u32 } else { 0u32 },
+        ],
+        &[5],
+    );
+    let outs = k.apply(
+        &[&xc, &params],
+        &Launch {
+            outputs: &[(&[ws, chunk_bytes], Dtype::Uint8)],
+            grid: [32, ws * h_loc * g_per_row, s],
+            threadgroup: [32, 1, 1],
+            ints: &[],
+            dtypes: &[],
+            bools: &[],
+        },
+    )?;
+    Ok(outs.into_iter().next().unwrap())
+}
+
+/// Unpack & dequantize `[ws, chunk_bytes]` `uint8` returned by `dist.all_to_all` back to BF16:
+/// - `dst_transpose_h2s == false`: `[ws * s, h_loc, D]` BF16
+/// - `dst_transpose_h2s == true`:  `[s, ws * h_loc, D]` BF16 (fuses `head_to_seq` transpose!)
+pub fn fused_a2a_dequant_i8(
+    packed_u8: &Array,
+    ws: i32,
+    s: i32,
+    h_loc: i32,
+    d: i32,
+    dst_transpose_h2s: bool,
+) -> Result<Array, Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "magi2_a2a_dequant_i8_v1",
+            &["packed", "params"],
+            &["out"],
+            A2A_DEQUANT_I8_SRC,
+            "",
+        )
+        .expect("create magi2_a2a_dequant_i8_v1")
+    });
+    assert_eq!(d % 128, 0, "fused_a2a_dequant_i8 requires D % 128 == 0, got {d}");
+    let pc = packed_u8.contiguous()?;
+    let g_per_row = d / 128;
+    let out_shape: [i32; 3] = if dst_transpose_h2s {
+        [s, ws * h_loc, d]
+    } else {
+        [ws * s, h_loc, d]
+    };
+    let params = Array::from_slice(
+        &[
+            ws as u32,
+            s as u32,
+            h_loc as u32,
+            g_per_row as u32,
+            if dst_transpose_h2s { 1u32 } else { 0u32 },
+        ],
+        &[5],
+    );
+    let outs = k.apply(
+        &[&pc, &params],
+        &Launch {
+            outputs: &[(&out_shape, Dtype::Bfloat16)],
+            grid: [32, ws * h_loc * g_per_row, s],
+            threadgroup: [32, 1, 1],
             ints: &[],
             dtypes: &[],
             bools: &[],
@@ -685,6 +1421,194 @@ mod tests {
         mlx_rs::transforms::eval([&got, &ref_y])?;
         let max_diff = got.as_slice::<f32>().iter().zip(ref_y.as_slice::<f32>()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(max_diff == 0.0, "partial_rope expected 0-bit-diff, got {max_diff}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_fused_qkv_norm_rope_pack_and_gate_parity() -> Result<(), Exception> {
+        mlx_rs::random::seed(101)?;
+        let (rows, hq, hkv, d, ws) = (24i32, 16i32, 4i32, 128i32, 4i32);
+        let q_sz = hq * d;
+        let kv_sz = hkv * d;
+        let qkv = mlx_rs::random::normal::<f32>(&[rows, q_sz + 2 * kv_sz], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+        let qw = mlx_rs::random::normal::<f32>(&[3, d], None, None, None)?.add(Array::from_f32(1.0))?;
+        let kw = mlx_rs::random::normal::<f32>(&[3, d], None, None, None)?.add(Array::from_f32(1.0))?;
+        let rope = mlx_rs::random::normal::<f32>(&[rows, 96], None, None, None)?;
+        let g = mlx_rs::random::normal::<f32>(&[rows, hq], None, None, None)?;
+
+        // Non-trivial modality permutation (interleaved 0,1,2)
+        let mods: Vec<i32> = (0..rows).map(|i| i % 3).collect();
+        let mut idx: Vec<usize> = (0..rows as usize).collect();
+        idx.sort_by_key(|&i| mods[i]);
+        let perm_v: Vec<i32> = idx.iter().map(|&i| i as i32).collect();
+        let mut inv_v = vec![0i32; rows as usize];
+        let mut sizes = [0i32; 3];
+        for (np, &op) in idx.iter().enumerate() {
+            inv_v[op] = np as i32;
+            sizes[mods[op] as usize] += 1;
+        }
+        let perm = Array::from_slice(&perm_v, &[rows]);
+        let inv_perm = Array::from_slice(&inv_v, &[rows]);
+
+        // Reference path
+        let norm_ref = |x: &Array, w: &Array| -> Result<Array, Exception> {
+            let t = x.as_dtype(Dtype::Float32)?;
+            let ms = t.square()?.mean_axis(-1, true)?;
+            let n = t.multiply(&ms.add(Array::from_f32(1e-6))?.rsqrt()?)?;
+            let mut parts = Vec::new();
+            let mut off = 0i32;
+            for m in 0..3 {
+                let sz = sizes[m];
+                if sz > 0 {
+                    parts.push(n.index(off..(off + sz)).multiply(&w.index(m as i32))?);
+                    off += sz;
+                }
+            }
+            let refs: Vec<&Array> = parts.iter().collect();
+            concatenate_axis(&refs, 0)
+        };
+        let q_raw = qkv.index((.., ..q_sz)).reshape(&[rows, hq, d])?;
+        let k_raw = qkv.index((.., q_sz..(q_sz + kv_sz))).reshape(&[rows, hkv, d])?;
+        let v_raw = qkv.index((.., (q_sz + kv_sz)..)).reshape(&[rows, hkv, d])?;
+        let q_seq = norm_ref(&q_raw, &qw)?.take_axis(&inv_perm, 0)?;
+        let k_seq = norm_ref(&k_raw, &kw)?.take_axis(&inv_perm, 0)?;
+        let v_seq = v_raw.take_axis(&inv_perm, 0)?;
+        let q = fused_magi2_partial_rope(&q_seq, &rope)?;
+        let k = fused_magi2_partial_rope(&k_seq, &rope)?;
+        let hq_loc = hq / ws;
+        let hkv_loc = hkv / ws;
+        let pack_ref = concatenate_axis(
+            &[
+                &q.reshape(&[rows, ws, hq_loc, d])?,
+                &k.reshape(&[rows, ws, hkv_loc, d])?,
+                &v_seq.reshape(&[rows, ws, hkv_loc, d])?,
+            ],
+            2,
+        )?
+        .transpose_axes(&[1, 0, 2, 3])?
+        .as_dtype(Dtype::Float32)?
+        .contiguous()?;
+
+        let pack_got = fused_qkv_norm_rope_pack(&qkv, &qw, &kw, &rope, &inv_perm, &sizes, hq, hkv, ws, false)?
+            .as_dtype(Dtype::Float32)?
+            .contiguous()?;
+        mlx_rs::transforms::eval([&pack_ref, &pack_got])?;
+        let max_err = pack_got
+            .as_slice::<f32>()
+            .iter()
+            .zip(pack_ref.as_slice::<f32>())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err <= 2e-2, "fused_qkv_norm_rope_pack max_err={max_err}");
+
+        // Test fused_sigmoid_gate_perm_bf16
+        let out_seq = mlx_rs::random::normal::<f32>(&[rows, hq, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+        let gate_ref = out_seq
+            .take_axis(&perm, 0)?
+            .as_dtype(Dtype::Float32)?
+            .multiply(&sigmoid(&g)?.reshape(&[rows, hq, 1])?)?
+            .reshape(&[rows, hq * d])?
+            .as_dtype(Dtype::Bfloat16)?
+            .as_dtype(Dtype::Float32)?
+            .contiguous()?;
+        let gate_got = fused_sigmoid_gate_perm_bf16(&out_seq, &g, &perm, false)?
+            .as_dtype(Dtype::Float32)?
+            .contiguous()?;
+        mlx_rs::transforms::eval([&gate_ref, &gate_got])?;
+        let g_err = gate_got
+            .as_slice::<f32>()
+            .iter()
+            .zip(gate_ref.as_slice::<f32>())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(g_err <= 1e-2, "fused_sigmoid_gate_perm_bf16 max_err={g_err}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_fused_mhc_bf16_proj_sinkhorn_parity() -> Result<(), Exception> {
+        mlx_rs::random::seed(202)?;
+        let (t, c) = (32i32, 256i32);
+        let k = 4 * c;
+        let s = mlx_rs::random::normal::<f32>(&[t, 4, c], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+        let w = mlx_rs::random::normal::<f32>(&[24, k], None, None, None)?.multiply(Array::from_f32(0.02))?;
+        let bias = mlx_rs::random::normal::<f32>(&[24], None, None, None)?;
+
+        // Reference FP32 path
+        let s_f32 = s.reshape(&[t, k])?.as_dtype(Dtype::Float32)?;
+        let rms = s_f32.square()?.mean_axis(-1, true)?.add(Array::from_f32(1e-6))?.rsqrt()?;
+        let h_ref = s_f32.multiply(&rms)?.matmul(&w.t())?.add(&bias)?;
+        let (hp_r, ho_r, hr_r) = fused_mhc_sinkhorn_4x4(&h_ref)?;
+
+        // New zero-FP32-temp path: inv_rms(BF16) + BF16 NAX matmul + fused scale/bias/Sinkhorn
+        let s_flat = s.reshape(&[t, k])?;
+        let inv_rms = fused_bf16_row_inv_rms(&s_flat, 1e-6)?;
+        let raw_h = s_flat.matmul(&w.as_dtype(Dtype::Bfloat16)?.t())?;
+        let (hp_g, ho_g, hr_g) = fused_mhc_scale_bias_sinkhorn_4x4(&raw_h, &inv_rms, &bias)?;
+
+        let hp_r = hp_r.as_dtype(Dtype::Float32)?;
+        let hp_g = hp_g.as_dtype(Dtype::Float32)?;
+        let ho_r = ho_r.as_dtype(Dtype::Float32)?;
+        let ho_g = ho_g.as_dtype(Dtype::Float32)?;
+        let hr_r = hr_r.as_dtype(Dtype::Float32)?;
+        let hr_g = hr_g.as_dtype(Dtype::Float32)?;
+        mlx_rs::transforms::eval([&hp_r, &hp_g, &ho_r, &ho_g, &hr_r, &hr_g])?;
+
+        let md = |a: &Array, b: &Array| -> f32 {
+            a.as_slice::<f32>().iter().zip(b.as_slice::<f32>()).map(|(u, v)| (u - v).abs()).fold(0.0f32, f32::max)
+        };
+        let dp = md(&hp_r, &hp_g);
+        let do_ = md(&ho_r, &ho_g);
+        let dr = md(&hr_r, &hr_g);
+        assert!(dp < 1e-2 && do_ < 2e-2 && dr < 1e-2, "mhc bf16 proj parity diff: pre={dp} post={do_} res={dr}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_a2a_quant_dequant_i8_roundtrip() -> Result<(), Exception> {
+        mlx_rs::random::seed(303)?;
+        let (ws, s, h_loc, d) = (4i32, 32i32, 4i32, 512i32);
+
+        // 1. seq_to_head mode (src_rank_first=false -> dst_transpose_h2s=false)
+        let x_s2h = mlx_rs::random::normal::<f32>(&[s, ws * h_loc, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+        let ref_s2h = x_s2h
+            .reshape(&[s, ws, h_loc, d])?
+            .transpose_axes(&[1, 0, 2, 3])?
+            .reshape(&[ws * s, h_loc, d])?
+            .as_dtype(Dtype::Float32)?
+            .contiguous()?;
+        let pkt_s2h = fused_a2a_quant_i8(&x_s2h, ws, s, h_loc, d, false)?;
+        let got_s2h = fused_a2a_dequant_i8(&pkt_s2h, ws, s, h_loc, d, false)?
+            .as_dtype(Dtype::Float32)?
+            .contiguous()?;
+
+        // 2. head_to_seq mode (src_rank_first=true -> dst_transpose_h2s=true)
+        let x_h2s = mlx_rs::random::normal::<f32>(&[ws, s, h_loc, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+        let ref_h2s = x_h2s
+            .transpose_axes(&[1, 0, 2, 3])?
+            .reshape(&[s, ws * h_loc, d])?
+            .as_dtype(Dtype::Float32)?
+            .contiguous()?;
+        let pkt_h2s = fused_a2a_quant_i8(&x_h2s, ws, s, h_loc, d, true)?;
+        let got_h2s = fused_a2a_dequant_i8(&pkt_h2s, ws, s, h_loc, d, true)?
+            .as_dtype(Dtype::Float32)?
+            .contiguous()?;
+
+        mlx_rs::transforms::eval([&ref_s2h, &got_s2h, &ref_h2s, &got_h2s])?;
+        let cos = |a: &Array, b: &Array| -> f64 {
+            let av = a.as_slice::<f32>();
+            let bv = b.as_slice::<f32>();
+            let dot: f64 = av.iter().zip(bv).map(|(&u, &v)| (u as f64) * (v as f64)).sum();
+            let na: f64 = av.iter().map(|&u| (u as f64) * (u as f64)).sum::<f64>().sqrt();
+            let nb: f64 = bv.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+            dot / (na * nb + 1e-12)
+        };
+        let c1 = cos(&got_s2h, &ref_s2h);
+        let c2 = cos(&got_h2s, &ref_h2s);
+        eprintln!("[a2a INT8 roundtrip D={d}] cos_s2h={c1:.6} cos_h2s={c2:.6} bytes_ratio={:.3}",
+            (pkt_s2h.size() as f64) / ((x_s2h.size() * 2) as f64));
+        assert!(c1 > 0.9999, "a2a s2h INT8 cosine too low: {c1}");
+        assert!(c2 > 0.9999, "a2a h2s INT8 cosine too low: {c2}");
         Ok(())
     }
 }

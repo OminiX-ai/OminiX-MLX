@@ -21,11 +21,15 @@ use crate::{
     config::ArchConfig,
     dist::Dist,
     kernels::{
-        fused_magi2_partial_rope, fused_mhc_post_spread, fused_mhc_pre_mix,
-        fused_mhc_sinkhorn_4x4, fused_moe_combine_t, fused_moe_gather_scale, fused_swiglu7,
+        fused_bf16_row_inv_rms, fused_mhc_post_spread, fused_mhc_pre_mix,
+        fused_mhc_scale_bias_sinkhorn_4x4, fused_moe_combine_t, fused_moe_gather_scale,
+        fused_qkv_norm_rope_pack, fused_sigmoid_gate_perm_bf16, fused_swiglu7,
         fused_swiglu7_scaled,
     },
-    nvfp4::{nvfp4_gather_qmm, resolve_sol_keep_frac, sdpa_with_sinks_sol, RBA_NVFP4_INV_GAIN},
+    nvfp4::{
+        nvfp4_gather_qmm, resolve_sol_keep_frac, resolve_step0_sol_keep_frac,
+        sdpa_with_sinks_sol, RBA_NVFP4_INV_GAIN,
+    },
     safetensors_io::SafetensorsFile,
     sequence::{compute_fourier_rope_cpu, AUDIO, NUM_MODALITY, TEXT, VIDEO},
 };
@@ -65,13 +69,14 @@ fn rms_norm_unweighted(x: &Array, eps: f32, out_dtype: Dtype) -> Result<Array, E
 
 /// Modality-sorted forward context for this rank's rows `[start..end)`.
 pub struct ForwardContext {
-    pub perm: Array,         // [s_local] i32
-    pub inv_perm: Array,     // [s_local] i32
-    pub sizes: [i32; 3],     // [n_vid, n_aud, n_txt]
-    pub valid: i32,          // total valid tokens across all ranks
-    pub video_tokens: i32,   // leading video tokens [0..video_tokens) for Sol-Sage2 suffix pinning
-    pub rows_per_frame: i32, // spatial tokens per video latent frame (H_lat * W_lat)
-    pub step_idx: usize,     // current Euler step index (step 0 uses dense Sage2 for clean global layout)
+    pub perm: Array,            // [s_local] i32
+    pub inv_perm: Array,        // [s_local] i32
+    pub is_identity_perm: bool, // true when modality_local is already sorted (100% of T2V & I2V!)
+    pub sizes: [i32; 3],        // [n_vid, n_aud, n_txt]
+    pub valid: i32,             // total valid tokens across all ranks
+    pub video_tokens: i32,      // leading video tokens [0..video_tokens) for Sol-Sage2 suffix pinning
+    pub rows_per_frame: i32,    // spatial tokens per video latent frame (H_lat * W_lat)
+    pub step_idx: usize,        // current denoising step index
 }
 
 impl ForwardContext {
@@ -88,7 +93,11 @@ impl ForwardContext {
         let mut perm_i32 = Vec::with_capacity(s);
         let mut inv_i32 = vec![0i32; s];
         let mut sizes = [0i32; 3];
+        let mut is_identity_perm = true;
         for (new_pos, &orig_pos) in idx.iter().enumerate() {
+            if new_pos != orig_pos {
+                is_identity_perm = false;
+            }
             perm_i32.push(orig_pos as i32);
             inv_i32[orig_pos] = new_pos as i32;
             let m = modality_local[orig_pos] as usize;
@@ -99,6 +108,7 @@ impl ForwardContext {
         Self {
             perm: Array::from_slice(&perm_i32, &[s as i32]),
             inv_perm: Array::from_slice(&inv_i32, &[s as i32]),
+            is_identity_perm,
             sizes,
             valid: valid as i32,
             video_tokens: video_tokens as i32,
@@ -109,8 +119,9 @@ impl ForwardContext {
 }
 
 struct ModalityRmsNorm {
-    /// `[num_modality, dim]` FP32
-    weights: Vec<Array>,
+    /// `[num_modality, dim]` FP32 & BF16 (BF16 enables single-pass `mlx_rs::fast::rms_norm`!)
+    weights_f32: Vec<Array>,
+    weights_bf16: Vec<Array>,
     out_dtype: Option<Dtype>,
     eps: f32,
 }
@@ -127,20 +138,47 @@ impl ModalityRmsNorm {
             .load(key)?
             .as_dtype(Dtype::Float32)?
             .reshape(&[num_modality as i32, dim])?;
-        let mut weights = Vec::with_capacity(num_modality);
+        let mut weights_f32 = Vec::with_capacity(num_modality);
+        let mut weights_bf16 = Vec::with_capacity(num_modality);
         for m in 0..num_modality {
-            weights.push(w.index(m as i32));
+            let wm = w.index(m as i32).contiguous()?;
+            let wm_bf = wm.as_dtype(Dtype::Bfloat16)?;
+            mlx_rs::transforms::eval([&wm, &wm_bf])?;
+            weights_f32.push(wm);
+            weights_bf16.push(wm_bf);
         }
-        Ok(Self { weights, out_dtype, eps: 1e-6 })
+        Ok(Self { weights_f32, weights_bf16, out_dtype, eps: 1e-6 })
     }
 
     fn forward(&self, x: &Array, sizes: &[i32; 3]) -> Result<Array, Exception> {
         let target_dt = self.out_dtype.unwrap_or_else(|| x.dtype());
+        // Single-pass Metal `fast::rms_norm` (computes RMS in FP32 internally, 0 temp FP32 tensors!)
+        if x.dtype() == Dtype::Bfloat16 && target_dt == Dtype::Bfloat16 {
+            if self.weights_bf16.len() == 1 {
+                return mlx_rs::fast::rms_norm(x, &self.weights_bf16[0], self.eps);
+            }
+            let mut parts: Vec<Array> = Vec::with_capacity(3);
+            let mut off = 0i32;
+            for m in 0..3 {
+                let sz = sizes[m];
+                if sz > 0 {
+                    let slice = x.index(off..(off + sz));
+                    parts.push(mlx_rs::fast::rms_norm(&slice, &self.weights_bf16[m], self.eps)?);
+                    off += sz;
+                }
+            }
+            return if parts.len() == 1 {
+                Ok(parts.pop().unwrap())
+            } else {
+                let refs: Vec<&Array> = parts.iter().collect();
+                concatenate_axis(&refs, 0)
+            };
+        }
         let t = x.as_dtype(Dtype::Float32)?;
         let ms = t.square()?.mean_axis(-1, true)?;
         let normed = t.multiply(&ms.add(Array::from_f32(self.eps))?.rsqrt()?)?;
-        if self.weights.len() == 1 {
-            return normed.multiply(&self.weights[0])?.as_dtype(target_dt);
+        if self.weights_f32.len() == 1 {
+            return normed.multiply(&self.weights_f32[0])?.as_dtype(target_dt);
         }
         let mut parts: Vec<Array> = Vec::with_capacity(3);
         let mut off = 0i32;
@@ -148,7 +186,7 @@ impl ModalityRmsNorm {
             let sz = sizes[m];
             if sz > 0 {
                 let slice = normed.index(off..(off + sz));
-                parts.push(slice.multiply(&self.weights[m])?);
+                parts.push(slice.multiply(&self.weights_f32[m])?);
                 off += sz;
             }
         }
@@ -194,11 +232,34 @@ impl GroupedLinear {
         num_modality: usize,
         dtype: Dtype,
     ) -> Result<Self, Exception> {
+        Self::load_opt(raw, key, in_features, out_features, num_modality, dtype, true)
+    }
+
+    fn load_no_q8(
+        raw: &SafetensorsFile,
+        key: &str,
+        in_features: i32,
+        out_features: i32,
+        num_modality: usize,
+        dtype: Dtype,
+    ) -> Result<Self, Exception> {
+        Self::load_opt(raw, key, in_features, out_features, num_modality, dtype, false)
+    }
+
+    fn load_opt(
+        raw: &SafetensorsFile,
+        key: &str,
+        in_features: i32,
+        out_features: i32,
+        num_modality: usize,
+        dtype: Dtype,
+        allow_q8: bool,
+    ) -> Result<Self, Exception> {
         let w = raw
             .load(key)?
             .as_dtype(dtype)?
             .reshape(&[num_modality as i32, out_features, in_features])?;
-        let use_q8 = dtype == Dtype::Bfloat16 && dense_quant_bits() == 8 && in_features % 64 == 0;
+        let use_q8 = allow_q8 && dtype == Dtype::Bfloat16 && dense_quant_bits() == 8 && in_features % 64 == 0;
         let mut weights = Vec::with_capacity(num_modality);
         for m in 0..num_modality {
             let wm = w.index(m as i32);
@@ -240,15 +301,18 @@ struct Magi2Attention {
     num_heads_q: i32,
     num_heads_kv: i32,
     head_dim: i32,
+    #[allow(dead_code)]
     q_size: i32,
+    #[allow(dead_code)]
     kv_size: i32,
     pre_norm: ModalityRmsNorm,
     linear_g: GroupedLinear,
     linear_qkv: GroupedLinear,
     linear_proj: GroupedLinear,
     local_sinks: Array, // [H_q / world] bf16
-    q_norm: ModalityRmsNorm,
-    k_norm: ModalityRmsNorm,
+    q_norm_w: Array,    // [num_modality, head_dim] f32
+    k_norm_w: Array,    // [num_modality, head_dim] f32
+    is_boundary_layer: bool, // mm_layers (0, 1, 38, 39) stay 100% dense on Step 0
 }
 
 impl Magi2Attention {
@@ -257,6 +321,7 @@ impl Magi2Attention {
         prefix: &str,
         cfg: &ArchConfig,
         num_modality: usize,
+        is_boundary_layer: bool,
         dist: &Dist,
     ) -> Result<Self, Exception> {
         let hidden = cfg.hidden_size as i32;
@@ -271,6 +336,18 @@ impl Magi2Attention {
         let s_lo = (dist.rank() as i32) * h_loc;
         let local_sinks = sinks_all.index(s_lo..(s_lo + h_loc)).contiguous()?;
 
+        let q_norm_w = raw
+            .load(&format!("{prefix}.q_norm.weight"))?
+            .as_dtype(Dtype::Float32)?
+            .reshape(&[num_modality as i32, d])?
+            .contiguous()?;
+        let k_norm_w = raw
+            .load(&format!("{prefix}.k_norm.weight"))?
+            .as_dtype(Dtype::Float32)?
+            .reshape(&[num_modality as i32, d])?
+            .contiguous()?;
+        mlx_rs::transforms::eval([&q_norm_w, &k_norm_w])?;
+
         Ok(Self {
             num_heads_q: hq,
             num_heads_kv: hkv,
@@ -278,12 +355,14 @@ impl Magi2Attention {
             q_size,
             kv_size,
             pre_norm: ModalityRmsNorm::load(raw, &format!("{prefix}.pre_norm.weight"), hidden, num_modality, None)?,
-            linear_g: GroupedLinear::load(raw, &format!("{prefix}.linear_g.weight"), hidden, hq, num_modality, Dtype::Float32)?,
+            // BF16 NAX matmul (exact FP32 accum, avoids 354 MB FP32 x_n copy every layer!)
+            linear_g: GroupedLinear::load_no_q8(raw, &format!("{prefix}.linear_g.weight"), hidden, hq, num_modality, Dtype::Bfloat16)?,
             linear_qkv: GroupedLinear::load(raw, &format!("{prefix}.linear_qkv.weight"), hidden, q_size + 2 * kv_size, num_modality, Dtype::Bfloat16)?,
             linear_proj: GroupedLinear::load(raw, &format!("{prefix}.linear_proj.weight"), q_size, hidden, num_modality, Dtype::Bfloat16)?,
             local_sinks,
-            q_norm: ModalityRmsNorm::load(raw, &format!("{prefix}.q_norm.weight"), d, num_modality, Some(Dtype::Float32))?,
-            k_norm: ModalityRmsNorm::load(raw, &format!("{prefix}.k_norm.weight"), d, num_modality, Some(Dtype::Float32))?,
+            q_norm_w,
+            k_norm_w,
+            is_boundary_layer,
         })
     }
 
@@ -296,48 +375,40 @@ impl Magi2Attention {
         prof: bool,
     ) -> Result<Array, Exception> {
         let t0 = Instant::now();
-        let rows = x.shape()[0];
         let (hq, hkv, d) = (self.num_heads_q, self.num_heads_kv, self.head_dim);
+        let ws = dist.world() as i32;
+        let hq_loc = hq / ws;
+        let hkv_loc = hkv / ws;
+
         let x_n = self.pre_norm.forward(x, &ctx.sizes)?;
-        let g = self.linear_g.forward(&x_n.as_dtype(Dtype::Float32)?, &ctx.sizes)?;
+        let g = self.linear_g.forward(&x_n, &ctx.sizes)?;
         let qkv = self.linear_qkv.forward(&x_n, &ctx.sizes)?;
 
-        let q_raw = qkv.index((.., ..self.q_size)).reshape(&[rows, hq, d])?;
-        let k_raw = qkv.index((.., self.q_size..(self.q_size + self.kv_size))).reshape(&[rows, hkv, d])?;
-        let v_raw = qkv.index((.., (self.q_size + self.kv_size)..)).reshape(&[rows, hkv, d])?;
-
-        // Norms in modality order; RoPE & Ulysses attention in sequence order.
-        let q_seq = self.q_norm.forward(&q_raw, &ctx.sizes)?.take_axis(&ctx.inv_perm, 0)?;
-        let k_seq = self.k_norm.forward(&k_raw, &ctx.sizes)?.take_axis(&ctx.inv_perm, 0)?;
-        let v_seq = v_raw.take_axis(&ctx.inv_perm, 0)?;
-
-        let q = fused_magi2_partial_rope(&q_seq, rope)?;
-        let k = fused_magi2_partial_rope(&k_seq, rope)?;
+        // Single-pass fused Q/K FP32 RMSNorm + 96-dim Partial RoPE + modality->sequence unpermute +
+        // Ulysses All-to-All pack `[ws, rows, hq_loc + 2*hkv_loc, 128]`!
+        // Eliminates ~3.5 GB FP32/BF16 temps + transpose copy per layer!
+        let packed_send = fused_qkv_norm_rope_pack(
+            &qkv,
+            &self.q_norm_w,
+            &self.k_norm_w,
+            rope,
+            &ctx.inv_perm,
+            &ctx.sizes,
+            hq,
+            hkv,
+            ws,
+            ctx.is_identity_perm,
+        )?;
         let tp_qkv = if prof {
-            mlx_rs::transforms::eval([&q, &k, &v_seq, &g])?;
+            mlx_rs::transforms::eval([&packed_send, &g])?;
             t0.elapsed().as_secs_f64() * 1000.0
         } else { 0.0 };
 
         let t1 = Instant::now();
-        // Packed single-shot Ulysses CP all-to-all for [Q | K | V] (1 RDMA barrier instead of 3!)
-        let ws = dist.world() as i32;
-        let hq_loc = hq / ws;
-        let hkv_loc = hkv / ws;
-        let (q_h, k_h, v_h) = if ws > 1 {
-            let q4 = q.reshape(&[rows, ws, hq_loc, d])?;
-            let k4 = k.reshape(&[rows, ws, hkv_loc, d])?;
-            let v4 = v_seq.reshape(&[rows, ws, hkv_loc, d])?;
-            let packed = concatenate_axis(&[&q4, &k4, &v4], 2)?
-                .reshape(&[rows, ws * (hq_loc + 2 * hkv_loc), d])?;
-            let recv = dist.seq_to_head(&packed)?; // [S_all, hq_loc + 2*hkv_loc, d]
-            (
-                recv.index((.., ..hq_loc, ..)),
-                recv.index((.., hq_loc..(hq_loc + hkv_loc), ..)),
-                recv.index((.., (hq_loc + hkv_loc).., ..)),
-            )
-        } else {
-            (q, k, v_seq)
-        };
+        let recv = dist.all_to_all_rank_first(&packed_send)?;
+        let q_h = recv.index((.., ..hq_loc, ..));
+        let k_h = recv.index((.., hq_loc..(hq_loc + hkv_loc), ..));
+        let v_h = recv.index((.., (hq_loc + hkv_loc).., ..));
         let tp_a2a_in = if prof {
             mlx_rs::transforms::eval([&q_h, &k_h, &v_h])?;
             t1.elapsed().as_secs_f64() * 1000.0
@@ -351,11 +422,15 @@ impl Magi2Attention {
         let k_v = k_h.index(..valid).transpose_axes(&[1, 0, 2])?.reshape(&[1, hkv_loc, valid, d])?;
         let v_v = v_h.index(..valid).transpose_axes(&[1, 0, 2])?.reshape(&[1, hkv_loc, valid, d])?;
         let scale = (d as f32).powf(-0.5);
-        // Step 0 starts from pure Gaussian noise (zero spatial coherence for centroid routing):
-        // always run exact dense NAX-Sage2 on step 0 to establish global 3D structure cleanly,
-        // then engage Sol-Sage2 block-sparse attention on all subsequent steps!
+        // Step 0 starts from pure Gaussian noise: keep boundary mm_layers (0, 1, 38, 39) 100% dense
+        // to establish global scene layout, and allow high-keep Sol-Sage2 on middle MoE layers (2..37)
+        // once L0–L1 have established global text-conditioned structure.
         let sol_keep = if ctx.step_idx == 0 {
-            0.0
+            if self.is_boundary_layer {
+                0.0
+            } else {
+                resolve_step0_sol_keep_frac(valid)
+            }
         } else {
             resolve_sol_keep_frac(valid)
         };
@@ -393,13 +468,8 @@ impl Magi2Attention {
         } else { 0.0 };
 
         let t4 = Instant::now();
-        let gate = sigmoid(&g)?.reshape(&[rows, hq, 1])?;
-        let gated = out_seq
-            .take_axis(&ctx.perm, 0)?
-            .as_dtype(Dtype::Float32)?
-            .multiply(&gate)?
-            .reshape(&[rows, self.q_size])?
-            .as_dtype(Dtype::Bfloat16)?;
+        // Single-pass fused sequence->modality permute + FP32 sigmoid gate (0 FP32 full-tensor alloc!)
+        let gated = fused_sigmoid_gate_perm_bf16(&out_seq, &g, &ctx.perm, ctx.is_identity_perm)?;
         let out = self.linear_proj.forward(&gated, &ctx.sizes)?;
         if prof {
             out.eval()?;
@@ -650,12 +720,20 @@ impl MultiHeadNvfp4MoE {
                 out_c.eval()?;
                 tp_unp += tu.elapsed().as_secs_f64() * 1000.0;
             } else if chunk_sz < s_all {
-                // Materialize each MoE chunk immediately so temporary `gu`/`act` buffers are
-                // recycled inside MLX's cache instead of accumulating across all chunks!
-                out_c.eval()?;
+                // Double-buffered async_eval: overlap chunk `k` GPU execution with chunk `k+1`
+                // graph dispatch while waiting on `k-1` to bound temporary `gu`/`act` peak RAM!
+                mlx_rs::transforms::async_eval([&out_c])?;
+                if let Some(prev) = chunks.last() {
+                    prev.eval()?;
+                }
             }
             chunks.push(out_c);
             s0 = s1;
+        }
+        if !prof && chunk_sz < s_all {
+            if let Some(last) = chunks.last() {
+                last.eval()?;
+            }
         }
 
         let out_heads = if chunks.len() == 1 {
@@ -747,16 +825,20 @@ impl HyperConnection {
     ) -> Result<Self, Exception> {
         let out_dim = (2 * n + n * n) as i32;
         Ok(Self {
-            proj: GroupedLinear::load(raw, &format!("{prefix}.proj.weight"), (n * c) as i32, out_dim, num_modality, Dtype::Float32)?,
+            // BF16 NAX matmul (exact FP32 accum, eliminates 4.3 GB FP32 rms_norm temp twice/layer!)
+            proj: GroupedLinear::load_no_q8(raw, &format!("{prefix}.proj.weight"), (n * c) as i32, out_dim, num_modality, Dtype::Bfloat16)?,
             bias: raw.load(&format!("{prefix}.bias"))?.as_dtype(Dtype::Float32)?,
         })
     }
 
     fn pre(&self, s: &Array, ctx: &ForwardContext) -> Result<(Array, Array, Array), Exception> {
         let t = s.shape()[0];
-        let x = rms_norm_unweighted(&s.reshape(&[t, -1])?, 1e-6, Dtype::Float32)?;
-        let h = self.proj.forward(&x, &ctx.sizes)?.add(&self.bias)?;
-        let (h_pre, h_post, h_res) = fused_mhc_sinkhorn_4x4(&h)?;
+        let s_flat = s.reshape(&[t, -1])?;
+        // Linearity of RMSNorm: (s / rms(s)) @ W + b == (s @ W) * inv_rms(s) + b!
+        // Reads BF16 s directly with ZERO 1.42 GB FP32 cast/square/norm allocations!
+        let inv_rms = fused_bf16_row_inv_rms(&s_flat, 1e-6)?;
+        let raw_h = self.proj.forward(&s_flat, &ctx.sizes)?;
+        let (h_pre, h_post, h_res) = fused_mhc_scale_bias_sinkhorn_4x4(&raw_h, &inv_rms, &self.bias)?;
         let mixed = fused_mhc_pre_mix(s, &h_pre)?;
         Ok((h_post, h_res, mixed))
     }
@@ -874,7 +956,7 @@ impl TeaCacheState {
         let max_consec_skips = std::env::var("MAGI2_TEACACHE_MAX_CONSEC")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(1);
+            .unwrap_or(2);
         Self {
             threshold,
             max_consec_skips,
@@ -887,6 +969,10 @@ impl TeaCacheState {
             total_steps_run: 0,
             step_log: Vec::new(),
         }
+    }
+
+    pub fn last_was_skipped(&self) -> bool {
+        self.step_log.last().map(|&(_, _, s)| s).unwrap_or(false)
     }
 
     pub fn reset(&mut self) {
@@ -932,9 +1018,10 @@ impl Magi2Transformer {
         let n_layers = max_layers.unwrap_or(cfg.num_layers).min(cfg.num_layers);
         let mut layers = Vec::with_capacity(n_layers);
         for l in 0..n_layers {
-            let num_mod = if cfg.mm_layers.contains(&l) { NUM_MODALITY } else { 1 };
+            let is_mm = cfg.mm_layers.contains(&l);
+            let num_mod = if is_mm { NUM_MODALITY } else { 1 };
             let lp = format!("block.layers.{l}");
-            let attention = Magi2Attention::load(&shard1, &format!("{lp}.attention"), &cfg, num_mod, dist)?;
+            let attention = Magi2Attention::load(&shard1, &format!("{lp}.attention"), &cfg, num_mod, is_mm, dist)?;
             let mlp = if cfg.moe_config.moe_layers.contains(&l) {
                 let ep_path = dir.join("ep4").join(format!("layer_{l:02}_rank{}.safetensors", dist.rank()));
                 LayerMLP::MoE(Magi2MoELayer::load(&shard1, &ep_path, &format!("{lp}.mlp"), &cfg, dist)?)
@@ -1069,7 +1156,7 @@ impl Magi2Transformer {
 
         // PreAdapter: sort by modality, embed each contiguous modality slice, then overwrite [:, :time_dim]
         let ctx = ForwardContext::build(mod_loc, valid, video_tokens, rows_per_frame, step_idx);
-        let x_sorted = x_loc.take_axis(&ctx.perm, 0)?;
+        let x_sorted = if ctx.is_identity_perm { x_loc.clone() } else { x_loc.take_axis(&ctx.perm, 0)? };
         let mut emb_parts: Vec<Array> = Vec::with_capacity(3);
         let mut off = 0i32;
         if ctx.sizes[VIDEO as usize] > 0 {
@@ -1096,7 +1183,11 @@ impl Magi2Transformer {
 
         // Overwrite first `time_channel_dim` channels with `time_features` (in modality-sorted order!)
         let td = tf_loc.shape()[1];
-        let tf_sorted = tf_loc.take_axis(&ctx.perm, 0)?.as_dtype(Dtype::Bfloat16)?;
+        let tf_sorted = if ctx.is_identity_perm {
+            tf_loc.as_dtype(Dtype::Bfloat16)?
+        } else {
+            tf_loc.take_axis(&ctx.perm, 0)?.as_dtype(Dtype::Bfloat16)?
+        };
         let mut hidden = concatenate_axis(&[&tf_sorted, &hidden_sorted.index((.., td..))], 1)?;
 
         let prof = profile_enabled() && dist.is_main();
@@ -1123,12 +1214,20 @@ impl Magi2Transformer {
             }
 
             // Rank 0 makes the authoritative skip decision and broadcasts it to all ranks.
+            // Final 2 steps always stay full; a 2nd consecutive skip only fires in the flat
+            // middle plateau (`step_idx >= 3` and tighter `0.80 * threshold` budget).
             let skip_flag_r0 = if dist.is_main() {
                 let eligible = step_idx >= tc.min_step
                     && step_idx + 2 < total_steps
                     && tc.prev_residual.is_some()
-                    && tc.consec_skips < tc.max_consec_skips;
-                let do_skip = eligible && (tc.accum_rel_l1 + rel_l1 < tc.threshold);
+                    && tc.consec_skips < tc.max_consec_skips
+                    && (tc.consec_skips == 0 || step_idx >= 3);
+                let eff_thresh = if tc.consec_skips == 0 {
+                    tc.threshold
+                } else {
+                    tc.threshold * 0.80
+                };
+                let do_skip = eligible && (tc.accum_rel_l1 + rel_l1 < eff_thresh);
                 Some(Array::from_slice(&[if do_skip { 1i32 } else { 0i32 }], &[1]))
             } else {
                 None
@@ -1174,10 +1273,16 @@ impl Magi2Transformer {
             }
         } else {
             // Run all layers with async_eval per layer to bound peak activation memory
+            let trace0 = step_idx == 0
+                && std::env::var("MAGI2_TRACE_STEP0").map(|v| v == "1").unwrap_or(false);
             for (li, layer) in self.layers.iter().enumerate() {
+                let tl = Instant::now();
                 let p_this = prof && (li == 0 || li == 2 || li == 3);
                 hidden = layer.forward(&hidden, &rope, &ctx, dist, p_this)?;
                 mlx_rs::transforms::async_eval([&hidden])?;
+                if trace0 {
+                    eprintln!("[step0-r{}] L{:02} {:.0}ms", dist.rank(), li, tl.elapsed().as_secs_f64() * 1000.0);
+                }
             }
         }
 
@@ -1212,7 +1317,11 @@ impl Magi2Transformer {
             let refs: Vec<&Array> = out_parts.iter().collect();
             concatenate_axis(&refs, 0)?
         };
-        let out_seq = out_sorted.take_axis(&ctx.inv_perm, 0)?;
+        let out_seq = if ctx.is_identity_perm {
+            out_sorted
+        } else {
+            out_sorted.take_axis(&ctx.inv_perm, 0)?
+        };
         let gathered = dist.gather_rows(&out_seq)?;
         gathered.eval()?;
         Ok(gathered)
