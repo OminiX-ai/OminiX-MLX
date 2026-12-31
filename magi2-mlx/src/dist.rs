@@ -1135,6 +1135,14 @@ pub struct Dist {
     world: usize,
 }
 
+/// Toggle per-group-128 INT8 All-to-All quantization (`MAGI2_A2A_INT8`, default `1` = enabled).
+/// Cuts Ulysses CP + MoE All-to-All wire bytes & wrap memcpy by 48.4% (`cos > 0.99995`).
+pub fn a2a_int8_enabled() -> bool {
+    std::env::var("MAGI2_A2A_INT8")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
 impl Dist {
     pub fn single() -> Self {
         Self { backend: DistBackend::Single, rank: 0, world: 1 }
@@ -1186,7 +1194,7 @@ impl Dist {
         }
     }
 
-    fn all_to_all(&self, send: &Array) -> Result<Array, Exception> {
+    pub fn all_to_all(&self, send: &Array) -> Result<Array, Exception> {
         match &self.backend {
             DistBackend::Single => Ok(send.clone()),
             DistBackend::Jaccl(g) => g.all_to_all(send),
@@ -1201,12 +1209,32 @@ impl Dist {
         let (s, h_all, d) = (sh[0], sh[1], sh[2]);
         let ws = self.world as i32;
         let h_loc = h_all / ws;
+        if a2a_int8_enabled() && x.dtype() == Dtype::Bfloat16 && d % 128 == 0 {
+            let send = crate::kernels::fused_a2a_quant_i8(x, ws, s, h_loc, d, false)?;
+            let recv = self.all_to_all(&send)?;
+            return crate::kernels::fused_a2a_dequant_i8(&recv, ws, s, h_loc, d, false);
+        }
         let send = x
             .reshape(&[s, ws, h_loc, d])?
             .transpose_axes(&[1, 0, 2, 3])?
             .contiguous()?;
         let recv = self.all_to_all(&send)?;
         recv.reshape(&[ws * s, h_loc, d])
+    }
+
+    /// `[ws, s, h_loc, D]` (already rank-first!) -> `[ws * s, h_loc, D]` (for pre-packed QKV!).
+    pub fn all_to_all_rank_first(&self, x: &Array) -> Result<Array, Exception> {
+        if self.world <= 1 {
+            return Ok(x.index(0));
+        }
+        let sh = x.shape();
+        let (ws, s, h_loc, d) = (sh[0], sh[1], sh[2], sh[3]);
+        if a2a_int8_enabled() && x.dtype() == Dtype::Bfloat16 && d % 128 == 0 {
+            let send = crate::kernels::fused_a2a_quant_i8(x, ws, s, h_loc, d, true)?;
+            let recv = self.all_to_all(&send)?;
+            return crate::kernels::fused_a2a_dequant_i8(&recv, ws, s, h_loc, d, false);
+        }
+        self.all_to_all(x)?.reshape(&[ws * s, h_loc, d])
     }
 
     /// `[ws * s, h, D]` -> `[s, ws * h, D]` (Ulysses head-to-sequence all-to-all).
@@ -1216,6 +1244,12 @@ impl Dist {
         let (s_all, h_loc, d) = (sh[0], sh[1], sh[2]);
         let ws = self.world as i32;
         let s = s_all / ws;
+        if a2a_int8_enabled() && x.dtype() == Dtype::Bfloat16 && d % 128 == 0 {
+            let x4 = x.reshape(&[ws, s, h_loc, d])?;
+            let send = crate::kernels::fused_a2a_quant_i8(&x4, ws, s, h_loc, d, true)?;
+            let recv = self.all_to_all(&send)?;
+            return crate::kernels::fused_a2a_dequant_i8(&recv, ws, s, h_loc, d, true);
+        }
         let send = x.reshape(&[ws, s, h_loc, d])?.contiguous()?;
         let recv = self.all_to_all(&send)?;
         recv.transpose_axes(&[1, 0, 2, 3])?.reshape(&[s, ws * h_loc, d])

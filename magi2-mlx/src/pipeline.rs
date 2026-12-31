@@ -295,7 +295,57 @@ fn maybe_yield_between_steps(
     Ok(())
 }
 
-/// Run the full `0..steps` shifted Euler denoising loop across all ranks with I2V first-frame pinning
+/// Flow-matching ODE solver for the MAGI-2 denoising loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DenoiseSolver {
+    /// Standard 1st-order shifted Euler (`x_{k+1} = x_k - dt * v_k`).
+    #[default]
+    Euler,
+    /// Variable-step 2nd-order Adams-Bashforth multistep flow-matching solver (0 extra NFEs!).
+    /// Linearly extrapolates velocity from `(t_{k-1}, v_{k-1})` and `(t_k, v_k)` with stability-clamped
+    /// ratio `r = min(dt_k / (2 * dt_{k-1}), 0.5)`. Automatically falls back to 1st-order Euler on
+    /// step 0 and on/immediately after TeaCache-skipped steps so cache error is never amplified.
+    Ab2,
+}
+
+impl DenoiseSolver {
+    pub fn parse_opt(spec: Option<&str>, steps: usize) -> Self {
+        let raw = spec
+            .map(|s| s.to_string())
+            .or_else(|| std::env::var("MAGI2_SOLVER").ok())
+            .unwrap_or_else(|| "auto".to_string());
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "euler" | "1" | "first" => Self::Euler,
+            "ab2" | "dpm2m" | "2" | "second" => Self::Ab2,
+            _ => {
+                if steps <= 14 {
+                    Self::Ab2
+                } else {
+                    Self::Euler
+                }
+            }
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Euler => "euler",
+            Self::Ab2 => "ab2",
+        }
+    }
+}
+
+/// Compute variable-step AB2 extrapolation factor `r = clamp(dt_cur / (2 * dt_prev), 0.0, 0.5)`.
+#[inline]
+pub fn ab2_extrap_ratio(dt_cur: f32, dt_prev: f32) -> f32 {
+    if dt_prev <= 1e-8 || dt_cur <= 0.0 {
+        0.0
+    } else {
+        (dt_cur / (2.0 * dt_prev)).clamp(0.0, 0.5)
+    }
+}
+
+/// Run the full `0..steps` denoising loop across all ranks with I2V first-frame pinning
 /// and optional 4-Mac synchronized TeaCache. Returns `(video_latent, audio_latent, skipped_steps)`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_denoise_loop(
@@ -309,7 +359,8 @@ pub fn run_denoise_loop(
     steps: usize,
     teacache_thresh: f32,
 ) -> Result<(Array, Array, usize), Exception> {
-    let (v, a, skipped, _yield_ms) = run_denoise_loop_with_yield(
+    let solver = DenoiseSolver::parse_opt(None, steps);
+    let (v, a, skipped, _yield_ms) = run_denoise_loop_with_opts(
         model,
         cfg,
         dist,
@@ -319,6 +370,7 @@ pub fn run_denoise_loop(
         first_frame,
         steps,
         teacache_thresh,
+        solver,
         None,
     )?;
     Ok((v, a, skipped))
@@ -332,11 +384,43 @@ pub fn run_denoise_loop_with_yield(
     cfg: &Magi2Config,
     dist: &Dist,
     seq: &Magi2Sequence,
+    video: Array,
+    audio: Array,
+    first_frame: Option<&Array>,
+    steps: usize,
+    teacache_thresh: f32,
+    yield_cfg: Option<&StepYieldConfig>,
+) -> Result<(Array, Array, usize, u64), Exception> {
+    let solver = DenoiseSolver::parse_opt(None, steps);
+    run_denoise_loop_with_opts(
+        model,
+        cfg,
+        dist,
+        seq,
+        video,
+        audio,
+        first_frame,
+        steps,
+        teacache_thresh,
+        solver,
+        yield_cfg,
+    )
+}
+
+/// Full denoising loop with explicit [`DenoiseSolver`] (`Euler` or 2nd-order `Ab2`) and optional
+/// OASP cooperative step-level GPU yield.
+#[allow(clippy::too_many_arguments)]
+pub fn run_denoise_loop_with_opts(
+    model: &Magi2Transformer,
+    cfg: &Magi2Config,
+    dist: &Dist,
+    seq: &Magi2Sequence,
     mut video: Array,
     mut audio: Array,
     first_frame: Option<&Array>,
     steps: usize,
     teacache_thresh: f32,
+    solver: DenoiseSolver,
     yield_cfg: Option<&StepYieldConfig>,
 ) -> Result<(Array, Array, usize, u64), Exception> {
     let ec = &cfg.evaluation_config;
@@ -351,6 +435,11 @@ pub fn run_denoise_loop_with_yield(
         None
     };
     let mut total_yielded_ms = 0u64;
+    let mut prev_v_vel: Option<Array> = None;
+    let mut prev_a_vel: Option<Array> = None;
+    let mut prev_dt_v = 0.0f32;
+    let mut prev_dt_a = 0.0f32;
+    let mut prev_was_skipped = false;
 
     for step in 0..steps {
         if let Some(yc) = yield_cfg {
@@ -388,18 +477,50 @@ pub fn run_denoise_loop_with_yield(
 
         let dt_v = video_ts[step] - video_ts[step + 1];
         let dt_a = audio_ts[step] - audio_ts[step + 1];
-        video = video.subtract(&v_vel.multiply(Array::from_f32(dt_v))?)?;
+        let cur_skipped = tc_state.as_ref().map(|t| t.last_was_skipped()).unwrap_or(false);
+        let use_ab2 = solver == DenoiseSolver::Ab2
+            && !cur_skipped
+            && !prev_was_skipped
+            && prev_v_vel.is_some();
+
+        let (v_eff, a_eff) = if use_ab2 {
+            let rv = ab2_extrap_ratio(dt_v, prev_dt_v);
+            let ra = ab2_extrap_ratio(dt_a, prev_dt_a);
+            let pv = prev_v_vel.as_ref().unwrap();
+            let pa = prev_a_vel.as_ref().unwrap();
+            let ve = v_vel
+                .multiply(Array::from_f32(1.0 + rv))?
+                .subtract(&pv.multiply(Array::from_f32(rv))?)?;
+            let ae = a_vel
+                .multiply(Array::from_f32(1.0 + ra))?
+                .subtract(&pa.multiply(Array::from_f32(ra))?)?;
+            (ve, ae)
+        } else {
+            (v_vel.clone(), a_vel.clone())
+        };
+
+        video = video.subtract(&v_eff.multiply(Array::from_f32(dt_v))?)?;
         if let Some(ff) = first_frame {
             video = concatenate_axis(&[ff, &video.index((.., 1.., .., ..))], 1)?;
         }
-        audio = audio.subtract(&a_vel.multiply(Array::from_f32(dt_a))?)?;
-        mlx_rs::transforms::eval([&video, &audio])?;
+        audio = audio.subtract(&a_eff.multiply(Array::from_f32(dt_a))?)?;
+        if solver == DenoiseSolver::Ab2 {
+            mlx_rs::transforms::eval([&video, &audio, &v_vel, &a_vel])?;
+            prev_v_vel = Some(v_vel);
+            prev_a_vel = Some(a_vel);
+            prev_dt_v = dt_v;
+            prev_dt_a = dt_a;
+            prev_was_skipped = cur_skipped;
+        } else {
+            mlx_rs::transforms::eval([&video, &audio])?;
+        }
 
         if dist.is_main() {
             eprintln!(
-                "[magi2-denoise] step {}/{} in {:.2}s",
+                "[magi2-denoise] step {}/{} ({}) in {:.2}s",
                 step + 1,
                 steps,
+                if use_ab2 { "ab2" } else { "euler" },
                 t_step.elapsed().as_secs_f64()
             );
         }
@@ -646,7 +767,43 @@ pub fn decode_and_mux_with_opts(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_oasp_state_busy;
+    use super::{ab2_extrap_ratio, parse_oasp_state_busy, DenoiseSolver};
+    use crate::sequence::shift_schedule;
+
+    #[test]
+    fn ab2_beats_euler_on_curved_shifted_flow_ode() {
+        let integrate = |steps: usize, use_ab2: bool| -> f32 {
+            let ts = shift_schedule(steps, 7.0);
+            let mut x = 0.0f32;
+            let mut prev_v = 0.0f32;
+            let mut prev_dt = 0.0f32;
+            for k in 0..steps {
+                let t = ts[k];
+                let dt = ts[k] - ts[k + 1];
+                let v = -3.0 * t * t;
+                let v_eff = if use_ab2 && k > 0 {
+                    let r = ab2_extrap_ratio(dt, prev_dt);
+                    (1.0 + r) * v - r * prev_v
+                } else {
+                    v
+                };
+                x -= dt * v_eff;
+                prev_v = v;
+                prev_dt = dt;
+            }
+            (x - 1.0).abs()
+        };
+        let err_euler_16 = integrate(16, false);
+        let err_ab2_12 = integrate(12, true);
+        assert!(
+            err_ab2_12 < err_euler_16,
+            "12-step AB2 ({err_ab2_12:.5}) should beat 16-step Euler ({err_euler_16:.5})"
+        );
+        assert_eq!(DenoiseSolver::parse_opt(Some("euler"), 12), DenoiseSolver::Euler);
+        assert_eq!(DenoiseSolver::parse_opt(Some("ab2"), 16), DenoiseSolver::Ab2);
+        assert_eq!(DenoiseSolver::parse_opt(Some("auto"), 12), DenoiseSolver::Ab2);
+        assert_eq!(DenoiseSolver::parse_opt(Some("auto"), 16), DenoiseSolver::Euler);
+    }
 
     #[test]
     fn parse_oasp_state_counts_from_http_response() {
