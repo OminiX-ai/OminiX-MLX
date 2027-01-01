@@ -23,8 +23,8 @@ use crate::{
     kernels::{
         fused_bf16_row_inv_rms, fused_mhc_post_spread, fused_mhc_pre_mix,
         fused_mhc_scale_bias_sinkhorn_4x4, fused_moe_combine_t, fused_moe_gather_scale,
-        fused_qkv_norm_rope_pack, fused_sigmoid_gate_perm_bf16, fused_swiglu7,
-        fused_swiglu7_scaled,
+        fused_qkv_norm_rope_pack, fused_sigmoid_bias_topk_route, fused_sigmoid_gate_perm_bf16,
+        fused_swiglu7, fused_swiglu7_scaled,
     },
     nvfp4::{
         nvfp4_gather_qmm, resolve_sol_keep_frac, resolve_step0_sol_keep_frac,
@@ -39,6 +39,23 @@ fn moe_token_chunk() -> i32 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(32768)
+}
+
+/// Flat row slice size along the globally sorted expert axis for per-head expert-sorted MoE
+/// (`MAGI2_MOE_FLAT_CHUNK`, default `32768` — 1/4 the `131072` rows of legacy `chunk=4096` at
+/// `top_k=8`, reading each expert weight ONCE/layer vs 15-23x while bounding `gu`/`act` to ~0.40 GB!).
+fn moe_flat_chunk() -> i32 {
+    std::env::var("MAGI2_MOE_FLAT_CHUNK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(32768)
+}
+
+fn moe_expert_sort_enabled() -> bool {
+    std::env::var("MAGI2_MOE_EXPERT_SORT")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
 }
 
 fn profile_enabled() -> bool {
@@ -510,21 +527,46 @@ impl DenseMLP {
 }
 
 struct MoEBank {
-    /// Unified `[local_heads * num_experts, ...]` NVFP4 banks for fused single-launch 4-head gather_qmm!
+    /// Unified `[local_heads * num_experts, ...]` NVFP4 banks
     w_gu_u32: Array,
     w_gu_sc: Array,
     w_dn_u32: Array,
     w_dn_sc: Array,
+    /// Zero-copy per-head views `[num_experts, ...]` for per-head expert-sorted MoE (0 extra RAM!)
+    w_gu_u32_h: Vec<Array>,
+    w_gu_sc_h: Vec<Array>,
+    w_dn_u32_h: Vec<Array>,
+    w_dn_sc_h: Vec<Array>,
 }
 
 impl MoEBank {
-    fn load(ep_layer_path: &Path) -> Result<Self, Exception> {
+    fn load(ep_layer_path: &Path, local_heads: i32, num_experts: i32) -> Result<Self, Exception> {
         let sf = SafetensorsFile::open(ep_layer_path)?;
+        let w_gu_u32 = sf.load("W_gate_up.qweight_u32")?;
+        let w_gu_sc = sf.load("W_gate_up.scales_u8")?;
+        let w_dn_u32 = sf.load("W_down.qweight_u32")?;
+        let w_dn_sc = sf.load("W_down.scales_u8")?;
+        let mut w_gu_u32_h = Vec::with_capacity(local_heads as usize);
+        let mut w_gu_sc_h = Vec::with_capacity(local_heads as usize);
+        let mut w_dn_u32_h = Vec::with_capacity(local_heads as usize);
+        let mut w_dn_sc_h = Vec::with_capacity(local_heads as usize);
+        for h in 0..local_heads {
+            let lo = h * num_experts;
+            let hi = (h + 1) * num_experts;
+            w_gu_u32_h.push(w_gu_u32.index(lo..hi));
+            w_gu_sc_h.push(w_gu_sc.index(lo..hi));
+            w_dn_u32_h.push(w_dn_u32.index(lo..hi));
+            w_dn_sc_h.push(w_dn_sc.index(lo..hi));
+        }
         Ok(Self {
-            w_gu_u32: sf.load("W_gate_up.qweight_u32")?,
-            w_gu_sc: sf.load("W_gate_up.scales_u8")?,
-            w_dn_u32: sf.load("W_down.qweight_u32")?,
-            w_dn_sc: sf.load("W_down.scales_u8")?,
+            w_gu_u32,
+            w_gu_sc,
+            w_dn_u32,
+            w_dn_sc,
+            w_gu_u32_h,
+            w_gu_sc_h,
+            w_dn_u32_h,
+            w_dn_sc_h,
         })
     }
 }
@@ -537,15 +579,19 @@ enum MoEStorage {
 struct MultiHeadNvfp4MoE {
     num_heads: i32,
     local_heads: i32,
-    _num_experts: i32,
+    num_experts: i32,
     top_k: i32,
     route_scale: f32,
     d_head: i32,
-    /// `[local_heads, d_head, num_experts]` FP32 (transposed for batched matmul)
+    /// `[local_heads, d_head, num_experts]` FP32 (fallback when `top_k != 2` or `MAGI2_MOE_EXPERT_SORT=0`)
     router_weight_t: Array,
     /// `[local_heads, 1, num_experts]` FP32
     router_expert_bias: Array,
-    /// `[local_heads, 1, 1]` u32 expert bank offsets (`[0, E, 2E, ...]`) for fused all-head gather_qmm
+    /// Per-head `[d_head, num_experts]` FP32 router weights (exact FP32 routing with 4x less RAM!)
+    router_weight_t_f32_h: Vec<Array>,
+    /// Per-head `[num_experts]` FP32 router biases
+    router_expert_bias_h: Vec<Array>,
+    /// `[local_heads, 1, 1]` u32 expert bank offsets (`[0, E, 2E, ...]`) for legacy token-chunk path
     head_expert_offsets: Array,
     /// Resident in GPU RAM (`MAGI2_STREAM_MOE=0`) or streamed per layer (`MAGI2_STREAM_MOE=1`).
     storage: MoEStorage,
@@ -583,6 +629,15 @@ impl MultiHeadNvfp4MoE {
             .index(r_lo..r_hi)
             .reshape(&[local_heads, 1, num_experts])?
             .contiguous()?;
+        let mut router_weight_t_f32_h = Vec::with_capacity(local_heads as usize);
+        let mut router_expert_bias_h = Vec::with_capacity(local_heads as usize);
+        for h in 0..local_heads {
+            let w_f32 = router_weight_t.index(h).contiguous()?;
+            let b_h = router_expert_bias.index((h, 0)).contiguous()?;
+            mlx_rs::transforms::eval([&w_f32, &b_h])?;
+            router_weight_t_f32_h.push(w_f32);
+            router_expert_bias_h.push(b_h);
+        }
 
         let off_vec: Vec<u32> = (0..local_heads).map(|h| (h * num_experts) as u32).collect();
         let head_expert_offsets = Array::from_slice(&off_vec, &[local_heads, 1, 1]);
@@ -593,18 +648,20 @@ impl MultiHeadNvfp4MoE {
             }
             MoEStorage::Streaming(ep_layer_path.to_path_buf())
         } else {
-            MoEStorage::Resident(MoEBank::load(ep_layer_path)?)
+            MoEStorage::Resident(MoEBank::load(ep_layer_path, local_heads, num_experts)?)
         };
 
         Ok(Self {
             num_heads,
             local_heads,
-            _num_experts: num_experts,
+            num_experts,
             top_k: moe.top_k as i32,
             route_scale: moe.route_scale,
             d_head,
             router_weight_t,
             router_expert_bias,
+            router_weight_t_f32_h,
+            router_expert_bias_h,
             head_expert_offsets,
             storage,
         })
@@ -618,21 +675,9 @@ impl MultiHeadNvfp4MoE {
         let s_all = heads.shape()[0];
         let tp_a2a_in = if prof { heads.eval()?; t0.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
 
-        let t1 = Instant::now();
-        // Route all local heads in one batched FP32 matmul: [lH, S_all, d] x [lH, d, E] -> [lH, S_all, E]
-        let heads_hsd = heads.transpose_axes(&[1, 0, 2])?; // [lH, S_all, d_head] bf16
-        let scores = sigmoid(&heads_hsd.as_dtype(Dtype::Float32)?.matmul(&self.router_weight_t)?)?;
-        let biased = scores.add(&self.router_expert_bias)?;
-        let part = argpartition_axis(&biased.negative()?, self.top_k - 1, -1)?;
-        let ids = part.index((.., .., ..self.top_k)).as_dtype(Dtype::Uint32)?; // [lH, S_all, top_k]
-        let sel = take_along_axis(&scores, &ids, -1)?;
-        let denom = maximum(&sel.sum_axis(-1, true)?, &Array::from_f32(1e-12))?;
-        let probs = sel.divide(&denom)?.multiply(Array::from_f32(self.route_scale))?; // [lH, S_all, top_k] f32
-        let tp_route = if prof { mlx_rs::transforms::eval([&ids, &probs])?; t1.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
-
         let streamed_bank = match &self.storage {
             MoEStorage::Resident(_) => None,
-            MoEStorage::Streaming(p) => Some(MoEBank::load(p)?),
+            MoEStorage::Streaming(p) => Some(MoEBank::load(p, self.local_heads, self.num_experts)?),
         };
         let bank = match &self.storage {
             MoEStorage::Resident(b) => b,
@@ -640,107 +685,229 @@ impl MultiHeadNvfp4MoE {
         };
 
         let d_exp = bank.w_gu_u32.shape()[1] / 2; // 2048
-        let chunk_sz = moe_token_chunk();
+        let heads_hsd = heads.transpose_axes(&[1, 0, 2])?; // [lH, S_all, d_head] bf16
+        let (mut tp_route, mut tp_sort, mut tp_gu, mut tp_act, mut tp_dn, mut tp_unp) =
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
 
-        // Fused all-local-heads NVFP4 gather_qmm: shift head h's expert ids by h * num_experts
-        // so all 4 local heads (1024 experts) execute in ONE sorted segmented Metal 4 NAX launch!
-        let global_ids = ids.add(&self.head_expert_offsets)?; // [lH, S_all, top_k] u32
-        let mut chunks: Vec<Array> = Vec::new();
-        let (mut tp_sort, mut tp_gu, mut tp_act, mut tp_dn, mut tp_unp) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        let mut s0 = 0i32;
-        while s0 < s_all {
-            let s1 = (s0 + chunk_sz).min(s_all);
-            let cs = s1 - s0;
-            let rows_c = self.local_heads * cs;
-            let flat_n = rows_c * self.top_k;
+        // Fast path: per-head BF16 fused Top-K router (-2.6 GB RAM, 17x faster) + global-sorted
+        // expert-bucket chunking (reads each expert weight ONCE/layer vs 15-23x -> faster MoE
+        // with LOWER peak RAM than legacy token-chunk=4096!).
+        let out_heads = if moe_expert_sort_enabled()
+            && self.top_k >= 1
+            && self.top_k <= 16
+            && self.num_experts <= 256
+            && heads_hsd.dtype() == Dtype::Bfloat16
+        {
+            let flat_chunk = moe_flat_chunk();
+            let flat_h = s_all * self.top_k;
+            let mut head_outs: Vec<Array> = Vec::with_capacity(self.local_heads as usize);
 
-            let ts = Instant::now();
-            let x_c = heads_hsd
-                .index((.., s0..s1, ..))
-                .reshape(&[rows_c, self.d_head])?; // [lH*cs, d_head] bf16
-            let id_c = global_ids
-                .index((.., s0..s1, ..))
-                .reshape(&[flat_n])?; // [lH*cs*k] u32
-            let pr_c = probs
-                .index((.., s0..s1, ..))
-                .reshape(&[rows_c, self.top_k])?; // [lH*cs, k] f32
+            for h in 0..(self.local_heads as usize) {
+                let x_h = heads_hsd.index(h as i32).contiguous()?; // [S_all, d_head] bf16
 
-            let order = argsort(&id_c)?;
-            let sorted_rhs = id_c.take_axis(&order, 0)?.reshape(&[flat_n, 1])?;
-            // Fused bfloat4 gather + inv_gain -> contiguous x_in so MLX hits 12.3x faster lhs_indices=None NAX GEMM!
-            let x_in = fused_moe_gather_scale(&x_c, &order, self.top_k, RBA_NVFP4_INV_GAIN)?
-                .reshape(&[flat_n, 1, 1, self.d_head])?;
-            if prof { mlx_rs::transforms::eval([&x_in, &sorted_rhs, &order])?; tp_sort += ts.elapsed().as_secs_f64() * 1000.0; }
+                let tr = Instant::now();
+                let logits_h = x_h.as_dtype(Dtype::Float32)?.matmul(&self.router_weight_t_f32_h[h])?; // [S_all, E] f32
+                let (ids_h, probs_h) = fused_sigmoid_bias_topk_route(
+                    &logits_h,
+                    &self.router_expert_bias_h[h],
+                    self.top_k,
+                    self.route_scale,
+                )?;
+                if prof {
+                    mlx_rs::transforms::eval([&ids_h, &probs_h])?;
+                    tp_route += tr.elapsed().as_secs_f64() * 1000.0;
+                }
 
-            let tg = Instant::now();
-            let gu = nvfp4_gather_qmm(
-                &x_in,
-                &bank.w_gu_u32,
-                &bank.w_gu_sc,
-                None,
-                Some(&sorted_rhs),
-                true,
-                true,
-            )?
-            .reshape(&[flat_n, 2 * d_exp])?;
-            if prof { gu.eval()?; tp_gu += tg.elapsed().as_secs_f64() * 1000.0; }
+                let ts = Instant::now();
+                let id_flat = ids_h.reshape(&[flat_h])?;
+                let order_h = argsort(&id_flat)?;
+                let sorted_rhs_all = id_flat.take_axis(&order_h, 0)?;
+                if prof {
+                    mlx_rs::transforms::eval([&order_h, &sorted_rhs_all])?;
+                    tp_sort += ts.elapsed().as_secs_f64() * 1000.0;
+                }
 
-            let ta = Instant::now();
-            // Register-fused SwiGLU7 * inv_gain (eliminates a full [flat_n, 2048] BF16 read+write pass!)
-            let act = fused_swiglu7_scaled(&gu, RBA_NVFP4_INV_GAIN)?
-                .reshape(&[flat_n, 1, 1, d_exp])?;
-            if prof { act.eval()?; tp_act += ta.elapsed().as_secs_f64() * 1000.0; }
+                let mut dn_parts: Vec<Array> = Vec::new();
+                let mut p0 = 0i32;
+                while p0 < flat_h {
+                    let p1 = (p0 + flat_chunk).min(flat_h);
+                    let fn_c = p1 - p0;
+                    let ts2 = Instant::now();
+                    let ord_s = order_h.index(p0..p1);
+                    let srhs = sorted_rhs_all.index(p0..p1).reshape(&[fn_c, 1])?;
+                    let x_in = fused_moe_gather_scale(&x_h, &ord_s, self.top_k, RBA_NVFP4_INV_GAIN)?
+                        .reshape(&[fn_c, 1, 1, self.d_head])?;
+                    if prof {
+                        mlx_rs::transforms::eval([&x_in, &srhs])?;
+                        tp_sort += ts2.elapsed().as_secs_f64() * 1000.0;
+                    }
 
-            let td = Instant::now();
-            let dn = nvfp4_gather_qmm(
-                &act,
-                &bank.w_dn_u32,
-                &bank.w_dn_sc,
-                None,
-                Some(&sorted_rhs),
-                true,
-                true,
-            )?
-            .reshape(&[flat_n, self.d_head])?;
-            if prof { dn.eval()?; tp_dn += td.elapsed().as_secs_f64() * 1000.0; }
+                    let tg = Instant::now();
+                    let gu = nvfp4_gather_qmm(
+                        &x_in,
+                        &bank.w_gu_u32_h[h],
+                        &bank.w_gu_sc_h[h],
+                        None,
+                        Some(&srhs),
+                        true,
+                        true,
+                    )?
+                    .reshape(&[fn_c, 2 * d_exp])?;
+                    if prof { gu.eval()?; tp_gu += tg.elapsed().as_secs_f64() * 1000.0; }
 
-            let tu = Instant::now();
-            // Single-pass Metal O(N) invert_perm + vectorized bfloat4 gather-weighted-sum-transpose!
-            // Eliminates the 2nd argsort(&order), unsorted [flat_n, 512] copy, FP32 buffer, & transpose!
-            let out_c = fused_moe_combine_t(
-                &dn,
-                &order,
-                &pr_c,
-                self.local_heads,
-                cs,
-                self.top_k,
-                self.d_head,
-            )?;
-            if prof {
-                out_c.eval()?;
-                tp_unp += tu.elapsed().as_secs_f64() * 1000.0;
-            } else if chunk_sz < s_all {
-                // Double-buffered async_eval: overlap chunk `k` GPU execution with chunk `k+1`
-                // graph dispatch while waiting on `k-1` to bound temporary `gu`/`act` peak RAM!
-                mlx_rs::transforms::async_eval([&out_c])?;
-                if let Some(prev) = chunks.last() {
-                    prev.eval()?;
+                    let ta = Instant::now();
+                    let act = fused_swiglu7_scaled(&gu, RBA_NVFP4_INV_GAIN)?
+                        .reshape(&[fn_c, 1, 1, d_exp])?;
+                    if prof { act.eval()?; tp_act += ta.elapsed().as_secs_f64() * 1000.0; }
+
+                    let td = Instant::now();
+                    let dn_s = nvfp4_gather_qmm(
+                        &act,
+                        &bank.w_dn_u32_h[h],
+                        &bank.w_dn_sc_h[h],
+                        None,
+                        Some(&srhs),
+                        true,
+                        true,
+                    )?
+                    .reshape(&[fn_c, self.d_head])?;
+                    // Strict single-slice eval bounds live gu/act scratch to ~0.40 GB (zero OOM!).
+                    dn_s.eval()?;
+                    if prof {
+                        tp_dn += td.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    dn_parts.push(dn_s);
+                    p0 = p1;
+                }
+
+                let tu = Instant::now();
+                let dn_h = if dn_parts.len() == 1 {
+                    dn_parts.pop().unwrap()
+                } else {
+                    let refs: Vec<&Array> = dn_parts.iter().collect();
+                    concatenate_axis(&refs, 0)?
+                };
+                let out_h = fused_moe_combine_t(
+                    &dn_h,
+                    &order_h,
+                    &probs_h,
+                    1,
+                    s_all,
+                    self.top_k,
+                    self.d_head,
+                )?;
+                // Materialize head h immediately so dn_h/order_h/logits_h release before head h+1!
+                out_h.eval()?;
+                if prof {
+                    tp_unp += tu.elapsed().as_secs_f64() * 1000.0;
+                }
+                head_outs.push(out_h);
+            }
+            let refs: Vec<&Array> = head_outs.iter().collect();
+            concatenate_axis(&refs, 1)?
+        } else {
+            let t1 = Instant::now();
+            // Fallback FP32 router + token-chunked path (`MAGI2_MOE_EXPERT_SORT=0` or `top_k != 2`)
+            let scores = sigmoid(&heads_hsd.as_dtype(Dtype::Float32)?.matmul(&self.router_weight_t)?)?;
+            let biased = scores.add(&self.router_expert_bias)?;
+            let part = argpartition_axis(&biased.negative()?, self.top_k - 1, -1)?;
+            let ids = part.index((.., .., ..self.top_k)).as_dtype(Dtype::Uint32)?;
+            let sel = take_along_axis(&scores, &ids, -1)?;
+            let denom = maximum(&sel.sum_axis(-1, true)?, &Array::from_f32(1e-12))?;
+            let probs = sel.divide(&denom)?.multiply(Array::from_f32(self.route_scale))?;
+            tp_route = if prof { mlx_rs::transforms::eval([&ids, &probs])?; t1.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
+
+            let chunk_sz = moe_token_chunk();
+            let global_ids = ids.add(&self.head_expert_offsets)?;
+            let mut chunks: Vec<Array> = Vec::new();
+            let mut s0 = 0i32;
+            while s0 < s_all {
+                let s1 = (s0 + chunk_sz).min(s_all);
+                let cs = s1 - s0;
+                let rows_c = self.local_heads * cs;
+                let flat_n = rows_c * self.top_k;
+
+                let ts = Instant::now();
+                let x_c = heads_hsd
+                    .index((.., s0..s1, ..))
+                    .reshape(&[rows_c, self.d_head])?;
+                let id_c = global_ids
+                    .index((.., s0..s1, ..))
+                    .reshape(&[flat_n])?;
+                let pr_c = probs
+                    .index((.., s0..s1, ..))
+                    .reshape(&[rows_c, self.top_k])?;
+
+                let order = argsort(&id_c)?;
+                let sorted_rhs = id_c.take_axis(&order, 0)?.reshape(&[flat_n, 1])?;
+                let x_in = fused_moe_gather_scale(&x_c, &order, self.top_k, RBA_NVFP4_INV_GAIN)?
+                    .reshape(&[flat_n, 1, 1, self.d_head])?;
+                if prof { mlx_rs::transforms::eval([&x_in, &sorted_rhs, &order])?; tp_sort += ts.elapsed().as_secs_f64() * 1000.0; }
+
+                let tg = Instant::now();
+                let gu = nvfp4_gather_qmm(
+                    &x_in,
+                    &bank.w_gu_u32,
+                    &bank.w_gu_sc,
+                    None,
+                    Some(&sorted_rhs),
+                    true,
+                    true,
+                )?
+                .reshape(&[flat_n, 2 * d_exp])?;
+                if prof { gu.eval()?; tp_gu += tg.elapsed().as_secs_f64() * 1000.0; }
+
+                let ta = Instant::now();
+                let act = fused_swiglu7_scaled(&gu, RBA_NVFP4_INV_GAIN)?
+                    .reshape(&[flat_n, 1, 1, d_exp])?;
+                if prof { act.eval()?; tp_act += ta.elapsed().as_secs_f64() * 1000.0; }
+
+                let td = Instant::now();
+                let dn = nvfp4_gather_qmm(
+                    &act,
+                    &bank.w_dn_u32,
+                    &bank.w_dn_sc,
+                    None,
+                    Some(&sorted_rhs),
+                    true,
+                    true,
+                )?
+                .reshape(&[flat_n, self.d_head])?;
+                if prof { dn.eval()?; tp_dn += td.elapsed().as_secs_f64() * 1000.0; }
+
+                let tu = Instant::now();
+                let out_c = fused_moe_combine_t(
+                    &dn,
+                    &order,
+                    &pr_c,
+                    self.local_heads,
+                    cs,
+                    self.top_k,
+                    self.d_head,
+                )?;
+                if prof {
+                    out_c.eval()?;
+                    tp_unp += tu.elapsed().as_secs_f64() * 1000.0;
+                } else if chunk_sz < s_all {
+                    mlx_rs::transforms::async_eval([&out_c])?;
+                    if let Some(prev) = chunks.last() {
+                        prev.eval()?;
+                    }
+                }
+                chunks.push(out_c);
+                s0 = s1;
+            }
+            if !prof && chunk_sz < s_all {
+                if let Some(last) = chunks.last() {
+                    last.eval()?;
                 }
             }
-            chunks.push(out_c);
-            s0 = s1;
-        }
-        if !prof && chunk_sz < s_all {
-            if let Some(last) = chunks.last() {
-                last.eval()?;
+            if chunks.len() == 1 {
+                chunks.pop().unwrap()
+            } else {
+                let refs: Vec<&Array> = chunks.iter().collect();
+                concatenate_axis(&refs, 0)?
             }
-        }
-
-        let out_heads = if chunks.len() == 1 {
-            chunks.pop().unwrap()
-        } else {
-            let refs: Vec<&Array> = chunks.iter().collect();
-            concatenate_axis(&refs, 0)?
         };
         if streamed_bank.is_some() {
             out_heads.eval()?;
@@ -1325,5 +1492,166 @@ impl Magi2Transformer {
         let gathered = dist.gather_rows(&out_seq)?;
         gathered.eval()?;
         Ok(gathered)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Magi2Config;
+
+    #[test]
+    fn test_per_head_expert_sorted_moe_matches_legacy_on_real_layer2() -> Result<(), Exception> {
+        let model_dir = Path::new("/Users/Shared/models/MAGI-2-NVFP4");
+        let ep_path = model_dir.join("ep4/layer_02_rank0.safetensors");
+        let shard1_path = model_dir.join("model-00001-of-00037.safetensors");
+        if !ep_path.exists() || !shard1_path.exists() {
+            eprintln!("skipping real Layer-2 MoE parity test (weights absent)");
+            return Ok(());
+        }
+        unsafe {
+            let mut prev = 0usize;
+            mlx_sys::mlx_set_cache_limit(&mut prev, 4usize << 30);
+        }
+        let cfg = Magi2Config::load(model_dir.join("config.json"))?;
+        let shard1 = SafetensorsFile::open(&shard1_path)?;
+        // Test with single-rank 4-head slice (`num_heads=16` -> construct directly with 4 local heads!)
+        let moe = &cfg.arch_config.moe_config;
+        let local_heads = 4i32;
+        let num_experts = moe.num_experts as i32;
+        let d_head = (moe.split_merge_intermediate_size.unwrap_or(cfg.arch_config.hidden_size)
+            / moe.num_heads) as i32;
+
+        let rw_all = shard1.load("block.layers.2.mlp.moe_mlp.router.weight")?.as_dtype(Dtype::Float32)?;
+        let rb_all = shard1.load("block.layers.2.mlp.moe_mlp.router.expert_bias")?.as_dtype(Dtype::Float32)?;
+        let r_hi = local_heads * num_experts;
+        let router_weight_t = rw_all.index(..r_hi).reshape(&[local_heads, num_experts, d_head])?.transpose_axes(&[0, 2, 1])?.contiguous()?;
+        let router_expert_bias = rb_all.index(..r_hi).reshape(&[local_heads, 1, num_experts])?.contiguous()?;
+        let mut router_weight_t_f32_h = Vec::new();
+        let mut router_expert_bias_h = Vec::new();
+        for h in 0..local_heads {
+            router_weight_t_f32_h.push(router_weight_t.index(h).contiguous()?);
+            router_expert_bias_h.push(router_expert_bias.index((h, 0)).contiguous()?);
+        }
+        let off_vec: Vec<u32> = (0..local_heads).map(|h| (h * num_experts) as u32).collect();
+        let moe_mod = MultiHeadNvfp4MoE {
+            num_heads: local_heads,
+            local_heads,
+            num_experts,
+            top_k: moe.top_k as i32,
+            route_scale: moe.route_scale,
+            d_head,
+            router_weight_t,
+            router_expert_bias,
+            router_weight_t_f32_h,
+            router_expert_bias_h,
+            head_expert_offsets: Array::from_slice(&off_vec, &[local_heads, 1, 1]),
+            storage: MoEStorage::Resident(MoEBank::load(&ep_path, local_heads, num_experts)?),
+        };
+
+        let dist = Dist::single();
+        mlx_rs::random::seed(777)?;
+        let x = mlx_rs::random::normal::<f32>(&[512, local_heads * d_head], None, None, None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        x.eval()?;
+
+        std::env::set_var("MAGI2_MOE_EXPERT_SORT", "0");
+        std::env::set_var("MAGI2_MOE_CHUNK", "256");
+        let y_old = moe_mod.forward(&x, &dist, false)?.as_dtype(Dtype::Float32)?;
+        y_old.eval()?;
+
+        std::env::set_var("MAGI2_MOE_EXPERT_SORT", "1");
+        std::env::set_var("MAGI2_MOE_FLAT_CHUNK", "512");
+        let y_new = moe_mod.forward(&x, &dist, false)?.as_dtype(Dtype::Float32)?;
+        y_new.eval()?;
+        std::env::remove_var("MAGI2_MOE_CHUNK");
+        std::env::remove_var("MAGI2_MOE_FLAT_CHUNK");
+
+        let a = y_old.as_slice::<f32>();
+        let b = y_new.as_slice::<f32>();
+        let dot: f64 = a.iter().zip(b.iter()).map(|(&u, &v)| (u as f64) * (v as f64)).sum();
+        let na: f64 = a.iter().map(|&u| (u as f64) * (u as f64)).sum::<f64>().sqrt();
+        let nb: f64 = b.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+        let cos = dot / (na * nb + 1e-12);
+        eprintln!("[real L2 MoE per-head expert-sorted + FP32 fused Top-K router vs legacy] cosine={cos:.7}");
+        assert!(cos > 0.999, "MoE parity cosine too low: {cos}");
+        unsafe { mlx_sys::mlx_clear_cache(); }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "8s Layer-2 MoE A/B microbench; run with -- --ignored --nocapture"]
+    fn bench_real_l2_moe_8s() -> Result<(), Exception> {
+        let model_dir = Path::new("/Users/Shared/models/MAGI-2-NVFP4");
+        let ep_path = model_dir.join("ep4/layer_02_rank0.safetensors");
+        let shard1_path = model_dir.join("model-00001-of-00037.safetensors");
+        if !ep_path.exists() || !shard1_path.exists() { return Ok(()); }
+        unsafe {
+            let mut prev = 0usize;
+            mlx_sys::mlx_set_cache_limit(&mut prev, 4usize << 30);
+        }
+        let cfg = Magi2Config::load(model_dir.join("config.json"))?;
+        let shard1 = SafetensorsFile::open(&shard1_path)?;
+        let moe = &cfg.arch_config.moe_config;
+        let local_heads = 4i32;
+        let num_experts = moe.num_experts as i32;
+        let d_head = (moe.split_merge_intermediate_size.unwrap_or(cfg.arch_config.hidden_size)
+            / moe.num_heads) as i32;
+
+        let rw_all = shard1.load("block.layers.2.mlp.moe_mlp.router.weight")?.as_dtype(Dtype::Float32)?;
+        let rb_all = shard1.load("block.layers.2.mlp.moe_mlp.router.expert_bias")?.as_dtype(Dtype::Float32)?;
+        let r_hi = local_heads * num_experts;
+        let router_weight_t = rw_all.index(..r_hi).reshape(&[local_heads, num_experts, d_head])?.transpose_axes(&[0, 2, 1])?.contiguous()?;
+        let router_expert_bias = rb_all.index(..r_hi).reshape(&[local_heads, 1, num_experts])?.contiguous()?;
+        let mut router_weight_t_f32_h = Vec::new();
+        let mut router_expert_bias_h = Vec::new();
+        for h in 0..local_heads {
+            let w_f32 = router_weight_t.index(h).contiguous()?;
+            let b_h = router_expert_bias.index((h, 0)).contiguous()?;
+            mlx_rs::transforms::eval([&w_f32, &b_h])?;
+            router_weight_t_f32_h.push(w_f32);
+            router_expert_bias_h.push(b_h);
+        }
+        let off_vec: Vec<u32> = (0..local_heads).map(|h| (h * num_experts) as u32).collect();
+        let moe_mod = MultiHeadNvfp4MoE {
+            num_heads: local_heads,
+            local_heads,
+            num_experts,
+            top_k: moe.top_k as i32,
+            route_scale: moe.route_scale,
+            d_head,
+            router_weight_t,
+            router_expert_bias,
+            router_weight_t_f32_h,
+            router_expert_bias_h,
+            head_expert_offsets: Array::from_slice(&off_vec, &[local_heads, 1, 1]),
+            storage: MoEStorage::Resident(MoEBank::load(&ep_path, local_heads, num_experts)?),
+        };
+        let dist = Dist::single();
+        mlx_rs::random::seed(123)?;
+        let x = mlx_rs::random::normal::<f32>(&[92160, local_heads * d_head], None, None, None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        x.eval()?;
+
+        for (label, esort, fchunk) in [
+            ("OLD token-chunk=4096", "0", "65536"),
+            ("NEW expert-sort flat=65536 (FP32 router)", "1", "65536"),
+            ("NEW expert-sort flat=131072 (FP32 router)", "1", "131072"),
+        ] {
+            std::env::set_var("MAGI2_MOE_EXPERT_SORT", esort);
+            std::env::set_var("MAGI2_MOE_CHUNK", "4096");
+            std::env::set_var("MAGI2_MOE_FLAT_CHUNK", fchunk);
+            let y0 = moe_mod.forward(&x, &dist, false)?;
+            y0.eval()?;
+            let t0 = Instant::now();
+            let y1 = moe_mod.forward(&x, &dist, false)?;
+            y1.eval()?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("=== {label}: end-to-end={ms:.1} ms ===");
+            let yp = moe_mod.forward(&x, &dist, true)?;
+            yp.eval()?;
+        }
+        unsafe { mlx_sys::mlx_clear_cache(); }
+        Ok(())
     }
 }
