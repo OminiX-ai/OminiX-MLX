@@ -715,6 +715,14 @@ impl TcpMesh {
     }
 
     fn all_to_all(&self, input: &Array) -> Result<Array, Exception> {
+        self.all_to_all_with_overlap(input, None)
+    }
+
+    fn all_to_all_with_overlap(
+        &self,
+        input: &Array,
+        overlap_gpu: Option<&Array>,
+    ) -> Result<Array, Exception> {
         let prof = std::env::var("MAGI2_PROFILE").map(|v| v == "1").unwrap_or(false);
         let t0 = Instant::now();
         let x = input.contiguous()?;
@@ -734,7 +742,8 @@ impl TcpMesh {
         }
         let out_ptr = out_buf.as_mut_ptr();
 
-        // Dispatch all off-node TX + RX stripes across all peers & TB5 wires FIRST, then overlap local self-copy!
+        // Dispatch all off-node TX + RX stripes across all peers & TB5 wires FIRST, then overlap
+        // independent GPU work (e.g. shared+modality dense FFN) & local self-copy with TB5 DMA!
         self.tracker.reset();
         let mut expected = 0usize;
         for peer in 0..self.world {
@@ -751,6 +760,10 @@ impl TcpMesh {
                 workers[w_idx].tx.submit(tx_ptr, slen);
                 expected += 2;
             }
+        }
+
+        if let Some(ov) = overlap_gpu {
+            mlx_rs::transforms::async_eval([ov])?;
         }
 
         // Overlap local rank's chunk copy while network transfers fly across TB5 wires.
@@ -1245,10 +1258,18 @@ impl Dist {
     }
 
     pub fn all_to_all(&self, send: &Array) -> Result<Array, Exception> {
+        self.all_to_all_with_overlap(send, None)
+    }
+
+    pub fn all_to_all_with_overlap(
+        &self,
+        send: &Array,
+        overlap_gpu: Option<&Array>,
+    ) -> Result<Array, Exception> {
         match &self.backend {
             DistBackend::Single => Ok(send.clone()),
             DistBackend::Jaccl(g) => g.all_to_all(send),
-            DistBackend::Tcp(m) => m.all_to_all(send),
+            DistBackend::Tcp(m) => m.all_to_all_with_overlap(send, overlap_gpu),
         }
     }
 
@@ -1289,6 +1310,16 @@ impl Dist {
 
     /// `[ws * s, h, D]` -> `[s, ws * h, D]` (Ulysses head-to-sequence all-to-all).
     pub fn head_to_seq(&self, x: &Array) -> Result<Array, Exception> {
+        self.head_to_seq_with_overlap(x, None)
+    }
+
+    /// Like [`Self::head_to_seq`], plus dispatches an independent GPU tensor `overlap_gpu` via
+    /// `async_eval` while TB5 DMA transfers fly across the network (100% bit-exact comm/compute overlap!).
+    pub fn head_to_seq_with_overlap(
+        &self,
+        x: &Array,
+        overlap_gpu: Option<&Array>,
+    ) -> Result<Array, Exception> {
         if self.world <= 1 { return Ok(x.clone()); }
         let sh = x.shape();
         let (s_all, h_loc, d) = (sh[0], sh[1], sh[2]);
@@ -1297,11 +1328,11 @@ impl Dist {
         if a2a_int8_enabled() && x.dtype() == Dtype::Bfloat16 && d % 128 == 0 {
             let x4 = x.reshape(&[ws, s, h_loc, d])?;
             let send = crate::kernels::fused_a2a_quant_i8(&x4, ws, s, h_loc, d, true)?;
-            let recv = self.all_to_all(&send)?;
+            let recv = self.all_to_all_with_overlap(&send, overlap_gpu)?;
             return crate::kernels::fused_a2a_dequant_i8(&recv, ws, s, h_loc, d, true);
         }
         let send = x.reshape(&[ws, s, h_loc, d])?.contiguous()?;
-        let recv = self.all_to_all(&send)?;
+        let recv = self.all_to_all_with_overlap(&send, overlap_gpu)?;
         recv.transpose_axes(&[1, 0, 2, 3])?.reshape(&[s, ws * h_loc, d])
     }
 

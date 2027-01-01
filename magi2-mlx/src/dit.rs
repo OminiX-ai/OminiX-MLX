@@ -58,6 +58,32 @@ fn moe_expert_sort_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// Optional step-scheduled MoE Top-K shrinking (`MAGI2_LATE_TOP_K`, default `0` = full `top_k=8`).
+/// Keeps Step 0 (and optionally the final step if `MAGI2_LATE_TOP_K_KEEP_LAST=1`) at full `top_k`
+/// to preserve global composition & fine details, while using the top-`K` highest-scoring experts
+/// (with exact re-normalization to `route_scale`) on steps `>= MAGI2_LATE_TOP_K_START` (default `1`).
+fn resolve_effective_top_k(base_top_k: i32, step_idx: usize, total_steps: usize) -> i32 {
+    let late_k: i32 = std::env::var("MAGI2_LATE_TOP_K")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    if late_k <= 0 || late_k >= base_top_k {
+        return base_top_k;
+    }
+    let start_step: usize = std::env::var("MAGI2_LATE_TOP_K_START")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(1);
+    let keep_last = std::env::var("MAGI2_LATE_TOP_K_KEEP_LAST")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if step_idx >= start_step && (!keep_last || step_idx + 1 < total_steps) {
+        late_k
+    } else {
+        base_top_k
+    }
+}
+
 fn profile_enabled() -> bool {
     std::env::var("MAGI2_PROFILE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -94,6 +120,7 @@ pub struct ForwardContext {
     pub video_tokens: i32,      // leading video tokens [0..video_tokens) for Sol-Sage2 suffix pinning
     pub rows_per_frame: i32,    // spatial tokens per video latent frame (H_lat * W_lat)
     pub step_idx: usize,        // current denoising step index
+    pub total_steps: usize,     // total denoising steps
 }
 
 impl ForwardContext {
@@ -103,6 +130,7 @@ impl ForwardContext {
         video_tokens: usize,
         rows_per_frame: usize,
         step_idx: usize,
+        total_steps: usize,
     ) -> Self {
         let s = modality_local.len();
         let mut idx: Vec<usize> = (0..s).collect();
@@ -131,6 +159,7 @@ impl ForwardContext {
             video_tokens: video_tokens as i32,
             rows_per_frame: rows_per_frame as i32,
             step_idx,
+            total_steps,
         }
     }
 }
@@ -667,7 +696,19 @@ impl MultiHeadNvfp4MoE {
         })
     }
 
+    #[cfg(test)]
     fn forward(&self, x: &Array, dist: &Dist, prof: bool) -> Result<Array, Exception> {
+        self.forward_with_opts(x, dist, self.top_k, None, prof)
+    }
+
+    fn forward_with_opts(
+        &self,
+        x: &Array,
+        dist: &Dist,
+        eff_top_k: i32,
+        overlap_gpu: Option<&Array>,
+        prof: bool,
+    ) -> Result<Array, Exception> {
         let t0 = Instant::now();
         let s_loc = x.shape()[0];
         let heads_loc = x.reshape(&[s_loc, self.num_heads, self.d_head])?;
@@ -689,17 +730,17 @@ impl MultiHeadNvfp4MoE {
         let (mut tp_route, mut tp_sort, mut tp_gu, mut tp_act, mut tp_dn, mut tp_unp) =
             (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
 
-        // Fast path: per-head BF16 fused Top-K router (-2.6 GB RAM, 17x faster) + global-sorted
+        // Fast path: per-head FP32 fused Top-K router (-2.6 GB RAM, 5.5x faster) + global-sorted
         // expert-bucket chunking (reads each expert weight ONCE/layer vs 15-23x -> faster MoE
         // with LOWER peak RAM than legacy token-chunk=4096!).
         let out_heads = if moe_expert_sort_enabled()
-            && self.top_k >= 1
-            && self.top_k <= 16
+            && eff_top_k >= 1
+            && eff_top_k <= 16
             && self.num_experts <= 256
             && heads_hsd.dtype() == Dtype::Bfloat16
         {
             let flat_chunk = moe_flat_chunk();
-            let flat_h = s_all * self.top_k;
+            let flat_h = s_all * eff_top_k;
             let mut head_outs: Vec<Array> = Vec::with_capacity(self.local_heads as usize);
 
             for h in 0..(self.local_heads as usize) {
@@ -710,7 +751,7 @@ impl MultiHeadNvfp4MoE {
                 let (ids_h, probs_h) = fused_sigmoid_bias_topk_route(
                     &logits_h,
                     &self.router_expert_bias_h[h],
-                    self.top_k,
+                    eff_top_k,
                     self.route_scale,
                 )?;
                 if prof {
@@ -735,7 +776,7 @@ impl MultiHeadNvfp4MoE {
                     let ts2 = Instant::now();
                     let ord_s = order_h.index(p0..p1);
                     let srhs = sorted_rhs_all.index(p0..p1).reshape(&[fn_c, 1])?;
-                    let x_in = fused_moe_gather_scale(&x_h, &ord_s, self.top_k, RBA_NVFP4_INV_GAIN)?
+                    let x_in = fused_moe_gather_scale(&x_h, &ord_s, eff_top_k, RBA_NVFP4_INV_GAIN)?
                         .reshape(&[fn_c, 1, 1, self.d_head])?;
                     if prof {
                         mlx_rs::transforms::eval([&x_in, &srhs])?;
@@ -793,7 +834,7 @@ impl MultiHeadNvfp4MoE {
                     &probs_h,
                     1,
                     s_all,
-                    self.top_k,
+                    eff_top_k,
                     self.d_head,
                 )?;
                 // Materialize head h immediately so dn_h/order_h/logits_h release before head h+1!
@@ -915,7 +956,7 @@ impl MultiHeadNvfp4MoE {
             unsafe { mlx_sys::mlx_clear_cache(); }
         }
         let t_out = Instant::now();
-        let out_seq = dist.head_to_seq(&out_heads)?; // [s_loc, 16, d_head]
+        let out_seq = dist.head_to_seq_with_overlap(&out_heads, overlap_gpu)?; // [s_loc, 16, d_head]
         let tp_a2a_out = if prof { out_seq.eval()?; t_out.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
         if prof {
             eprintln!("  [moe-sub] a2a_in={tp_a2a_in:.1}ms  route={tp_route:.1}ms  sort={tp_sort:.1}ms  gu={tp_gu:.1}ms  swiglu={tp_act:.1}ms  dn={tp_dn:.1}ms  unp={tp_unp:.1}ms  a2a_out={tp_a2a_out:.1}ms");
@@ -964,11 +1005,23 @@ impl Magi2MoELayer {
     fn forward(&self, x: &Array, ctx: &ForwardContext, dist: &Dist, prof: bool) -> Result<Array, Exception> {
         let xn = self.pre_norm.forward(x, &ctx.sizes)?;
         let split = self.split_linear.forward(&xn, &ctx.sizes)?;
-        let routed = self.merge_linear.forward(&self.moe_mlp.forward(&split, dist, prof)?, &ctx.sizes)?;
+        // Build lazy shared + modality dense FFN graph (0 GPU RAM until launched!), and execute it
+        // asynchronously on M5 Ultra GPU while `head_to_seq` TB5 DMA flies across all 4 Macs!
         let shared = self.shared_down.forward(&fused_swiglu7(&self.shared_gate_up.forward(&xn, &ctx.sizes)?)?, &ctx.sizes)?;
         let spec_act = fused_swiglu7(&self.modality_gate_up.forward(&xn, &ctx.sizes)?)?;
         let spec = self.modality_down.forward(&spec_act, &ctx.sizes)?;
-        routed.add(&shared.add(&spec)?)
+        let shared_spec = shared.add(&spec)?;
+
+        let eff_top_k = resolve_effective_top_k(self.moe_mlp.top_k, ctx.step_idx, ctx.total_steps);
+        let moe_out = self.moe_mlp.forward_with_opts(
+            &split,
+            dist,
+            eff_top_k,
+            if prof { None } else { Some(&shared_spec) },
+            prof,
+        )?;
+        let routed = self.merge_linear.forward(&moe_out, &ctx.sizes)?;
+        routed.add(&shared_spec)
     }
 }
 
@@ -1322,7 +1375,7 @@ impl Magi2Transformer {
         let rope = Array::from_slice(&rope_vec, &[s_loc, rope_w]);
 
         // PreAdapter: sort by modality, embed each contiguous modality slice, then overwrite [:, :time_dim]
-        let ctx = ForwardContext::build(mod_loc, valid, video_tokens, rows_per_frame, step_idx);
+        let ctx = ForwardContext::build(mod_loc, valid, video_tokens, rows_per_frame, step_idx, total_steps);
         let x_sorted = if ctx.is_identity_perm { x_loc.clone() } else { x_loc.take_axis(&ctx.perm, 0)? };
         let mut emb_parts: Vec<Array> = Vec::with_capacity(3);
         let mut off = 0i32;
@@ -1358,6 +1411,16 @@ impl Magi2Transformer {
         let mut hidden = concatenate_axis(&[&tf_sorted, &hidden_sorted.index((.., td..))], 1)?;
 
         let prof = profile_enabled() && dist.is_main();
+        if dist.is_main() && step_idx == 0 {
+            let base_k = self.cfg.moe_config.top_k as i32;
+            let k1 = resolve_effective_top_k(base_k, 1, total_steps);
+            let k_last = resolve_effective_top_k(base_k, total_steps.saturating_sub(1), total_steps);
+            if k1 != base_k || k_last != base_k {
+                eprintln!(
+                    "[magi2-dit] MoE top_k schedule: step0={base_k}, mid={k1}, last={k_last} (total_steps={total_steps})"
+                );
+            }
+        }
         let use_tc = teacache
             .as_ref()
             .map(|tc| tc.threshold > 0.0 && self.layers.len() > 1)
@@ -1580,6 +1643,30 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_effective_top_k_schedule() {
+        std::env::remove_var("MAGI2_LATE_TOP_K");
+        std::env::remove_var("MAGI2_LATE_TOP_K_START");
+        std::env::remove_var("MAGI2_LATE_TOP_K_KEEP_LAST");
+        assert_eq!(resolve_effective_top_k(8, 0, 12), 8);
+        assert_eq!(resolve_effective_top_k(8, 5, 12), 8);
+
+        std::env::set_var("MAGI2_LATE_TOP_K", "6");
+        std::env::set_var("MAGI2_LATE_TOP_K_START", "1");
+        std::env::set_var("MAGI2_LATE_TOP_K_KEEP_LAST", "1");
+        assert_eq!(resolve_effective_top_k(8, 0, 12), 8);
+        assert_eq!(resolve_effective_top_k(8, 1, 12), 6);
+        assert_eq!(resolve_effective_top_k(8, 10, 12), 6);
+        assert_eq!(resolve_effective_top_k(8, 11, 12), 8);
+
+        std::env::set_var("MAGI2_LATE_TOP_K_KEEP_LAST", "0");
+        assert_eq!(resolve_effective_top_k(8, 11, 12), 6);
+
+        std::env::remove_var("MAGI2_LATE_TOP_K");
+        std::env::remove_var("MAGI2_LATE_TOP_K_START");
+        std::env::remove_var("MAGI2_LATE_TOP_K_KEEP_LAST");
+    }
+
+    #[test]
     #[ignore = "8s Layer-2 MoE A/B microbench; run with -- --ignored --nocapture"]
     fn bench_real_l2_moe_8s() -> Result<(), Exception> {
         let model_dir = Path::new("/Users/Shared/models/MAGI-2-NVFP4");
@@ -1635,22 +1722,38 @@ mod tests {
 
         for (label, esort, fchunk) in [
             ("OLD token-chunk=4096", "0", "65536"),
-            ("NEW expert-sort flat=65536 (FP32 router)", "1", "65536"),
-            ("NEW expert-sort flat=131072 (FP32 router)", "1", "131072"),
+            ("NEW expert-sort flat=32768 (k=8)", "1", "32768"),
+            ("NEW expert-sort flat=32768 (k=6)", "1", "32768"),
+            ("NEW expert-sort flat=32768 (k=5)", "1", "32768"),
         ] {
             std::env::set_var("MAGI2_MOE_EXPERT_SORT", esort);
             std::env::set_var("MAGI2_MOE_CHUNK", "4096");
             std::env::set_var("MAGI2_MOE_FLAT_CHUNK", fchunk);
-            let y0 = moe_mod.forward(&x, &dist, false)?;
+            let k_val = if label.contains("k=6") { 6 } else if label.contains("k=5") { 5 } else { 8 };
+            let y0 = moe_mod.forward_with_opts(&x, &dist, k_val, None, false)?;
             y0.eval()?;
             let t0 = Instant::now();
-            let y1 = moe_mod.forward(&x, &dist, false)?;
+            let y1 = moe_mod.forward_with_opts(&x, &dist, k_val, None, false)?;
             y1.eval()?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!("=== {label}: end-to-end={ms:.1} ms ===");
-            let yp = moe_mod.forward(&x, &dist, true)?;
+            let yp = moe_mod.forward_with_opts(&x, &dist, k_val, None, true)?;
             yp.eval()?;
         }
+        // Check Layer-2 output cosine of top_k=6 & top_k=5 vs top_k=8 on 512 tokens
+        let xs = x.index(..512).contiguous()?;
+        let y8 = moe_mod.forward_with_opts(&xs, &dist, 8, None, false)?.as_dtype(Dtype::Float32)?;
+        let y6 = moe_mod.forward_with_opts(&xs, &dist, 6, None, false)?.as_dtype(Dtype::Float32)?;
+        let y5 = moe_mod.forward_with_opts(&xs, &dist, 5, None, false)?.as_dtype(Dtype::Float32)?;
+        mlx_rs::transforms::eval([&y8, &y6, &y5])?;
+        let cos_fn = |a: &Array, b: &Array| -> f64 {
+            let av = a.as_slice::<f32>(); let bv = b.as_slice::<f32>();
+            let dot: f64 = av.iter().zip(bv).map(|(&u,&v)| (u as f64)*(v as f64)).sum();
+            let na: f64 = av.iter().map(|&u| (u as f64)*(u as f64)).sum::<f64>().sqrt();
+            let nb: f64 = bv.iter().map(|&v| (v as f64)*(v as f64)).sum::<f64>().sqrt();
+            dot / (na * nb + 1e-12)
+        };
+        eprintln!("[real L2 cosine vs top_k=8] top_k=6: {:.6} | top_k=5: {:.6}", cos_fn(&y8, &y6), cos_fn(&y8, &y5));
         unsafe { mlx_sys::mlx_clear_cache(); }
         Ok(())
     }
