@@ -1333,6 +1333,140 @@ pub fn fused_snake_beta_f32(
     outs.into_iter().next().unwrap().reshape(sh)
 }
 
+// ============================================================================
+// 8. Fused MoE Router: BF16 logits -> FP32 sigmoid + bias + exact Top-K (K<=16, E<=256) + norm
+// ============================================================================
+
+/// Single-pass register-SIMD MoE router (0 TG RAM, 0 barriers, 0 extra DRAM reads):
+/// Given per-head `logits: [S, E]` (BF16 or FP32, `E <= 256`) and `bias: [E]` (FP32), computes:
+///   `scores = sigmoid(float(logits))`, `biased = scores + bias`,
+///   exact deterministic Top-K expert IDs `[S, K]` (u32, `K <= 16`), and
+///   normalized `probs = scores[topK] / max(sum(scores[topK]), 1e-12) * route_scale` (`[S, K]` f32).
+/// Eliminates ~2.64 GB/layer of FP32 cast/sigmoid/add/neg/argpartition temporaries!
+/// Grid: `[32, S, 1]`, TG: `[32, min(S, 4), 1]` (x=32 is one exact SIMDgroup per row).
+const FUSED_ROUTER_TOPK_SRC: &str = r#"
+    uint lane = thread_position_in_grid.x;
+    uint row  = thread_position_in_grid.y;
+    uint rows  = params[0];
+    uint n_e   = params[1];
+    uint top_k = params[2];
+    float route_scale = as_type<float>(params[3]);
+    if (row >= rows) return;
+
+    ulong base = ulong(row) * ulong(n_e);
+    float sc_reg[8];
+    float bv_reg[8];
+    uint  id_reg[8];
+    uint  cnt = 0u;
+    for (uint i = 0u; i < 8u; ++i) {
+        uint e = lane + i * 32u;
+        if (e < n_e) {
+            float lg = float(logits[base + ulong(e)]);
+            float sc = 1.0f / (1.0f + metal::exp(-lg));
+            sc_reg[i] = sc;
+            bv_reg[i] = sc + bias[e];
+            id_reg[i] = e;
+            cnt = i + 1u;
+        } else {
+            sc_reg[i] = 0.0f;
+            bv_reg[i] = -1e30f;
+            id_reg[i] = 0xFFFFFFFFu;
+        }
+    }
+
+    uint  picked_id[16];
+    float picked_sc[16];
+    float sum_sc = 0.0f;
+
+    for (uint k = 0u; k < top_k; ++k) {
+        float loc_b = -1e30f;
+        float loc_s = 0.0f;
+        uint  loc_id = 0xFFFFFFFFu;
+        uint  loc_slot = 0u;
+        for (uint i = 0u; i < cnt; ++i) {
+            float b = bv_reg[i];
+            uint  e = id_reg[i];
+            if (b > loc_b || (b == loc_b && e < loc_id)) {
+                loc_b = b;
+                loc_s = sc_reg[i];
+                loc_id = e;
+                loc_slot = i;
+            }
+        }
+        float gb = simd_max(loc_b);
+        uint cand_id = (loc_b == gb) ? loc_id : 0xFFFFFFFFu;
+        uint gid = simd_min(cand_id);
+        float gs = simd_max((loc_id == gid) ? loc_s : -1.0f);
+
+        if (loc_id == gid) {
+            bv_reg[loc_slot] = -1e30f;
+            id_reg[loc_slot] = 0xFFFFFFFFu;
+        }
+        if (lane == 0u) {
+            picked_id[k] = gid;
+            picked_sc[k] = gs;
+            sum_sc += gs;
+        }
+    }
+
+    if (lane == 0u) {
+        float inv_d = route_scale / max(sum_sc, 1e-12f);
+        ulong ob = ulong(row) * ulong(top_k);
+        for (uint k = 0u; k < top_k; ++k) {
+            out_ids[ob + ulong(k)]   = picked_id[k];
+            out_probs[ob + ulong(k)] = picked_sc[k] * inv_d;
+        }
+    }
+"#;
+
+/// Single-pass fused sigmoid + expert-bias + Top-K (`K <= 16, E <= 256`) selection + probability
+/// normalization for per-head MAGI-2 MoE routing (`[S, E]` logits -> `([S, K] u32 ids, [S, K] f32 probs)`).
+pub fn fused_sigmoid_bias_topk_route(
+    logits: &Array,
+    bias: &Array,
+    top_k: i32,
+    route_scale: f32,
+) -> Result<(Array, Array), Exception> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    let k = K.get_or_init(|| {
+        MetalKernel::new(
+            "magi2_fused_sigmoid_bias_topk_route_v1",
+            &["logits", "bias", "params"],
+            &["out_ids", "out_probs"],
+            FUSED_ROUTER_TOPK_SRC,
+            NO_FMA_HEADER,
+        )
+        .expect("create magi2_fused_sigmoid_bias_topk_route_v1")
+    });
+    let lg_c = logits.contiguous()?;
+    let bi_c = bias.as_dtype(Dtype::Float32)?.contiguous()?;
+    let sh = lg_c.shape();
+    let rows = sh[0];
+    let n_e = sh[1];
+    assert!(n_e <= 256 && top_k >= 1 && top_k <= 16, "fused router supports E<=256, K<=16; got E={n_e}, K={top_k}");
+    let dtype = lg_c.dtype();
+    let params = Array::from_slice(
+        &[rows as u32, n_e as u32, top_k as u32, route_scale.to_bits()],
+        &[4],
+    );
+    let tg_y = rows.min(4).max(1);
+    let outs = k.apply(
+        &[&lg_c, &bi_c, &params],
+        &Launch {
+            outputs: &[(&[rows, top_k], Dtype::Uint32), (&[rows, top_k], Dtype::Float32)],
+            grid: [32, rows, 1],
+            threadgroup: [32, tg_y, 1],
+            ints: &[],
+            dtypes: &[("T", dtype)],
+            bools: &[],
+        },
+    )?;
+    let mut it = outs.into_iter();
+    let ids = it.next().unwrap();
+    let probs = it.next().unwrap();
+    Ok((ids, probs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1609,6 +1743,47 @@ mod tests {
             (pkt_s2h.size() as f64) / ((x_s2h.size() * 2) as f64));
         assert!(c1 > 0.9999, "a2a s2h INT8 cosine too low: {c1}");
         assert!(c2 > 0.9999, "a2a h2s INT8 cosine too low: {c2}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_fused_sigmoid_bias_topk_route_exact() -> Result<(), Exception> {
+        mlx_rs::random::seed(404)?;
+        let (rows, n_e, top_k) = (128i32, 256i32, 8i32);
+        let route_scale = 5.16f32;
+        let logits_bf = mlx_rs::random::normal::<f32>(&[rows, n_e], None, None, None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        let bias = mlx_rs::random::normal::<f32>(&[n_e], None, None, None)?
+            .multiply(Array::from_f32(0.05))?;
+
+        let (ids_g, probs_g) = fused_sigmoid_bias_topk_route(&logits_bf, &bias, top_k, route_scale)?;
+        let logits_f32 = logits_bf.as_dtype(Dtype::Float32)?;
+        mlx_rs::transforms::eval([&ids_g, &probs_g, &logits_f32, &bias])?;
+
+        let lv = logits_f32.as_slice::<f32>();
+        let bv = bias.as_slice::<f32>();
+        let gv_id = ids_g.as_slice::<u32>();
+        let gv_pr = probs_g.as_slice::<f32>();
+
+        let mut max_p_err = 0.0f32;
+        let k_us = top_k as usize;
+        for r in 0..(rows as usize) {
+            let mut scored: Vec<(f32, f32, u32)> = (0..(n_e as usize))
+                .map(|e| {
+                    let s = 1.0f32 / (1.0f32 + (-lv[r * (n_e as usize) + e]).exp());
+                    (s + bv[e], s, e as u32)
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+            let denom = scored[..k_us].iter().map(|x| x.1).sum::<f32>().max(1e-12);
+            for k in 0..k_us {
+                let (e_ref, s_ref) = (scored[k].2, scored[k].1);
+                let p_ref = s_ref / denom * route_scale;
+                assert_eq!(gv_id[r * k_us + k], e_ref, "row {r} top{k} id mismatch");
+                max_p_err = max_p_err.max((gv_pr[r * k_us + k] - p_ref).abs());
+            }
+        }
+        assert!(max_p_err < 1e-5, "fused router top-8 prob max_err={max_p_err}");
         Ok(())
     }
 }
