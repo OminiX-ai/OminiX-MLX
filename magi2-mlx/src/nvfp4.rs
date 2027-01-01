@@ -623,43 +623,49 @@ mod tests {
         let sink_vals: Vec<f32> = (0..hq).map(|h| -2.0 + (h as f32) * 0.6).collect();
         let sinks = Array::from_slice(&sink_vals, &[hq]);
 
-        for (label, v_tok, rpf, keep) in [
-            ("540p_5s_12.5fps_S30k",  30464i32, 1792i32, 0.20f32),
-            ("720p_5s_12.5fps_S61k",  61200i32, 3600i32, 0.15f32),
-            ("720p_5s_25fps_S115k",  115200i32, 3600i32, 0.15f32),
-        ] {
-            let s = v_tok + 268;
-            let q = mlx_rs::random::normal::<f32>(&[1, hq, s, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
-            let k = mlx_rs::random::normal::<f32>(&[1, hkv, s, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
-            let v = mlx_rs::random::normal::<f32>(&[1, hkv, s, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
-            mlx_rs::transforms::eval([&q, &k, &v])?;
+        let v_tok = 91392i32;
+        let rpf = 1792i32;
+        let s = v_tok + 440;
+        let q = mlx_rs::random::normal::<f32>(&[1, hq, s, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+        let k = mlx_rs::random::normal::<f32>(&[1, hkv, s, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+        let v = mlx_rs::random::normal::<f32>(&[1, hkv, s, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+        mlx_rs::transforms::eval([&q, &k, &v])?;
 
-            // Warmup
-            let o_sol = ominix_ops::nax_sage::sol_sage2_attention_gqa_sinks(&q, &k, &v, scale, &sinks, v_tok, rpf, keep)?.unwrap();
-            o_sol.eval()?;
-            let o_den = ominix_ops::nax_sage::sage2_attention_gqa_sinks(&q, &k, &v, scale, &sinks)?.unwrap();
-            o_den.eval()?;
+        let o_den = ominix_ops::nax_sage::sage2_attention_gqa_sinks(&q, &k, &v, scale, &sinks)?.unwrap();
+        o_den.eval()?;
+        let t0 = std::time::Instant::now();
+        let o_den2 = ominix_ops::nax_sage::sage2_attention_gqa_sinks(&q, &k, &v, scale, &sinks)?.unwrap();
+        o_den2.eval()?;
+        let ms_dense = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("[540p_8s_25fps S={s}] Dense-Sage2 = {ms_dense:.1} ms");
 
-            let iters = 2;
-            let t0 = std::time::Instant::now();
-            for _ in 0..iters {
-                let o = ominix_ops::nax_sage::sage2_attention_gqa_sinks(&q, &k, &v, scale, &sinks)?.unwrap();
-                o.eval()?;
-            }
-            let ms_dense = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
-
+        for keep in [0.30f32, 0.22, 0.16, 0.12, 0.10] {
+            let o_w = ominix_ops::nax_sage::sol_sage2_attention_gqa_sinks(&q, &k, &v, scale, &sinks, v_tok, rpf, keep)?.unwrap();
+            o_w.eval()?;
             let t1 = std::time::Instant::now();
-            for _ in 0..iters {
+            for _ in 0..2 {
                 let o = ominix_ops::nax_sage::sol_sage2_attention_gqa_sinks(&q, &k, &v, scale, &sinks, v_tok, rpf, keep)?.unwrap();
                 o.eval()?;
             }
-            let ms_sol = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
-            eprintln!(
-                "[{label} S={s} keep={keep}] Dense-Sage2={ms_dense:.1}ms vs Sol-Sage2={ms_sol:.1}ms -> {:.2}x speedup!",
-                ms_dense / ms_sol
-            );
-            unsafe { mlx_sys::mlx_clear_cache(); }
+            let ms_sol = t1.elapsed().as_secs_f64() * 1000.0 / 2.0;
+            eprintln!("[540p_8s_25fps S={s} keep={keep:.2}] Sol-Sage2 = {ms_sol:.1} ms ({:.2}x vs dense)", ms_dense / ms_sol);
         }
+
+        // Also time 4 heads x argsort(552960 u32 in 0..255) + take_axis!
+        use mlx_rs::ops::indexing::IndexOp;
+        let ids_f = mlx_rs::random::uniform::<_, f32>(0.0f32, 256.0f32, &[4, 552960], None)?.as_dtype(Dtype::Uint32)?;
+        ids_f.eval()?;
+        for _ in 0..2 {
+            let ts = std::time::Instant::now();
+            for h in 0..4 {
+                let row = ids_f.index(h);
+                let ord = mlx_rs::ops::argsort(&row)?;
+                let srhs = row.take_axis(&ord, 0)?;
+                mlx_rs::transforms::eval([&ord, &srhs])?;
+            }
+            eprintln!("[4x argsort+take 552960 u32] {:.2} ms", ts.elapsed().as_secs_f64() * 1000.0);
+        }
+        unsafe { mlx_sys::mlx_clear_cache(); }
         Ok(())
     }
 
