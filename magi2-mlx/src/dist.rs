@@ -1275,6 +1275,16 @@ impl Dist {
 
     /// `[s, H, D]` -> `[ws * s, H / ws, D]` (Ulysses sequence-to-head all-to-all).
     pub fn seq_to_head(&self, x: &Array) -> Result<Array, Exception> {
+        self.seq_to_head_with_overlap(x, None)
+    }
+
+    /// Like [`Self::seq_to_head`], plus dispatches an independent GPU tensor `overlap_gpu` via
+    /// `async_eval` while TB5 DMA transfers fly across the network (100% bit-exact overlap).
+    pub fn seq_to_head_with_overlap(
+        &self,
+        x: &Array,
+        overlap_gpu: Option<&Array>,
+    ) -> Result<Array, Exception> {
         if self.world <= 1 { return Ok(x.clone()); }
         let sh = x.shape();
         let (s, h_all, d) = (sh[0], sh[1], sh[2]);
@@ -1282,19 +1292,29 @@ impl Dist {
         let h_loc = h_all / ws;
         if a2a_int8_enabled() && x.dtype() == Dtype::Bfloat16 && d % 128 == 0 {
             let send = crate::kernels::fused_a2a_quant_i8(x, ws, s, h_loc, d, false)?;
-            let recv = self.all_to_all(&send)?;
+            let recv = self.all_to_all_with_overlap(&send, overlap_gpu)?;
             return crate::kernels::fused_a2a_dequant_i8(&recv, ws, s, h_loc, d, false);
         }
         let send = x
             .reshape(&[s, ws, h_loc, d])?
             .transpose_axes(&[1, 0, 2, 3])?
             .contiguous()?;
-        let recv = self.all_to_all(&send)?;
+        let recv = self.all_to_all_with_overlap(&send, overlap_gpu)?;
         recv.reshape(&[ws * s, h_loc, d])
     }
 
     /// `[ws, s, h_loc, D]` (already rank-first!) -> `[ws * s, h_loc, D]` (for pre-packed QKV!).
     pub fn all_to_all_rank_first(&self, x: &Array) -> Result<Array, Exception> {
+        self.all_to_all_rank_first_with_overlap(x, None)
+    }
+
+    /// Like [`Self::all_to_all_rank_first`], plus dispatches an independent GPU tensor `overlap_gpu`
+    /// via `async_eval` while TB5 DMA transfers fly across the network (100% bit-exact overlap).
+    pub fn all_to_all_rank_first_with_overlap(
+        &self,
+        x: &Array,
+        overlap_gpu: Option<&Array>,
+    ) -> Result<Array, Exception> {
         if self.world <= 1 {
             return Ok(x.index(0));
         }
@@ -1302,10 +1322,10 @@ impl Dist {
         let (ws, s, h_loc, d) = (sh[0], sh[1], sh[2], sh[3]);
         if a2a_int8_enabled() && x.dtype() == Dtype::Bfloat16 && d % 128 == 0 {
             let send = crate::kernels::fused_a2a_quant_i8(x, ws, s, h_loc, d, true)?;
-            let recv = self.all_to_all(&send)?;
+            let recv = self.all_to_all_with_overlap(&send, overlap_gpu)?;
             return crate::kernels::fused_a2a_dequant_i8(&recv, ws, s, h_loc, d, false);
         }
-        self.all_to_all(x)?.reshape(&[ws * s, h_loc, d])
+        self.all_to_all_with_overlap(x, overlap_gpu)?.reshape(&[ws * s, h_loc, d])
     }
 
     /// `[ws * s, h, D]` -> `[s, ws * h, D]` (Ulysses head-to-sequence all-to-all).

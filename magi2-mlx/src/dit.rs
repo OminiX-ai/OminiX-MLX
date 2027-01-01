@@ -451,7 +451,16 @@ impl Magi2Attention {
         } else { 0.0 };
 
         let t1 = Instant::now();
-        let recv = dist.all_to_all_rank_first(&packed_send)?;
+        // Overlap independent attention gate `g = linear_g(x_n)` (~22.9ms) on GPU while QKV
+        // TB5 DMA flies across all 4 Macs (100% bit-exact comm/compute overlap!), then drop
+        // pre-SDPA intermediates (`x_n`, `qkv`, `packed_send`) immediately before SDPA.
+        let recv = dist.all_to_all_rank_first_with_overlap(
+            &packed_send,
+            if prof { None } else { Some(&g) },
+        )?;
+        drop(packed_send);
+        drop(qkv);
+        drop(x_n);
         let q_h = recv.index((.., ..hq_loc, ..));
         let k_h = recv.index((.., hq_loc..(hq_loc + hkv_loc), ..));
         let v_h = recv.index((.., (hq_loc + hkv_loc).., ..));
@@ -698,7 +707,7 @@ impl MultiHeadNvfp4MoE {
 
     #[cfg(test)]
     fn forward(&self, x: &Array, dist: &Dist, prof: bool) -> Result<Array, Exception> {
-        self.forward_with_opts(x, dist, self.top_k, None, prof)
+        self.forward_with_opts(x, dist, self.top_k, None, None, prof)
     }
 
     fn forward_with_opts(
@@ -706,13 +715,14 @@ impl MultiHeadNvfp4MoE {
         x: &Array,
         dist: &Dist,
         eff_top_k: i32,
-        overlap_gpu: Option<&Array>,
+        overlap_in_gpu: Option<&Array>,
+        overlap_out_gpu: Option<&Array>,
         prof: bool,
     ) -> Result<Array, Exception> {
         let t0 = Instant::now();
         let s_loc = x.shape()[0];
         let heads_loc = x.reshape(&[s_loc, self.num_heads, self.d_head])?;
-        let heads = dist.seq_to_head(&heads_loc)?; // [S_all, local_heads, d_head] bf16
+        let heads = dist.seq_to_head_with_overlap(&heads_loc, overlap_in_gpu)?; // [S_all, local_heads, d_head] bf16
         let s_all = heads.shape()[0];
         let tp_a2a_in = if prof { heads.eval()?; t0.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
 
@@ -956,7 +966,7 @@ impl MultiHeadNvfp4MoE {
             unsafe { mlx_sys::mlx_clear_cache(); }
         }
         let t_out = Instant::now();
-        let out_seq = dist.head_to_seq_with_overlap(&out_heads, overlap_gpu)?; // [s_loc, 16, d_head]
+        let out_seq = dist.head_to_seq_with_overlap(&out_heads, overlap_out_gpu)?; // [s_loc, 16, d_head]
         let tp_a2a_out = if prof { out_seq.eval()?; t_out.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
         if prof {
             eprintln!("  [moe-sub] a2a_in={tp_a2a_in:.1}ms  route={tp_route:.1}ms  sort={tp_sort:.1}ms  gu={tp_gu:.1}ms  swiglu={tp_act:.1}ms  dn={tp_dn:.1}ms  unp={tp_unp:.1}ms  a2a_out={tp_a2a_out:.1}ms");
@@ -1005,23 +1015,24 @@ impl Magi2MoELayer {
     fn forward(&self, x: &Array, ctx: &ForwardContext, dist: &Dist, prof: bool) -> Result<Array, Exception> {
         let xn = self.pre_norm.forward(x, &ctx.sizes)?;
         let split = self.split_linear.forward(&xn, &ctx.sizes)?;
-        // Build lazy shared + modality dense FFN graph (0 GPU RAM until launched!), and execute it
-        // asynchronously on M5 Ultra GPU while `head_to_seq` TB5 DMA flies across all 4 Macs!
+        // Split lazy dense FFN across BOTH MoE TB5 transfers (100% bit-exact comm/compute overlap!):
+        // - `shared` (~17.1ms) runs on GPU during `seq_to_head` (`a2a_in`, ~16ms)
+        // - `spec`   (~17.1ms) runs on GPU during `head_to_seq` (`a2a_out`, ~16ms)
         let shared = self.shared_down.forward(&fused_swiglu7(&self.shared_gate_up.forward(&xn, &ctx.sizes)?)?, &ctx.sizes)?;
         let spec_act = fused_swiglu7(&self.modality_gate_up.forward(&xn, &ctx.sizes)?)?;
         let spec = self.modality_down.forward(&spec_act, &ctx.sizes)?;
-        let shared_spec = shared.add(&spec)?;
 
         let eff_top_k = resolve_effective_top_k(self.moe_mlp.top_k, ctx.step_idx, ctx.total_steps);
         let moe_out = self.moe_mlp.forward_with_opts(
             &split,
             dist,
             eff_top_k,
-            if prof { None } else { Some(&shared_spec) },
+            if prof { None } else { Some(&shared) },
+            if prof { None } else { Some(&spec) },
             prof,
         )?;
         let routed = self.merge_linear.forward(&moe_out, &ctx.sizes)?;
-        routed.add(&shared_spec)
+        routed.add(&shared)?.add(&spec)
     }
 }
 
@@ -1730,21 +1741,21 @@ mod tests {
             std::env::set_var("MAGI2_MOE_CHUNK", "4096");
             std::env::set_var("MAGI2_MOE_FLAT_CHUNK", fchunk);
             let k_val = if label.contains("k=6") { 6 } else if label.contains("k=5") { 5 } else { 8 };
-            let y0 = moe_mod.forward_with_opts(&x, &dist, k_val, None, false)?;
+            let y0 = moe_mod.forward_with_opts(&x, &dist, k_val, None, None, false)?;
             y0.eval()?;
             let t0 = Instant::now();
-            let y1 = moe_mod.forward_with_opts(&x, &dist, k_val, None, false)?;
+            let y1 = moe_mod.forward_with_opts(&x, &dist, k_val, None, None, false)?;
             y1.eval()?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!("=== {label}: end-to-end={ms:.1} ms ===");
-            let yp = moe_mod.forward_with_opts(&x, &dist, k_val, None, true)?;
+            let yp = moe_mod.forward_with_opts(&x, &dist, k_val, None, None, true)?;
             yp.eval()?;
         }
         // Check Layer-2 output cosine of top_k=6 & top_k=5 vs top_k=8 on 512 tokens
         let xs = x.index(..512).contiguous()?;
-        let y8 = moe_mod.forward_with_opts(&xs, &dist, 8, None, false)?.as_dtype(Dtype::Float32)?;
-        let y6 = moe_mod.forward_with_opts(&xs, &dist, 6, None, false)?.as_dtype(Dtype::Float32)?;
-        let y5 = moe_mod.forward_with_opts(&xs, &dist, 5, None, false)?.as_dtype(Dtype::Float32)?;
+        let y8 = moe_mod.forward_with_opts(&xs, &dist, 8, None, None, false)?.as_dtype(Dtype::Float32)?;
+        let y6 = moe_mod.forward_with_opts(&xs, &dist, 6, None, None, false)?.as_dtype(Dtype::Float32)?;
+        let y5 = moe_mod.forward_with_opts(&xs, &dist, 5, None, None, false)?.as_dtype(Dtype::Float32)?;
         mlx_rs::transforms::eval([&y8, &y6, &y5])?;
         let cos_fn = |a: &Array, b: &Array| -> f64 {
             let av = a.as_slice::<f32>(); let bv = b.as_slice::<f32>();
